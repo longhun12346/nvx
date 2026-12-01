@@ -227,7 +227,6 @@ jobs:
             echo "${exe}: PE machine 0x${machine}"
             test "${machine}" = "8664"
           done
-          (cd "${out}" && sha256sum *.exe > SHA256SUMS && cat SHA256SUMS)
           {
             echo "nvx_revision=$(git rev-parse HEAD)"
             echo "openvmm_revision=$(git -C openvmm rev-parse HEAD)"
@@ -235,6 +234,7 @@ jobs:
             echo "target=x86_64-pc-windows-msvc"
           } > "${out}/BUILD-INFO.txt"
           cat "${out}/BUILD-INFO.txt"
+          (cd "${out}" && sha256sum * > SHA256SUMS && cat SHA256SUMS)
 
       - name: Upload the 64-bit Windows binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

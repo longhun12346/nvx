@@ -141,7 +141,6 @@ jobs:
               initramfs.cpio.gz initramfs.cpio.gz.packages.json initramfs.provenance.json; do
             cp "build/${file}" "${out}/"
           done
-          (cd "${out}" && sha256sum * > SHA256SUMS && cat SHA256SUMS)
           {
             echo "nvx_revision=$(git rev-parse HEAD)"
             echo "python=$(python3 --version)"
@@ -149,6 +148,7 @@ jobs:
             echo "built_by=github-actions"
           } > "${out}/GUEST-INFO.txt"
           cat "${out}/GUEST-INFO.txt"
+          (cd "${out}" && sha256sum * > SHA256SUMS && cat SHA256SUMS)
           cat build/vmlinux.provenance.json
 
       # The checksums and manifests are small; they can be read without downloading the 200 MB of images.

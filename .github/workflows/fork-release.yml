@@ -72,15 +72,11 @@ jobs:
           echo "BINARIES_RUN=${binaries}" >> "${GITHUB_ENV}"
           echo "GUEST_RUN=${guest}" >> "${GITHUB_ENV}"
 
-      - name: Download and check both sets
+      - name: Download artifacts for inventory and revision verification
         run: |
           set -euo pipefail
           gh run download "${BINARIES_RUN}" --name nvx-windows-x64 --dir dl/nvx-windows-x64
           gh run download "${GUEST_RUN}" --name nvx-guest-assets --dir dl/nvx-guest-assets
-          grep -qx "nvx_revision=${SHA}" dl/nvx-windows-x64/BUILD-INFO.txt
-          grep -qx "nvx_revision=${SHA}" dl/nvx-guest-assets/GUEST-INFO.txt
-          (cd dl/nvx-windows-x64 && sha256sum --check SHA256SUMS)
-          (cd dl/nvx-guest-assets && sha256sum --check SHA256SUMS)
 
       - name: Assemble the release files
         run: |

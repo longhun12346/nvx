@@ -28,6 +28,21 @@ on:
       - scripts/nvx.py
       - scripts/nvx_tools/**
       - .github/workflows/fork-guest.yml
+  pull_request:
+    branches:
+      - productization
+    paths:
+      - kernel/**
+      - guest/**
+      - ubuntu/**
+      - tools/nvxd-guest/**
+      - nvx/**
+      - rust-toolchain.toml
+      - docker/**
+      - SOURCE-MANIFEST.json
+      - scripts/nvx.py
+      - scripts/nvx_tools/**
+      - .github/workflows/fork-guest.yml
   workflow_dispatch:
 
 concurrency:

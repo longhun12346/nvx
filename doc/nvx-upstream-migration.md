@@ -111,6 +111,7 @@
 - 两个 fork 已推送 `codex/nvx-02-acceptance` 候选分支。远端 NVX 为 `448c83b0c2f807a9db435848f0dd8a64dd36a1c3`，OpenVMM 为 `2e29010618d44bec82ebc0970c2d92ac3fcadafc`。`Fork CI` 和 `Fork guest assets` 手动触发均收到 HTTP 422 `Actions has been disabled for this repository.`。仓库权限查询返回 `enabled: true`，两个工作流均为 `active`，按 NVX 提交查询有 0 次运行。GitHub 请求编号为 `F9B6:3337EC:10C4DA:33FCA3:6B0EDCDA`。恢复 Actions 调度后，在同一候选分支重新触发并记录两次 run ID。
 - 随后将 VMM 进程退出和容量矩阵修复推送到同一候选分支，NVX 修订为 `46b35e24c884996c494f135f6742480548e32a3a`。本地从该提交构建的 engine smoke、受限令牌启动和完整 P8 均通过。P8 报告记录 59 个必需用例、0 个缺失用例和 0 个运行期间变更的输入。修复内容是关闭 sidecar 时唤醒等待启动回复的执行线程，以及明确使用 UTF-8 读取 PowerShell 主机信息。
 - 受限启动报告确认 `sandboxhost.exe`、`nvxd.exe`、OpenVMM 和其 console 子进程都在受限令牌和同一 Job 中运行，第二个隔离会话成功执行。P8 使用的本地 Win10 兼容包 SHA-256 为 `20aef940f0b5823c5b3609f6005f854d12d171723de147e0fb2938f56e52ce00`，大小 651,033,462 字节。包已通过 Hyper-V Guest Services 复制到 `win10-22h2` 来宾的 `C:\NVX-Acceptance\46b35e24`。由于该来宾未启用可用的 WinRM 通道，尚未从来宾内运行 `run-verify.ps1` 和命名管道回归二进制。
+- 候选分支已创建 GitHub PR [#1](https://github.com/longhun12346/nvx/pull/1)。为避免只支持 `productization` push 的 guest 工作流漏掉候选评审，`fork-guest.yml` 现在同时声明 `productization` push 路径和 `productization` base 的 pull request 触发。PR 创建后仓库仍未产生 workflow run，Actions API 继续报告 0 次候选运行，需仓库侧恢复 Actions 调度后才会生成 CI 资产。
 
 ## 本轮上游增量的迁移影响
 

@@ -54,6 +54,11 @@ pub struct LaunchOptions {
     /// How long OpenVMM waits for the host to authenticate on the control console, or `None` for
     /// OpenVMM's default. The cold-boot renderer accepts whole milliseconds from 1 to 60000.
     pub control_auth_timeout: Option<Duration>,
+    /// OpenVMM arguments of the caller's own, which every launch appends after its own, such as
+    /// those of a device that the caller's OpenVMM build adds. The library neither interprets nor
+    /// checks them beyond NULs and the complete command line's length; like the other options,
+    /// they are no part of a capture's identity, so a restore that needs them names them again.
+    pub vmm_arguments: Vec<std::ffi::OsString>,
 }
 
 /// What OpenVMM does on a plain guest power-off or hibernate event. A power-off with an exit

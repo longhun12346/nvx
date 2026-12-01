@@ -1958,6 +1958,7 @@ fn cold_boot_arguments_render_every_launch_option_without_process_side_effects()
                     options: LaunchOptions {
                         guest_shutdown: action,
                         control_auth_timeout: timeout,
+                        vmm_arguments: Vec::new(),
                     },
                     ..runtime()
                 };
@@ -2033,6 +2034,37 @@ fn authentication_timeout_refuses_fractional_and_out_of_range_milliseconds() {
             "{error}"
         );
     }
+}
+
+#[test]
+fn a_launch_appends_the_caller_s_vmm_arguments_after_its_own() {
+    let with_arguments = Runtime {
+        options: LaunchOptions {
+            vmm_arguments: vec!["--caller-device".into(), "pipe=control".into()],
+            ..LaunchOptions::default()
+        },
+        ..runtime()
+    };
+    let arguments = cold(blockless())
+        .openvmm_arguments(
+            &with_arguments,
+            "/missing/control",
+            Path::new("/missing/report"),
+            Some("/missing/console"),
+        )
+        .unwrap();
+    let tail: Vec<_> = arguments[arguments.len() - 2..].to_vec();
+    assert_eq!(tail, ["--caller-device", "pipe=control"]);
+    // Without any, the launch renders only its own.
+    let own = cold(blockless())
+        .openvmm_arguments(
+            &runtime(),
+            "/missing/control",
+            Path::new("/missing/report"),
+            Some("/missing/console"),
+        )
+        .unwrap();
+    assert_eq!(own.len() + 2, arguments.len());
 }
 
 #[test]

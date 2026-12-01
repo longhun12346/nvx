@@ -49,6 +49,10 @@ struct Args {
     initrd: Option<PathBuf>,
     distro: Option<PathBuf>,
     guest_agent: Option<PathBuf>,
+    /// An NVX 0.2 snapshot directory to restore for every VM.
+    snapshot: Option<PathBuf>,
+    /// Capture a new NVX 0.2 snapshot into this directory and exit.
+    capture: Option<PathBuf>,
     /// Required: the guest CPU profile is a deployment decision, never inferred.
     cpu_profile: Option<String>,
     processors: u32,
@@ -84,6 +88,8 @@ fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<Args, 
         initrd: None,
         distro: None,
         guest_agent: None,
+        snapshot: None,
+        capture: None,
         cpu_profile: None,
         processors: 1,
         hypervisor: "whp".to_owned(),
@@ -116,6 +122,8 @@ fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<Args, 
             "--initrd" => args.initrd = Some(PathBuf::from(value()?)),
             "--distro" => args.distro = Some(PathBuf::from(value()?)),
             "--guest-agent" => args.guest_agent = Some(PathBuf::from(value()?)),
+            "--snapshot" => args.snapshot = Some(PathBuf::from(value()?)),
+            "--capture" => args.capture = Some(PathBuf::from(value()?)),
             "--cpu-profile" => args.cpu_profile = Some(value()?),
             "--processors" => {
                 let count = number(value()?)?;
@@ -166,6 +174,9 @@ fn parse_arguments(arguments: impl IntoIterator<Item = String>) -> Result<Args, 
     }
     if args.ingress_host_loopback && !args.network_egress {
         return Err("--ingress host-loopback needs --network allow".to_string());
+    }
+    if args.snapshot.is_some() && args.capture.is_some() {
+        return Err("--snapshot and --capture cannot be used together".to_string());
     }
     if args.max_running == 0 || args.max_running > MAX_RUNNING {
         return Err(format!("--max-running must be within 1..={MAX_RUNNING}"));
@@ -219,30 +230,49 @@ fn run() -> Result<(), String> {
         .or_else(default_guest_agent)
         .ok_or("--guest-agent PATH is required (or place nvxd-guest next to this executable)")?;
     let hypervisor = match args.hypervisor.as_str() {
-        "whp" => nvx::Hypervisor::Whp,
+        "whp" => nvx::host::runtime::Hypervisor::Whp,
         other => return Err(format!("hypervisor {other} is not supported by the sidecar")),
     };
-    let _ = std::fs::remove_dir_all(&args.state_dir);
-    std::fs::create_dir_all(&args.state_dir).map_err(|e| e.to_string())?;
+    for path in args.capture.iter().chain(args.snapshot.iter()) {
+        plain_path(path)?;
+    }
+    let state_dir = run_directory(&args.state_dir)?;
+    let live_processes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let config = VmConfig {
+        live_processes: Arc::clone(&live_processes),
         openvmm: openvmm.clone(),
         kernel: kernel.clone(),
         initrd: initrd.clone(),
         guest_agent: guest_agent.clone(),
         distro: distro.clone(),
         hypervisor,
-        store: args.state_dir.join("store"),
+        store: state_dir.join("store"),
         memory_mib: u32::try_from(protocol::DEFAULT_MEMORY_MIB).unwrap_or(1024),
         cpu_profile: cpu_profile.clone(),
         processors: args.processors,
         session_capacity: if args.max_sessions == 0 { 64 } else { args.max_sessions.min(64) as u64 },
         guest_build: runtime_adapter::GUEST_BUILD.to_owned(),
-        anchor: args.state_dir.join("export-anchor"),
+        anchor: state_dir.join("export-anchor"),
         generation: 0,
         control_pipe: String::new(),
         network: network::network(args.network_egress, args.ingress_host_loopback, args.private_networks_allow)?,
+        snapshot: args.snapshot.clone(),
     };
-    vm::prewarm(&config);
+    if let Some(destination) = args.capture.as_deref() {
+        if let Err((code, message)) = vm::capture_snapshot(&config, destination) {
+            return Err(format!("{code}: {message}"));
+        }
+        std::fs::remove_dir_all(&state_dir).map_err(|e| format!("snapshot published, cannot remove {}: {e}", state_dir.display()))?;
+        println!(
+            "{}",
+            json!({
+                "capture": destination.display().to_string(),
+                "snapshot": "published",
+            })
+        );
+        return Ok(());
+    }
+    let prewarm = vm::prewarm(&config);
     let provenance = json!({
         "sidecar": env!("CARGO_PKG_VERSION"),
         "openvmm": openvmm.display().to_string(),
@@ -252,6 +282,7 @@ fn run() -> Result<(), String> {
         "distro": distro.display().to_string(),
         "cpuProfile": cpu_profile,
         "processors": args.processors,
+        "snapshot": args.snapshot.as_ref().map(|path| path.display().to_string()),
     });
     let _ = writeln!(std::io::stderr(), "nvxd: {provenance}");
     let paths = [openvmm.clone(), kernel.clone(), initrd.clone(), guest_agent.clone(), distro.clone()];
@@ -278,10 +309,10 @@ fn run() -> Result<(), String> {
     let context = Arc::new(Context::new(config, provenance, Arc::clone(&writer), settings, capability));
     // Find out whether this machine can boot the VM while the caller is still starting up, so its
     // first `probe` finds the answer instead of paying for the boot.
-    {
+    let probe = {
         let context = Arc::clone(&context);
-        std::thread::spawn(move || context.check_capability());
-    }
+        std::thread::spawn(move || context.check_capability())
+    };
     // One maintenance tick for everything time-based. It runs even with trimming and TTL off,
     // because a queued execution past its own deadline has to be reported either way.
     let maintenance = {
@@ -352,6 +383,10 @@ fn run() -> Result<(), String> {
         let _ = worker.join();
     }
     let _ = maintenance.join();
+    let _ = probe.join();
+    if let Some(prewarm) = prewarm {
+        let _ = prewarm.join();
+    }
     drop(context);
     drop(writer);
     let finished = std::sync::mpsc::sync_channel::<()>(1);
@@ -363,8 +398,56 @@ fn run() -> Result<(), String> {
         eprintln!("nvxd: the outbound writer did not stop; leaving it behind");
     }
     drop(waiter);
-    let _ = std::fs::remove_dir_all(&args.state_dir);
-    Ok(())
+    cleanup_run(&state_dir, live_processes)
+}
+
+/// Reclaim only after every launch owner has gone and every spawned VMM has exit proof.
+fn cleanup_run(path: &std::path::Path, live: Arc<std::sync::atomic::AtomicUsize>) -> Result<(), String> {
+    match Arc::try_unwrap(live) {
+        Ok(count) if count.load(std::sync::atomic::Ordering::SeqCst) == 0 => std::fs::remove_dir_all(path)
+            .map_err(|e| format!("cannot remove {}: {e}", path.display())),
+        _ => Err(format!("VM shutdown incomplete, retaining {}", path.display())),
+    }
+}
+
+/// Leave other runs and user-owned files in the state directory alone.
+fn run_directory(base: &std::path::Path) -> Result<PathBuf, String> {
+    let base = plain_path(base)?;
+    if let Some(parent) = base.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    nvx::host::vm::create_private_dir(&base).map_err(|e| e.to_string())?;
+    let mut nonce = [0u8; 16];
+    getrandom::fill(&mut nonce).map_err(|e| e.to_string())?;
+    let run = base.join(format!("run-{:032x}", u128::from_le_bytes(nonce)));
+    nvx::host::vm::create_private_dir(&run).map_err(|e| e.to_string())?;
+    Ok(run)
+}
+
+fn plain_path(path: &std::path::Path) -> Result<PathBuf, String> {
+    if path.components().any(|part| part == std::path::Component::ParentDir) {
+        return Err(format!("{} contains '..'", path.display()));
+    }
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) if linked(&meta) => return Err(format!("linked path {}", ancestor.display())),
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("cannot check {}: {e}", ancestor.display())),
+        }
+    }
+    Ok(path)
+}
+
+fn linked(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    meta.is_symlink()
 }
 
 /// Requests that must be served while the work queue is saturated.
@@ -436,5 +519,39 @@ mod argument_tests {
             assert!(parse_arguments(["--processors".to_owned(), count.to_owned()]).is_err());
         }
         assert!(parse_arguments(["--processors".to_owned()]).is_err());
+    }
+
+    #[test]
+    fn capture_and_restore_are_mutually_exclusive() {
+        let error = parse_arguments([
+            "--snapshot".to_owned(),
+            "snapshot".to_owned(),
+            "--capture".to_owned(),
+            "capture".to_owned(),
+        ])
+        .err().expect("capture and restore together");
+        assert!(error.contains("cannot be used together"));
+    }
+
+    #[test]
+    fn refuse_parent_traversal_before_creating_state() {
+        let path = std::path::Path::new("missing").join("..").join("state");
+        assert!(super::run_directory(&path).unwrap_err().contains(".."));
+    }
+
+    #[test]
+    fn cleanup_requires_all_launch_owners_and_confirmed_exit() {
+        use std::sync::{Arc, atomic::AtomicUsize};
+        let base = std::env::temp_dir().join(format!("nvxd-cleanup-test-{}", std::process::id()));
+        let run = super::run_directory(&base).unwrap();
+        let record = run.join("process.json");
+        std::fs::write(&record, b"identity").unwrap();
+        let busy = Arc::new(AtomicUsize::new(0));
+        assert!(super::cleanup_run(&run, Arc::clone(&busy)).is_err());
+        assert!(super::cleanup_run(&run, Arc::new(AtomicUsize::new(1))).is_err());
+        assert_eq!(std::fs::read(record).unwrap(), b"identity");
+        super::cleanup_run(&run, busy).unwrap();
+        assert!(!run.exists());
+        std::fs::remove_dir(base).unwrap();
     }
 }

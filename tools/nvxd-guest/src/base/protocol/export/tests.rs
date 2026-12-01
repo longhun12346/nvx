@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::*;
 
 /// The command lines that every reader of the export's tokens agrees on.
-const FIXTURE: &str = include_str!("../../../tests/fixtures/export-tokens.json");
+const FIXTURE: &str = include_str!("../../../../tests/fixtures/export-tokens.json");
 
 fn parse(command_line: &str) -> Result<Option<HostExport>, String> {
     HostExport::parse(command_line.as_bytes()).map_err(ProtocolError::into_message)

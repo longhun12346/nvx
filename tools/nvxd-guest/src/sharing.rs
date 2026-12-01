@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use nvx::host::filesystem::{
     self, ExportPlan, ExportRequest, Mapping, PathList, ReservedTargets, Target,
 };
-use nvx::{Error, Result};
+use crate::error::{Error, Result};
 
 use crate::root::path_problem;
 

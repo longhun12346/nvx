@@ -22,7 +22,6 @@ use windows_sys::Win32::Security::{
     SetSecurityDescriptorDacl, SetSecurityDescriptorOwner, TOKEN_QUERY, TOKEN_USER, TokenUser,
     WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinCreatorOwnerSid, WinLocalSystemSid,
 };
-#[cfg(feature = "cli")]
 use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateDirectoryW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
@@ -507,7 +506,6 @@ pub(crate) fn make_sparse(file: &fs::File) -> io::Result<()> {
 
 /// Renames `from` to `to` unless `to` exists, which it leaves as it is, failing with
 /// [`io::ErrorKind::AlreadyExists`]: `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`.
-#[cfg(feature = "cli")]
 pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     let (from, to) = (wide_path(from)?, wide_path(to)?);
     // SAFETY: both names are NUL-terminated.

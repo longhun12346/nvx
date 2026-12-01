@@ -529,6 +529,7 @@ impl Adapter {
 /// gateway.
 fn template() -> RootTemplate {
     RootTemplate {
+        workload_identity: None,
         runtime: PathBuf::from(RUNTIME),
         distro: Device {
             mmio: DISTRO_MMIO_BASE,

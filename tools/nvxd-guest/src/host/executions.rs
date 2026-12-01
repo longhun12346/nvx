@@ -6,7 +6,6 @@ use std::fmt;
 use std::time::Instant;
 
 use crate::base::exec::{Key, Timers, Unit, Violation};
-use nvx::host::nvxs::HostConnectionError;
 
 use super::{Client, ClientError};
 use crate::exec::{GuestMessage, HostExecution, MAX_EXECUTIONS, Start, name};
@@ -226,7 +225,7 @@ impl Executions {
                 .fold(deadline, Instant::min);
             match client.receive(Some(wake)) {
                 Ok(message) => self.dispatch(&message, Instant::now())?,
-                Err(ClientError::Session(HostConnectionError::TimedOut)) => {}
+                Err(error) if error.is_timed_out() => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -290,7 +289,7 @@ impl Executions {
 /// once the send's deadline, the run's, passed.
 fn failed(error: ClientError) -> ExecutionsError {
     match error {
-        ClientError::Session(HostConnectionError::TimedOut) => ExecutionsError::TimedOut,
+        error if error.is_timed_out() => ExecutionsError::TimedOut,
         error => ExecutionsError::Client(error),
     }
 }

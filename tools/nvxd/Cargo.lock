@@ -141,6 +141,7 @@ dependencies = [
 name = "nvxd"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "nvx",
  "nvxd-guest",
  "serde_json",
@@ -153,6 +154,7 @@ version = "0.1.0"
 dependencies = [
  "nvx",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

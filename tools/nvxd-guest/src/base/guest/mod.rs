@@ -19,3 +19,6 @@ pub mod nvxs;
 pub mod process;
 pub mod root;
 pub mod spawn;
+
+#[cfg(test)]
+pub(crate) mod managed_agent;

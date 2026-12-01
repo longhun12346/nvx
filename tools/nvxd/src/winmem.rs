@@ -2,7 +2,7 @@
 //! so trimming its working set makes the pages reclaimable by the host. This is a stopgap for a
 //! missing balloon device; see `sandbox/doc/nvx_vs_lcow_decision.md`.
 
-use nvx::host::platform::process_start_time;
+use nvx::host::process::{BootId, Opened, Process, ProcessRef};
 
 #[derive(Debug, Clone, Copy)]
 pub struct VmmMemory {
@@ -38,11 +38,16 @@ impl VmmMemory {
         &self,
         action: impl FnOnce(&imp::Process) -> Result<T, String>,
     ) -> Result<T, String> {
-        // A recycled process ID must never be trimmed.
-        match process_start_time(self.pid) {
-            Ok(Some(started)) if started == self.start_time => {}
-            Ok(_) => return Err("the VMM process is gone".into()),
-            Err(error) => return Err(error.to_string()),
+        // A recycled process ID must never be trimmed. The public process API verifies the
+        // recorded start time and host boot before any handle is used.
+        let reference = ProcessRef {
+            pid: self.pid,
+            start_time: self.start_time,
+            boot: BootId::current().map_err(|error| error.to_string())?,
+        };
+        match Process::open(&reference).map_err(|error| error.to_string())? {
+            Opened::Running(_) => {}
+            Opened::Exited(_) => return Err("the VMM process is gone".into()),
         }
         action(&imp::Process::open(self.pid)?)
     }

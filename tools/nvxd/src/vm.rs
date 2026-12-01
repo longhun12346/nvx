@@ -1,44 +1,45 @@
-//! The sidecar's VM: launched through NVX's supervisor with the runtime adapter's guest agent, and
-//! served by one thread that owns everything the launch holds (the locked store, the starting
-//! handle, the control session), because the starting handle borrows the locked store.
+//! The sidecar's VM: launched through NVX's host VM API with the runtime adapter's guest agent, and
+//! served by one thread that owns the launched process, its control session and the serving loop.
 //!
 //! The thread carries the execution messages between the host and the guest and reports the
 //! executions' output and end through an [`Events`] callback. Commands reach it through a channel.
 //!
-//! Scaffold limits (see README): one VM, no limits/isolation/mounts, and the adapter's
-//! `HostExecution` keeps the output it forwarded until the execution ends (at most 16 MiB per
-//! execution), so a streaming sink of our own is still to be written.
+//! The serving loop preserves the sidecar's shared-VM, session, mount, cancellation and
+//! backpressure semantics.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use nvx::Hypervisor;
-use nvx::exec::peer::{Event as PeerEvent, Peer};
-use nvx::exec::{Cause, Key, Limits, Outcome, Status, Stream, Timers, Window};
-use nvx::host::instance::generate_capability;
-use nvx::host::artifacts::Artifacts;
-use nvx::host::launch::LaunchSpec;
-use nvx::host::nvxs::HostConnectionError;
-use nvx::host::session;
-use nvx::host::store::{ArtifactIdentity, LaunchId, RuntimeIdentity, SandboxStore};
-use nvx::host::supervisor::{self, VmmCommand};
-use nvx::protocol::root::ImageFormat;
+use nvx::host::config::{
+    BlockGeometry, Boot, Capacity, CaptureConfig, ConsoleAttachment, DiskCapture, Invariants,
+    LayeredRoot, NetworkConfig, RootConfig as NvxRootConfig, UpperConfig,
+    VmConfig as NvxVmConfig,
+};
+use nvx::host::network::{Access, NetworkPolicy};
+use nvx::host::filesystem::{Bind, ExportChild, ExportPlan, Owner};
+use nvx::host::runtime::{ArtifactIdentity, Hypervisor};
+use nvx::host::vm::{self, VmDir};
+use nvx::host::restore::{RestoreAction, RestoreEvidence, RestoreInput, RestorePhase};
+use nvx::guest_restore::{GuestRestoreRecord, TransactionId};
+use nvx::protocol::root::{OverlayMode, RootImage};
+use nvx::protocol::view::{MachineIdMode, View};
+use runtime_adapter::base::exec::peer::{Event as PeerEvent, Peer};
+use runtime_adapter::base::exec::{Cause, Key, Limits, Outcome, Status, Stream, Timers, Window};
 use runtime_adapter::exec::{GuestMessage, HostMessage, Start};
 use runtime_adapter::frame::Message;
-use runtime_adapter::host::{self as adapter_host, Client, ClientError};
+use runtime_adapter::host::{self as adapter_host, Client};
 use runtime_adapter::initramfs;
-use runtime_adapter::layered::{LaunchRecord, LayeredLaunch};
-use runtime_adapter::runtime::Runtime;
-use runtime_adapter::sharing::{HostFsSharing, Share};
-use runtime_adapter::staged::Staged;
+use runtime_adapter::root::{Listeners, RootConfig as AdapterRootConfig};
+use runtime_adapter::runtime::{self as adapter_runtime, Artifacts, Runtime as AdapterRuntime};
+use runtime_adapter::snapshot as adapter_snapshot;
 
 use crate::live;
 
-const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
 const EXEC_CHUNK: u32 = 16 * 1024;
@@ -47,12 +48,13 @@ const EXEC_OUTPUT_FRAMES: u32 = 8;
 const EXEC_GRACE: Duration = Duration::from_secs(1);
 const EXEC_SETTLEMENT: Duration = Duration::from_secs(5);
 /// How long the serving thread waits for a guest message before it looks at its commands again.
-const INITRAMFS_NAME: &str = "runtime-adapter.cpio.gz";
 const WAKE: Duration = Duration::from_millis(20);
 
 /// Everything a VM is launched with.
 #[derive(Clone, Debug)]
 pub struct VmConfig {
+    /// Incremented before spawn, released only after a confirmed exit or a clean spawn failure.
+    pub live_processes: Arc<AtomicUsize>,
     /// The OpenVMM executable.
     pub openvmm: PathBuf,
     /// The guest kernel (`vmlinux`).
@@ -66,6 +68,8 @@ pub struct VmConfig {
     pub hypervisor: Hypervisor,
     /// The directory of the sandbox's store; created if needed.
     pub store: PathBuf,
+    /// An optional NVX 0.2 snapshot directory to restore instead of cold booting.
+    pub snapshot: Option<PathBuf>,
     pub memory_mib: u32,
     /// Fixed for this VM's lifetime; one of 1, 2, 4 or 8.
     pub processors: u32,
@@ -83,7 +87,128 @@ pub struct VmConfig {
     /// The pipe name `Vm::launch` chooses for the export channel.
     pub control_pipe: String,
     /// The VM's network device and policy, or `None` for a guest with loopback only.
-    pub network: Option<nvx::host::sandbox::SandboxNetwork>,
+    pub network: Option<NetworkConfig>,
+}
+
+/// Captures a platform snapshot and publishes it at `destination`.
+///
+/// Capture VMs are separate from the shared workload VM. They have no filesystem export and use a
+/// deny-all network policy, so the resulting snapshot contains only the trusted boot state.
+pub fn capture_snapshot(config: &VmConfig, destination: &std::path::Path) -> Result<(), (String, String)> {
+    if config.snapshot.is_some() {
+        return Err(failure(
+            "E_BACKEND_START",
+            "a capture cannot restore another snapshot",
+        ));
+    }
+    if destination.exists() {
+        return Err(failure(
+            "E_SNAPSHOT_EXISTS",
+            format!("the snapshot destination {} already exists", destination.display()),
+        ));
+    }
+    let warm = warm_assets(config)?;
+    vm::create_private_dir(&config.store).map_err(|e| classify(&e))?;
+    let capture_dir = config.store.join("capture");
+    vm::create_private_dir(&capture_dir).map_err(|e| classify(&e))?;
+    let dir = VmDir::open(&capture_dir).map_err(|e| classify(&e))?;
+    let settings = bootstrap_config(config).encode();
+    let image = dir.path().join("capture-initramfs");
+    std::fs::copy(&warm.initramfs, &image)
+        .and_then(|_| initramfs::append_bootstrap(&image, &settings))
+        .map_err(|error| failure("E_BACKEND_START_ASSET", error))?;
+    let runtime = warm.runtime.launch(&image, config.hypervisor, Some(config.cpu_profile.clone()), Vec::new());
+    let geometry = capture_geometry(&config.distro)?;
+    let capture = CaptureConfig {
+        disks: DiskCapture::Fresh {
+            image: geometry,
+            scratch: BlockGeometry {
+                length: 64 * 1024 * 1024,
+                ..geometry
+            },
+        },
+        processors: Capacity {
+            boot: u64::from(config.processors),
+            capacity: u64::from(config.processors),
+        },
+        memory: Capacity {
+            boot: u64::from(config.memory_mib),
+            capacity: u64::from(config.memory_mib),
+        },
+        invariants: bootstrap_invariants(config)?,
+    };
+    let vm_config = NvxVmConfig {
+        processors: config.processors,
+        memory_mib: u64::from(config.memory_mib),
+        root: NvxRootConfig::Blockless,
+        view: View {
+            hostname: b"nvxd-capture".to_vec(),
+            machine_id: MachineIdMode::Image,
+        },
+        network: config.network.as_ref().map(|network| NetworkConfig {
+            guest_network: network.guest_network,
+            policy: NetworkPolicy::new(Access::Deny),
+        }),
+        filesystem: None,
+        console: ConsoleAttachment::Disconnected,
+        boot: Some(Boot {
+            command_line: "nvx_sandbox=1".to_owned(),
+            memory_capacity_mib: None,
+            capture: Some(capture),
+        }),
+    };
+    vm_config.check_command_line().map_err(|e| classify(&e))?;
+    let prepared = vm::create(&runtime, &vm_config, None, &dir).map_err(|e| classify(&e))?;
+    let context = prepared.capture_context().cloned().ok_or_else(|| {
+        failure("E_BACKEND_START", "capture preparation returned no capture context")
+    })?;
+    let launched = spawn_recorded(config, &dir, prepared)?;
+    let deadline = Instant::now() + START_TIMEOUT;
+    let exited = match launched.process.wait(deadline) {
+        Ok(Some(exited)) => exited,
+        result => {
+            let problem = match result {
+                Err(error) => failure("E_BACKEND_START", format!("cannot wait for capture: {error}")),
+                _ => failure("E_BACKEND_START_TIMEOUT", "the capture VM did not exit before its deadline"),
+            };
+            let now = Instant::now();
+            vm::stop(&launched.process, &launched.outputs, |_| false, now, now + SESSION_TIMEOUT)
+                .map_err(|error| failure("E_BACKEND_STOP", format!(
+                    "{}; could not confirm exit of capture {:?} in {}: {error}",
+                    problem.1, launched.process.reference(), dir.path().display()
+                )))?;
+            config.live_processes.fetch_sub(1, Ordering::SeqCst);
+            return Err(problem);
+        }
+    };
+    config.live_processes.fetch_sub(1, Ordering::SeqCst);
+    drop(launched);
+    adapter_snapshot::finish_capture(&dir, &context, &exited).map_err(|e| classify(&e))?;
+    adapter_snapshot::publish_capture(&dir, destination).map_err(|e| classify(&e))?;
+    std::fs::remove_dir_all(&capture_dir).map_err(|error| {
+        failure(
+            "E_BACKEND_STOP",
+            format!("cannot remove capture VM directory {}: {error}", capture_dir.display()),
+        )
+    })?;
+    Ok(())
+}
+
+fn capture_geometry(path: &std::path::Path) -> Result<BlockGeometry, (String, String)> {
+    let length = std::fs::metadata(path)
+        .map_err(|error| failure("E_BACKEND_START_ASSET", format!("cannot read {}: {error}", path.display())))?
+        .len();
+    if length == 0 || !length.is_multiple_of(512) {
+        return Err(failure(
+            "E_BACKEND_START_ASSET",
+            format!("capture image {} needs a nonzero multiple of 512 bytes", path.display()),
+        ));
+    }
+    Ok(BlockGeometry {
+        length,
+        logical_block_size: 512,
+        physical_block_size: 4096,
+    })
 }
 
 /// A request for the serving thread.
@@ -161,7 +286,7 @@ pub struct ExitOutcome {
 /// A running VM: the channel to its serving thread and the thread.
 pub struct Vm {
     commands: Sender<Command>,
-    thread: std::sync::Mutex<Option<JoinHandle<()>>>,
+    thread: std::sync::Mutex<Option<JoinHandle<Result<(), (String, String)>>>>,
     process: VmProcess,
     control: Arc<live::Channel>,
 }
@@ -343,18 +468,19 @@ impl Vm {
     }
 
     /// Ends the VM and waits for its thread.
-    pub fn stop(&self) {
+    pub fn stop(&self) -> Result<(), (String, String)> {
         let _ = self.commands.send(Command::Stop);
         let thread = self.thread.lock().unwrap().take();
         if let Some(thread) = thread {
-            let _ = thread.join();
+            return thread.join().unwrap_or_else(|_| Err(failure("E_BACKEND_STOP", "the VM thread panicked")));
         }
+        Ok(())
     }
 }
 
 impl Drop for Vm {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop();
     }
 }
 
@@ -369,18 +495,45 @@ fn classify(error: &nvx::Error) -> (String, String) {
     (code.to_owned(), message)
 }
 
+fn classify_adapter(error: &runtime_adapter::error::Error) -> (String, String) {
+    ("E_BACKEND_START_ASSET".to_owned(), error.to_string())
+}
+
 fn serve(
     config: VmConfig,
     commands: Receiver<Command>,
     ready: Sender<Result<VmProcess, (String, String)>>,
     events: impl Fn(Event) -> bool,
-) {
-    // The launch holds the locked store and borrows it for the VM's whole life; dropping the
-    // starting handle without committing ends the VM.
+) -> Result<(), (String, String)> {
     let outcome = launch_and_serve(&config, &commands, &ready, &events);
-    if let Err(problem) = outcome {
-        let _ = ready.send(Err(problem));
+    if let Err(problem) = &outcome {
+        let _ = ready.send(Err(problem.clone()));
     }
+    outcome
+}
+
+fn spawn_recorded(config: &VmConfig, dir: &VmDir, prepared: vm::Prepared) -> Result<vm::Launched, (String, String)> {
+    let record = dir.path().join("process.json");
+    let mut file = std::fs::File::create_new(&record).map_err(|e| failure("E_BACKEND_START", e))?;
+    config.live_processes.fetch_add(1, Ordering::SeqCst);
+    let launched = vm::spawn(prepared).map_err(|e| {
+        if e.kind() != nvx::ErrorKind::StillRunning {
+            config.live_processes.fetch_sub(1, Ordering::SeqCst);
+        }
+        classify(&e)
+    })?;
+    let identity = launched.process.reference();
+    if let Err(error) = serde_json::to_writer(&mut file, identity)
+        .map_err(std::io::Error::other)
+        .and_then(|_| file.sync_all())
+    {
+        let now = Instant::now();
+        vm::stop(&launched.process, &launched.outputs, |_| false, now, now + SESSION_TIMEOUT)
+            .map_err(|stop| failure("E_BACKEND_STOP", format!("cannot record {identity:?}: {error}; {stop}")))?;
+        config.live_processes.fetch_sub(1, Ordering::SeqCst);
+        return Err(failure("E_BACKEND_START", format!("cannot write {}: {error}", record.display())));
+    }
+    Ok(launched)
 }
 
 /// Guest RAM kept out of the executions' shared cgroup: the kernel, the agent, the page tables and
@@ -418,114 +571,307 @@ fn launch_and_serve(
 ) -> Result<(), (String, String)> {
     let phases = Phases::new();
     let warm = warm_assets(config)?;
-    let runtime = warm.runtime.clone();
-    let identity = warm.erofs_identity;
-    let staged = warm.staged.clone();
-    phases.mark("warm assets (digests, staged image, composed initramfs)");
-    let mut layered = LayeredLaunch::new(&config.distro, ImageFormat::Erofs, identity, None, None)
+    phases.mark("warm assets (digests and composed initramfs)");
+    let snapshot = config
+        .snapshot
+        .as_deref()
+        .map(adapter_snapshot::open)
+        .transpose()
         .map_err(|e| classify(&e))?;
-    // The identity of every execution is the sandbox's: the start names none.
-    layered.config.workload_identity = Some(nvx::host::sandbox::DEFAULT_WORKLOAD_IDENTITY);
-    // The guest's defaults cap all executions together at 128 MiB and 128 processes. The engine's
-    // contract is that the VM's memory is the only shared bound, so the workload cgroup gets the
-    // guest's RAM less a reserve for the kernel, the agent and the runtime files; an execution
-    // that needs less asks for its own limit.
-    layered.config.workload_memory_max =
-        Some((u64::from(config.memory_mib).saturating_sub(WORKLOAD_RESERVE_MIB)).max(64) << 20);
-    layered.config.workload_pids_max = Some(WORKLOAD_PIDS_MAX);
-    layered.config.session_capacity = Some(config.session_capacity);
-    let mut sharing = HostFsSharing::default();
+    if let Some(snapshot) = &snapshot {
+        if snapshot.key().invariants() != &bootstrap_invariants(config)? {
+            return Err(failure("E_BACKEND_START_ASSET", "snapshot bootstrap settings differ from the requested workload limits or session capacity"));
+        }
+    }
+    let runtime = warm.runtime.launch(
+        &warm.initramfs,
+        config.hypervisor,
+        Some(config.cpu_profile.clone()),
+        vec!["--microvm-virtiofs-control".into(), live::spec(&config.control_pipe).into()],
+    );
     std::fs::create_dir_all(&config.anchor)
         .map_err(|e| failure("E_BACKEND_START", format!("cannot create {}: {e}", config.anchor.display())))?;
-    sharing.add_root(&config.anchor);
-    sharing.add_share(Share::new(&config.anchor, "/mnt/anchor", false));
-    if let Some(export) = sharing.plan().map_err(|e| classify(&e))? {
-        layered.share(export).map_err(|e| classify(&e))?;
-    }
-    let mut layered = layered.with_network(config.network.clone());
-    layered.check_command_line().map_err(|e| classify(&e))?;
+    // This anchor is created below the private, link-checked state directory. ExportPlan
+    // requires a local drive spelling on Windows; canonicalize adds a verbatim prefix.
+    let anchor = std::path::absolute(&config.anchor).map_err(|e| {
+        failure(
+            "E_BACKEND_START",
+            format!("cannot resolve export anchor {}: {e}", config.anchor.display()),
+        )
+    })?;
+    let distro_sectors = std::fs::metadata(&config.distro)
+        .map_err(|e| failure("E_BACKEND_START_ASSET", format!("cannot read {}: {e}", config.distro.display())))?
+        .len()
+        .div_ceil(512);
+    let export = ExportPlan {
+        children: vec![ExportChild {
+            root: anchor,
+            file: false,
+            writable: true,
+            denied: Vec::new(),
+            allowed: Vec::new(),
+            write: Vec::new(),
+        }],
+        binds: vec![Bind {
+            child: 0,
+            source: String::new(),
+            target: "/mnt/anchor".to_owned(),
+            read_only: false,
+        }],
+        owner: Owner::Vmm,
+    };
+    export
+        .check(nvx::host::filesystem::ReservedTargets::CONTAINER_ROOT)
+        .map_err(|e| classify(&e))?;
+    let root = NvxRootConfig::Layered(LayeredRoot {
+        image: config.distro.clone(),
+        format: RootImage::erofs(Some(warm.erofs_identity)),
+        gpt_first_partition_bound: None,
+        upper: UpperConfig::Ram {
+            max_memory_percent: 50,
+        },
+        overlay: OverlayMode::TrustedLowers,
+    });
+    let boot = Boot {
+        command_line: "nvx_sandbox=1".to_owned(),
+        memory_capacity_mib: None,
+        capture: None,
+    };
+    let vm_config = NvxVmConfig {
+        processors: config.processors,
+        memory_mib: u64::from(config.memory_mib),
+        root,
+        view: View {
+            hostname: b"nvxd".to_vec(),
+            machine_id: MachineIdMode::Generated,
+        },
+        network: config.network.clone(),
+        filesystem: Some(export),
+        console: ConsoleAttachment::Disconnected,
+        boot: if snapshot.is_some() { None } else { Some(boot) },
+    };
     if let Some(parent) = config.store.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| failure("E_BACKEND_START", format!("cannot create {}: {e}", parent.display())))?;
     }
-    let store = SandboxStore::create(&config.store).map_err(|e| classify(&e))?;
-    let mut locked = store
-        .lock(Some(Instant::now() + LOCK_TIMEOUT))
-        .map_err(|e| classify(&e))?;
-    staged.write(store.dir()).map_err(|e| classify(&e))?;
-    if let Some(staged) = Staged::read(store.dir()).map_err(|e| classify(&e))? {
-        layered.bindings = staged.bindings(&layered.plan);
-    }
-    let mut prepared = Some(layered.prepare().map_err(|e| classify(&e))?);
-    phases.mark("layered prepare");
-    phases.mark("store ready, bindings staged");
-    let capability = generate_capability().map_err(|e| classify(&e))?;
-    phases.mark("capability generated");
-    let initramfs_path = store.dir().join(INITRAMFS_NAME);
-    let mut spec = LaunchSpec::new(runtime.artifacts.clone(), config.hypervisor);
-    spec.memory_mib = config.memory_mib;
-    spec.openvmm = runtime.artifacts.openvmm.clone();
-    spec.initrd = initramfs_path.clone();
-    let launch_id = LaunchId::generate().map_err(|e| classify(&e))?;
-    phases.mark("launch id");
-    let deadline = Instant::now() + START_TIMEOUT;
-    let command = |endpoint: &str| -> nvx::Result<VmmCommand<'_>> {
-        // The composed initramfs is read-only for the VM, so a launch links the warm file into its
-        // store instead of writing 8 MB again; a copy is the fallback where linking is refused.
-        let _ = std::fs::remove_file(&initramfs_path);
-        if std::fs::hard_link(&warm.initramfs, &initramfs_path).is_err() {
-            std::fs::copy(&warm.initramfs, &initramfs_path).map_err(|error| {
-                nvx::Error::io("cannot copy the initramfs of the guest agent").with_source(error)
-            })?;
-        }
-        phases.mark("initramfs copied");
-        let outcome = store.outcome_path();
-        let held = prepared.as_ref().expect("the checked files are held until the root is assembled");
-        let mut arguments = layered.openvmm_arguments(held, &spec.vmm_launch(endpoint, &outcome))?;
-        arguments.push("--cpu-profile".into());
-        arguments.push(config.cpu_profile.clone().into());
-        arguments.push("--processors".into());
-        arguments.push(config.processors.to_string().into());
-        arguments.push("--microvm-virtiofs-control".into());
-        arguments.push(live::spec(&config.control_pipe).into());
-        let record = LaunchRecord {
-            kernel_command_line: held.kernel_command_line(),
-            layered: Some(&layered),
-        };
-        record.write(store.dir())?;
-        let mut command = VmmCommand::new(&spec.openvmm, arguments, store.dir());
-        command.inherit = held.inherited();
-        Ok(command)
+    vm::create_private_dir(&config.store).map_err(|e| classify(&e))?;
+    let vm_dir = VmDir::open(&config.store).map_err(|e| classify(&e))?;
+    let mut prepared =
+        vm::create(&runtime, &vm_config, snapshot.as_ref(), &vm_dir).map_err(|e| classify(&e))?;
+    let restore_record = if snapshot.is_some() {
+        let mut bytes = [0; TransactionId::LEN];
+        getrandom::fill(&mut bytes).map_err(|e| failure("E_BACKEND_START", e))?;
+        let transaction = TransactionId::from_bytes(bytes);
+        Some(
+            adapter_snapshot::supply_restore_record(&mut prepared, transaction)
+                .map_err(|e| classify(&e))?,
+        )
+    } else {
+        None
     };
-    phases.mark("before supervisor launch");
-    let starting = supervisor::launch(&mut locked, &launch_id, &runtime.identity, &capability, command)
-        .map_err(|e| classify(&e))?;
-    phases.mark("supervisor launched (openvmm started)");
-    let process = starting.process().reference().clone();
-    let transport = session::connect(starting.endpoint(), process.pid, process.start_time, deadline)
-        .map_err(|e| failure("E_BACKEND_START_CONTROL", format!("cannot connect to the VM: {e}")))?;
-    phases.mark("connected");
-    let mut client = Client::attach(transport, &capability, deadline)
-        .map_err(|e| failure("E_BACKEND_START_CONTROL", format!("cannot attach to the VM: {e}")))?;
-    phases.mark("attached");
-    adapter_host::ready(&mut client, &layered.config, &config.guest_build, deadline)
-        .map_err(|e| failure("E_BACKEND_START_CONTROL", format!("the guest did not assemble the root: {e}")))?;
-    phases.mark("guest root assembled");
-    if let Some(prepared) = prepared.take() {
-        prepared
-            .release(starting.process())
-            .map_err(|e| failure("E_BACKEND_START", format!("cannot release the checked files: {e}")))?;
+    phases.mark("vm prepared");
+    let deadline = Instant::now() + START_TIMEOUT;
+    let mut launched = spawn_recorded(config, &vm_dir, prepared)?;
+    phases.mark("openvmm started");
+    let process = launched.process.reference().clone();
+    let outcome = (|| {
+        let adapter_config = adapter_root_config(config, &vm_config, distro_sectors);
+        let mut client = if let Some(record) = restore_record.as_ref() {
+            let client = restore_guest(
+                &mut launched,
+                record,
+                &config.guest_build,
+                deadline,
+            )?;
+            phases.mark("guest restore ready");
+            client
+        } else {
+            let connection = launched.connect(deadline).map_err(|e| {
+                failure(
+                    "E_BACKEND_START_CONTROL",
+                    format!("cannot connect to the VM: {e}"),
+                )
+            })?;
+            phases.mark("connected");
+            let mut client = Client::new(connection);
+            adapter_host::ready(&mut client, &adapter_config, &config.guest_build, deadline)
+                .map_err(|e| {
+                    failure(
+                        "E_BACKEND_START_CONTROL",
+                        format!("the guest did not assemble the root: {e}"),
+                    )
+                })
+                .and_then(|_| {
+                    phases.mark("guest root assembled");
+                    Ok(())
+                })
+                .map(|()| client)?
+        };
+        let table = vm_config.mapping_table();
+        let setup = adapter_host::start_sandbox(&mut client, &table, deadline).map_err(|e| {
+            failure(
+                "E_BACKEND_START_CONTROL",
+                format!("the guest did not start the sandbox: {e}"),
+            )
+        });
+        if setup.is_ok() {
+            phases.mark("sandbox started");
+            let _ = ready.send(Ok(VmProcess {
+                pid: process.pid,
+                start_time: process.start_time,
+            }));
+            pump(&mut client, commands, events, config.generation);
+        }
+        let _ = client.stop(Instant::now() + SESSION_TIMEOUT);
+        setup
+    })();
+    let stop = vm::stop(
+        &launched.process,
+        &launched.outputs,
+        |_| false,
+        Instant::now(),
+        Instant::now() + START_TIMEOUT,
+    );
+    if stop.is_ok() {
+        config.live_processes.fetch_sub(1, Ordering::SeqCst);
     }
-    let table = layered.table();
-    adapter_host::start_sandbox(&mut client, &table, deadline)
-        .map_err(|e| failure("E_BACKEND_START_CONTROL", format!("the guest did not start the sandbox: {e}")))?;
-    phases.mark("sandbox started");
-    let _ = ready.send(Ok(VmProcess { pid: process.pid, start_time: process.start_time }));
-    pump(&mut client, commands, events);
-    // The starting handle drops here, uncommitted, which ends the VM.
-    drop(client);
-    drop(starting);
-    Ok(())
+    match (outcome, stop) {
+        (Err(problem), Ok(_)) => Err(problem),
+        (Err((code, message)), Err(error)) => Err(failure(
+            "E_BACKEND_START",
+            format!("{code}: {message}; could not stop the VM: {error}"),
+        )),
+        (Ok(()), Ok(_)) => Ok(()),
+        (Ok(()), Err(error)) => Err(failure(
+            "E_BACKEND_STOP",
+            format!("the VM did not stop cleanly: {error}"),
+        )),
+    }
+}
+
+/// Drives NVX 0.2's packet-supplied restore handshake before the adapter's mapping and Start
+/// messages. The first request on every restored control session is the empty Activate frame.
+fn restore_guest(
+    launched: &mut vm::Launched,
+    record: &GuestRestoreRecord,
+    build: &str,
+    deadline: Instant,
+) -> Result<Client, (String, String)> {
+    let mut machine = adapter_snapshot::restore_machine(record);
+    machine.input(RestoreInput::Spawned(launched.process.reference().clone()));
+    let mut client = None;
+    let mut attempts = 0;
+    while let Some(action) = machine.next_action() {
+        let (phase, result) = match action {
+            RestoreAction::AwaitReadyEvent => {
+                const EVENT_LEN: usize = b"OPENVMM_RESTORE_READY_V1\n".len();
+                let listener = launched.ready.as_mut().ok_or_else(|| {
+                    failure("E_BACKEND_START_CONTROL", "missing restore-ready listener")
+                })?;
+                let mut event = Vec::new();
+                let result = loop {
+                    if Instant::now() >= deadline {
+                        break Ok(RestoreInput::Expired);
+                    }
+                    match listener.receive(&launched.process, &mut event, EVENT_LEN + 1, remaining(deadline)) {
+                        Ok(false) => break Ok(RestoreInput::ReadyEvent(event)),
+                        Ok(true) if event.len() >= EVENT_LEN => break Ok(RestoreInput::ReadyEvent(event)),
+                        Ok(true) => (),
+                        Err(error) => break Err((RestoreEvidence::Io, Box::new(error) as RestoreCause)),
+                    }
+                };
+                (RestorePhase::ReadyEvent, result)
+            }
+            RestoreAction::Connect => {
+                attempts += 1;
+                let result = launched.connect(deadline).map(|connection| {
+                    client = Some(Client::new(connection));
+                    RestoreInput::Connected
+                }).map_err(restore_connection_error);
+                (RestorePhase::Connect, result)
+            }
+            RestoreAction::RequestReady => {
+                let connection = client.as_mut().expect("Connected precedes RequestReady");
+                let result = match adapter_host::activate(connection, build, deadline) {
+                    Ok(ready) => ready.activation().map(RestoreInput::GuestReady).ok_or_else(|| {
+                        (RestoreEvidence::Malformed, Box::new(std::io::Error::other("guest reported cold readiness")) as RestoreCause)
+                    }),
+                    Err(adapter_host::OrderError::Client(adapter_host::ClientError::Session(error))) => Err(restore_connection_error(error)),
+                    Err(error) => Err((RestoreEvidence::Malformed, Box::new(error) as RestoreCause)),
+                };
+                (RestorePhase::Ready, result)
+            }
+            RestoreAction::Done => return Ok(client.expect("Ready arrived on a connection")),
+            RestoreAction::Fail(error) => return Err(failure("E_BACKEND_START_CONTROL", error.message)),
+            _ => return Err(failure("E_BACKEND_START_CONTROL", "unsupported restore action")),
+        };
+        machine.input(match result {
+            Ok(input) => input,
+            Err((evidence, source)) => match launched.process.has_exited() {
+                Ok(true) => match nvx::host::report::read(&launched.outputs.outcome) {
+                    Ok(report) => RestoreInput::Exited(report),
+                    Err(error) => RestoreInput::OperationFailed { phase, evidence: RestoreEvidence::ReportUnreadable, source: Some(Box::new(error)) },
+                },
+                Err(error) => RestoreInput::OperationFailed { phase, evidence: RestoreEvidence::Io, source: Some(Box::new(error)) },
+                Ok(false) if evidence == RestoreEvidence::Expired || Instant::now() >= deadline => RestoreInput::Expired,
+                Ok(false) if evidence == RestoreEvidence::Reset && attempts < 3 => {
+                    client = None;
+                    RestoreInput::SessionLost
+                }
+                Ok(false) => RestoreInput::OperationFailed { phase, evidence, source: Some(source) },
+            },
+        });
+    }
+    Err(failure("E_BACKEND_START_CONTROL", "restore machine ended without a result"))
+}
+
+type RestoreCause = Box<dyn std::error::Error + Send + Sync>;
+
+fn restore_connection_error(error: vm::ConnectionError) -> (RestoreEvidence, RestoreCause) {
+    use vm::ConnectionErrorKind::*;
+    let evidence = match error.kind() {
+        Closed | Reset => RestoreEvidence::Reset,
+        TimedOut => RestoreEvidence::Expired,
+        PeerMismatch => RestoreEvidence::PeerMismatch,
+        Protocol | Rejected => RestoreEvidence::Malformed,
+        Exited => RestoreEvidence::Exited,
+        _ => RestoreEvidence::Io,
+    };
+    (evidence, Box::new(error))
+}
+
+fn remaining(deadline: Instant) -> Duration {
+    deadline.saturating_duration_since(Instant::now())
+}
+
+fn bootstrap_invariants(config: &VmConfig) -> Result<Invariants, (String, String)> {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bootstrap_config(config).encode());
+    Invariants::new().with("nvxd.bootstrap.sha256", &format!("{digest:x}")).map_err(|e| classify(&e))
+}
+
+fn bootstrap_config(config: &VmConfig) -> AdapterRootConfig {
+    let mut root = AdapterRootConfig::default();
+    root.workload_memory_max =
+        Some((u64::from(config.memory_mib).saturating_sub(WORKLOAD_RESERVE_MIB)).max(64) << 20);
+    root.workload_pids_max = Some(WORKLOAD_PIDS_MAX);
+    root.session_capacity = Some(config.session_capacity);
+    root.workload_identity = Some((65534, 65534));
+    root
+}
+
+fn adapter_root_config(config: &VmConfig, vm: &NvxVmConfig, distro_sectors: u64) -> AdapterRootConfig {
+    let mut root = bootstrap_config(config);
+    root.distro_sectors = Some(distro_sectors);
+    root.mapping_count = u32::try_from(vm.mapping_table().len()).unwrap_or(u32::MAX);
+    root.listeners = Some(if config.network.as_ref().is_some_and(|network| {
+        network.policy.host_loopback == nvx::host::network::HostLoopback::Allow
+    }) {
+        Listeners::Published
+    } else {
+        Listeners::Unpublished
+    });
+    root
 }
 
 /// SHA-256 identity of an artifact, computed once per file version: the runtime identity names
@@ -544,7 +890,7 @@ fn artifact_identity(path: &std::path::Path) -> Result<ArtifactIdentity, (String
         .modified()
         .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |age| age.as_secs());
+        .map_or(0, |age| age.as_nanos() as u64);
     let key = (path.to_path_buf(), metadata.len(), modified);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(digest) = cache.lock().unwrap().get(&key) {
@@ -566,14 +912,13 @@ fn artifact_identity(path: &std::path::Path) -> Result<ArtifactIdentity, (String
 }
 
 /// What a launch needs that depends only on the contents of the artifacts: the runtime identity
-/// (digests of OpenVMM, the kernel and the base initramfs), the EROFS identity and the staged
-/// image (which hashes the image), and the initramfs with the guest agent in it. Nothing here is
+/// (digests of OpenVMM, the kernel and the composed initramfs), the EROFS identity and the initramfs
+/// with the guest agent in it. Nothing here is
 /// per VM, so it is computed once per process, in parallel, and shared by every launch, including
 /// the capability check's.
 pub struct Warm {
-    runtime: Runtime,
+    runtime: AdapterRuntime,
     erofs_identity: nvx::uuid::Uuid,
-    staged: Staged,
     initramfs: PathBuf,
 }
 
@@ -608,11 +953,11 @@ fn warm_assets(config: &VmConfig) -> Result<Arc<Warm>, (String, String)> {
 }
 
 /// Starts computing the warm assets in the background, so that the first launch finds them done.
-pub fn prewarm(config: &VmConfig) {
+pub fn prewarm(config: &VmConfig) -> Option<JoinHandle<()>> {
     let config = config.clone();
-    let _ = std::thread::Builder::new().name("nvxd-prewarm".to_owned()).spawn(move || {
+    std::thread::Builder::new().name("nvxd-prewarm".to_owned()).spawn(move || {
         let _ = warm_assets(&config);
-    });
+    }).ok()
 }
 
 fn joined<T>(
@@ -627,34 +972,38 @@ fn compute_warm(config: &VmConfig) -> Result<Warm, (String, String)> {
         .map_err(|e| failure("E_BACKEND_START", format!("cannot create {}: {e}", dir.display())))?;
     let initramfs_path = dir.join("initramfs.cpio.gz");
     let artifacts = Artifacts::new(&config.openvmm, &config.kernel, &config.initrd);
-    artifacts.probe().map_err(|e| classify(&e))?;
-    let (openvmm, kernel, initrd, image, composed) = std::thread::scope(|scope| {
+    artifacts.probe().map_err(|e| classify_adapter(&e))?;
+    let (openvmm, kernel, image, composed) = std::thread::scope(|scope| {
         let openvmm = scope.spawn(|| artifact_identity(&config.openvmm));
         let kernel = scope.spawn(|| artifact_identity(&config.kernel));
-        let initrd = scope.spawn(|| artifact_identity(&config.initrd));
-        let image = scope.spawn(|| -> Result<(nvx::uuid::Uuid, Staged), (String, String)> {
+
+        let image = scope.spawn(|| -> Result<nvx::uuid::Uuid, (String, String)> {
             let identity = erofs_uuid(&config.distro)?;
-            let staged =
-                Staged::stage(&config.distro, ImageFormat::Erofs, identity, None).map_err(|e| classify(&e))?;
-            Ok((identity, staged))
+            Ok(identity)
         });
         let composed = scope.spawn(|| {
             initramfs::write(&config.initrd, &config.guest_agent, None, &initramfs_path).map_err(|error| {
-                classify(&nvx::Error::io("cannot write the initramfs of the guest agent").with_source(error))
+                failure("E_BACKEND_START_ASSET", format!("cannot write the initramfs of the guest agent: {error}"))
             })
         });
-        (joined(openvmm), joined(kernel), joined(initrd), joined(image), joined(composed))
+        (joined(openvmm), joined(kernel), joined(image), joined(composed))
     });
-    let (openvmm, kernel, initrd) = (openvmm?, kernel?, initrd?);
-    let (erofs_identity, staged) = image?;
+    let (openvmm, kernel) = (openvmm?, kernel?);
+    let erofs_identity = image?;
     composed?;
-    let identity = RuntimeIdentity::new(
-        openvmm,
-        kernel,
-        ArtifactIdentity::new(format!("{initrd}+runtime-adapter-guest/{}", config.guest_build))
-            .map_err(|e| classify(&e))?,
-    );
-    Ok(Warm { runtime: Runtime { artifacts, identity }, erofs_identity, staged, initramfs: initramfs_path })
+    let initrd = artifact_identity(&initramfs_path)?;
+    let initrd_digest = initrd
+        .as_str()
+        .strip_prefix("sha256:")
+        .unwrap_or(initrd.as_str());
+    let identity =
+        adapter_runtime::identity(openvmm, kernel, initrd_digest, &config.guest_build)
+            .map_err(|e| classify_adapter(&e))?;
+    Ok(Warm {
+        runtime: AdapterRuntime { artifacts, identity },
+        erofs_identity,
+        initramfs: initramfs_path,
+    })
 }
 
 /// Reads the filesystem UUID of an EROFS image from its superblock (offset 1024 + 48).
@@ -741,10 +1090,18 @@ fn limits() -> Limits {
         .shared_output()
 }
 
-fn pump(client: &mut Client, commands: &Receiver<Command>, events: &impl Fn(Event) -> bool) {
-    let identity = client.identity();
-    let (base, _) = identity.instance_id.split_at(8);
-    let base = u64::from_le_bytes(base.try_into().expect("an instance ID has 16 bytes"));
+fn pump(
+    client: &mut Client,
+    commands: &Receiver<Command>,
+    events: &impl Fn(Event) -> bool,
+    generation: u64,
+) {
+    let base = {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos() as u64);
+        now ^ (u64::from(std::process::id()) << 32)
+    };
     let mut next = 1u64;
     let mut running: BTreeMap<u64, Running> = BTreeMap::new();
     let mut mounting: VecDeque<Sender<Result<(), String>>> = VecDeque::new();
@@ -787,7 +1144,7 @@ fn pump(client: &mut Client, commands: &Receiver<Command>, events: &impl Fn(Even
                     }
                 }
                 Ok(Command::Exec { id, arguments, working_directory, environment, timeout, resources, session, reply }) => {
-                    let key = Key::new(base.wrapping_add(next), identity.epoch);
+                    let key = Key::new(base.wrapping_add(next), generation);
                     next += 1;
                     let mut timers = Timers::new(EXEC_GRACE, EXEC_SETTLEMENT);
                     if let Some(timeout) = timeout {
@@ -890,7 +1247,7 @@ fn pump(client: &mut Client, commands: &Receiver<Command>, events: &impl Fn(Even
                     }
                 }
             }
-            Err(ClientError::Session(HostConnectionError::TimedOut)) => {}
+            Err(error) if error.is_timed_out() => {}
             Err(error) => {
                 lose_all(&mut running, events, &format!("the control session ended: {error}"));
                 return;

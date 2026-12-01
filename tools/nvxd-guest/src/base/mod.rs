@@ -31,3 +31,6 @@ pub mod gpt;
 pub mod guest;
 pub mod protocol;
 pub mod uuid;
+
+#[cfg(test)]
+pub(crate) mod tests;

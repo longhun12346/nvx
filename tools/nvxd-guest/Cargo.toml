@@ -20,7 +20,7 @@ name = "runtime_adapter"
 # does. Without features, the adapter builds against the protocol-only `nvx`.
 default = []
 # The host program: the host API of `nvx` and the `runtime-adapter-host` binary.
-host = ["nvx/host", "dep:serde_json"]
+host = ["nvx/host", "dep:serde_json", "dep:sha2"]
 # The guest agent: the guest API of `nvx` and the `runtime-adapter-guest` binary, which builds as a
 # static `x86_64-unknown-linux-musl` executable.
 guest = ["nvx/guest", "dep:nix", "dep:libc", "dep:getrandom"]
@@ -35,6 +35,7 @@ nvx = { path = "../../nvx", default-features = false }
 # The host program records each launch in the sandbox's store as JSON, with the persisted form of
 # its plan. The host side of `nvx` depends on the same release.
 serde_json = { version = "1.0.120", optional = true }
+sha2 = { version = "0.10", optional = true }
 
 # The guest agent's PID 1 collects the status of every child and ends the unrelated one, its
 # worker polls its nonblocking session and executions, its probes read how much space a file
@@ -67,6 +68,11 @@ getrandom = { version = "0.4", optional = true }
 # depends on the same release, with `term` among its own features.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { version = "0.31.3", default-features = false, features = ["ptrace", "term"] }
+
+[dev-dependencies]
+proptest = "1.12.0"
+serde_json = "1.0.120"
+tempfile = "3.10"
 
 # The binary has no unit tests.
 [[bin]]

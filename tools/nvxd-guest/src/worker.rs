@@ -68,83 +68,13 @@
 //! A restore of a template's snapshot starts a clone, on x86_64, whose worker, the template's,
 //! repairs the restore, as the `capture` module describes, behind its fence of workload admission,
 //! which stays closed. The worker then serves the clone's session with `work_clone`, through the
-//! clone's activation, `nvx::guest::clone::Activation`, which the `activation` module drives:
+//! clone's activation, `nvx::guest::restore::GuestRestore`, which the `activation` module drives:
 //!
-//! 1. The session that the template attached before its capture, and whose first epoch it
-//!    acknowledged, resumes on the same tty: the worker attaches none, and acknowledges the reset
-//!    that the restore queued, the only one that the clone reads, which ends the activation's
-//!    transport bootstrap and restricts the session.
-//! 2. The host sends one `Activate`, whose body is the canonical encoding of a clone's
-//!    `crate::base::activation::ActivationRecord`. The activation decodes and checks it, and checks the
-//!    resources that it expects against those that the repair found, before anything has a side
-//!    effect.
-//! 3. The worker applies the record through `RootOperations::apply`, which runs
-//!    `nvx::guest::clone::apply`: it assembles the root from the template's devices, with the
-//!    record's image, upper, and overlay mode, once the kernel reread the partition table of a
-//!    GPT disk, over a fresh upper, waiting for each device until the activation's deadline at the
-//!    latest, so that the application ends by then, and checks the account of the record's workload
-//!    identity, if it has one, in the assembled root, as the worker of a VM that boots cold does
-//!    for a root configuration. If the record asks for a generated machine ID, it then generates
-//!    one, once, after the repair's reseed. If the record has an export, it mounts the host export
-//!    out of the root, through the template's host filesystem device, `capture::FILESYSTEM_TAG`, as
-//!    the worker of a VM that boots cold mounts the one that its command line names, and if the
-//!    record's network names a DNS server, it writes a resolver file that names it. If the record's
-//!    network publishes the workload's listeners, it starts their announcer,
-//!    `/sbin/nvx-ingress inherit GATEWAY_IPV4`, from a UDP socket that it binds to a privileged
-//!    source port, to the gateway that the template's kernel command line names, as NVX's `/init`
-//!    starts it at a cold boot whose policy publishes them: the template, captured under a policy
-//!    that publishes nothing, runs none. It then binds the generated machine ID read-only over the
-//!    root's `/etc/machine-id`, and the resolver file over its `/etc/resolv.conf`, in the worker's
-//!    mount namespace, which each execution's copies. The template bootstrapped the guest for its
-//!    root with its own configuration before its capture, so the clone has its cgroups.
-//! 4. Once it took what the session received while the application ran, which came before `Ready`,
-//!    it completes the activation, which opens the fence, and answers `Ready`, which reports that
-//!    the activation applied, with the record's transaction, after the guest agent's build, to the
-//!    `Activate` and to each retry of it, byte for byte, that came meanwhile, which joins the
-//!    application. Anything else that came meanwhile, a reset included, fails the activation, as
-//!    before the application, so the host waits for `Ready` before it sends the mapping table or
-//!    the start.
-//! 5. It then serves the host's order as after a cold boot: the mapping table that the record
-//!    announces, which it maps from the record's export, the start, the executions, the probes, and
-//!    the stop. The record's workload identity, if it has one, is the whole sandbox's, as a root
-//!    configuration's is, so that executions name none, every execution takes the record's
-//!    hostname, and a clone's executions run in the cgroups of the template's bootstrap. On the
-//!    stop, the worker stops the announcer, closes the export's root, and removes the binds of the
-//!    application before it tears the root down, since they keep the root's mounts busy, through
-//!    `nvx::guest::clone::Applied::teardown`. It also answers the probe
-//!    `activation::ACTIVATION_PROBE`, with when the events of the clone's activation and order
-//!    happened, after the repair's acknowledgement of the restore.
-//!
-//! The application leaves out one of the record's settings. The endpoint of its network's proxy,
-//! which `nvx::guest::clone::Applied::proxy` returns, is the host's to tell the workloads, as
-//! after a cold boot: the host program's `exec` gives each execution the proxy's URL in its
-//! environment, from the plan of the VM's network, so that an execution's environment stays
-//! exactly its start's. A clone's executions enter the root with the publication of listeners
-//! that the record's network names, published under a policy that publishes them, and unpublished
-//! otherwise, a clone without a network included. The worker polls the pidfd of the announcer of
-//! a record that publishes them with the session's stream, in its loop, and nothing else: once
-//! the announcer ended, before the clone is ready or after, the gateway keeps publishing the
-//! listeners that it last announced, and learns of no later change of them, so the activation
-//! fails finally with `crate::base::protocol::status`'s `ACTIVATION_NETWORK`, as an application whose
-//! announcer could not start does.
-//!
-//! Until the clone is ready, its session takes nothing but that `Activate`: another reset, any
-//! other message, a `Stop` and a `Ping` included, an `Activate` that the activation refuses, one
-//! whose header announces more bytes than a record can have, which the framing refuses before it
-//! takes any byte of its body, and the passing of the activation's deadline, which ends
-//! `activation::ACTIVATION_TIMEOUT` after the repair's acknowledgement of the restore, fail the
-//! activation finally, as does an application that failed, which nothing retries. Once the clone
-//! is ready, the worker answers a retry of the same `Activate`, byte for byte, with the same
-//! `Ready`, without applying it again, and fails the activation on another. A failed activation
-//! ends the worker, and with it the VM, with the status of `crate::base::protocol::status` of the
-//! failure's class, from 50 to 58, as `activation::failure_status` selects it, once the worker
-//! dropped its executions and wrote what it queued, for at most [`UNACTIVATED_DRAIN`], so that a
-//! stream that takes nothing, as once the broker failed, does not keep the clone from ending, and
-//! whatever the stream does then. A broker that closes the stream before the clone is ready ends
-//! it the same way, with [`SESSION_STATUS`], as [`Worked::Abandoned`] tells, and once the clone is
-//! ready, as the worker of a VM that boots cold ends. The worker of a VM that boots cold, which
-//! has no activation, refuses an `Activate` as it refuses any message that it does not take in
-//! its state.
+//! The worker applies the restore packet before reading the control session. It uses the
+//! capture's trusted workload account, cgroups and session storage settings. The record supplies
+//! this VM's root, mappings, network and view. An empty Activate requests Ready, which echoes
+//! the transaction. The host then sends MAPS and Start in the cold-boot order. The `activation`
+//! module handles resets, deadlines, application failures and teardown.
 //!
 //! # The mapping table and the start
 //!
@@ -553,7 +483,7 @@ pub trait RootOperations: EntryOperations {
     fn announcer_ended(&mut self) -> Option<String>;
 
     /// Applies `record`, the record of the Activate that a clone's activation accepted, to the
-    /// clone, as `nvx::guest::clone::apply` does, with `template`, the inputs of the root's
+    /// clone, as `crate::base::guest::apply::apply` does, with `template`, the inputs of the root's
     /// assembly that the clone's template captured, by `deadline`, the activation's, if any, until
     /// which it waits for each device at the latest, and keeps the root that it assembled, with the
     /// runtime's binds that it made on it, which the [teardown](Self::teardown) removes first, the
@@ -566,7 +496,7 @@ pub trait RootOperations: EntryOperations {
     ///
     /// Returns the identity in which every execution runs, that of the record's workload identity,
     /// whose account the application checked in the assembled root, if the record has one. Fails
-    /// as `nvx::guest::clone::apply` does, with an [`ApplyError`].
+    /// as `crate::base::guest::apply::apply` does, with an [`ApplyError`].
     #[cfg(target_arch = "x86_64")]
     fn apply(
         &mut self,
@@ -607,7 +537,7 @@ pub enum Worked {
         /// The status of `crate::base::protocol::status` of the failure's class, with which the worker
         /// ends.
         status: u8,
-        /// The failure, as `nvx::guest::clone::ActivationFailure` describes it: the state in which
+        /// The failure, as `nvx::guest::restore::GuestRestoreFailure` describes it: the state in which
         /// the activation failed, and its cause.
         problem: String,
     },
@@ -652,14 +582,14 @@ pub fn work<S: Read + Write + AsFd>(
 /// as the [module documentation](self#clones) describes, until the host stops the worker, the
 /// activation fails, or the broker closes the stream.
 ///
-/// `activation` is `nvx::guest::clone::Activation::new` of the clone that the worker repaired,
+/// `activation` is `nvx::guest::restore::GuestRestore::new` of the clone that the worker repaired,
 /// behind the fence that its capture's barrier handed over closed, in its transport bootstrap.
 /// `session` is the guest's role of the session that the template's VM attached on the same tty
 /// before its capture, and whose first epoch it acknowledged, which the reset that the restore
 /// queued starts again: the worker attaches no session. `template` holds the inputs of the root's
 /// assembly that the template captured, with which the worker [applies](RootOperations::apply)
 /// the record of the host's `Activate`. `acknowledged` is when the repair acknowledged the
-/// restore, `nvx::guest::clone::Repaired::acknowledged_at`, if it did, from which the
+/// restore, `nvx::guest::snapshot::Repaired::acknowledged_at`, if it did, from which the
 /// `activation::ACTIVATION_PROBE` reports the events of the clone, with `repair_delay`, how long
 /// the worker waited before the repair, for tests, if the template set a delay.
 ///
@@ -1634,7 +1564,7 @@ impl RootOperations for LibraryRoot {
     }
 
     /// Runs `crate::base::guest::root::Root::teardown`, once it closed the host export's root, which keeps
-    /// the export busy, and, for a clone, `nvx::guest::clone::Applied::teardown`, which stops the
+    /// the export busy, and, for a clone, `crate::base::guest::apply::Applied::teardown`, which stops the
     /// announcer that the application started, if any, and removes the runtime's binds that the
     /// application made on the root first, since they keep the root's mount busy too. A root whose
     /// teardown failed keeps its mounts.
@@ -1701,7 +1631,7 @@ impl RootOperations for LibraryRoot {
     }
 
     /// Lends the pidfd of the announcer that a clone's application started, through
-    /// `nvx::guest::clone::Applied::announcer`.
+    /// `crate::base::guest::apply::Applied::announcer`.
     fn announcer(&self) -> Option<BorrowedFd<'_>> {
         match &self.root {
             #[cfg(target_arch = "x86_64")]
@@ -1729,7 +1659,7 @@ impl RootOperations for LibraryRoot {
         }
     }
 
-    /// Runs `nvx::guest::clone::apply`, and keeps the root and the runtime's binds that it made,
+    /// Runs `crate::base::guest::apply::apply`, and keeps the root and the runtime's binds that it made,
     /// the announcer that it started, if any, and the root of the host export that it mounted, if
     /// the record has one, from which the worker maps the host's mapping table, as after a cold
     /// boot.

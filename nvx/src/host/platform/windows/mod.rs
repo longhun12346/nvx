@@ -44,8 +44,9 @@ pub(crate) use self::log_claim::{claim_log, log_claim_held, log_released, serves
 pub(crate) use self::private::{
     check_snapshot_dir, check_vm_dir, create_vm_dir, make_sparse, private_file_problem,
 };
+pub(crate) use self::private::rename_no_replace;
 #[cfg(feature = "cli")]
-pub(crate) use self::private::{check_store_dir, create_store_dir, rename_no_replace};
+pub(crate) use self::private::{check_store_dir, create_store_dir};
 // Only the CLI, which checks the processes that its records name, and the tests, which name the
 // processes that they start, read a process's start time on Windows.
 #[cfg(any(test, feature = "cli"))]

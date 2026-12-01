@@ -46,8 +46,9 @@ use nvx::host::store::ArtifactIdentity;
 use nvx::host::template::{BlockGeometry, Capture, CaptureClass, Invariants};
 use crate::base::protocol::root::ImageFormat;
 use crate::base::uuid::Uuid;
-use nvx::{Hypervisor, Result};
+use nvx::host::runtime::Hypervisor;
 
+use crate::error::{Error, Result};
 use crate::layered::plan;
 use crate::runtime::Runtime;
 use crate::template::{MAX_REPAIR_DELAY, parse_repair_delay};
@@ -237,10 +238,10 @@ fn physical_block_size(path: &Path) -> Result<u32> {
     use std::os::unix::fs::MetadataExt as _;
 
     let metadata = std::fs::metadata(path).map_err(|error| {
-        nvx::Error::io(format!("cannot read the metadata of {}", path.display())).with_source(error)
+        Error::io(format!("cannot read the metadata of {}", path.display())).with_source(error)
     })?;
     u32::try_from(metadata.blksize()).map_err(|_| {
-        nvx::Error::unsupported(format!(
+        Error::unsupported(format!(
             "the block size {} of {} does not fit 32 bits",
             metadata.blksize(),
             path.display()

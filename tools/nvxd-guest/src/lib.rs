@@ -8,9 +8,9 @@
 //!   items that `nvx` has without features, with the adapter's own [`frame`]s, the bodies of its
 //!   messages about a layered [`root`], its [`probe`]s, and [`exec`]utions, and the kernel command
 //!   line and statuses of its [`template`] mode;
-//! - host-only, with the `host` feature: the host API too, and the host program, in the `host`,
-//!   `runtime`, `initramfs`, `staged`, `sharing`, `layered`, `capture`, `clone`, `generations`, and
-//!   `hook` modules and the `runtime-adapter-host` binary;
+//! - host-only, with the `host` feature: the host API too, and the migrated host program in the
+//!   `host`, `runtime`, `initramfs`, and `error` modules. The old template and sandbox-store
+//!   modules are being migrated separately and are not part of this default host build;
 //! - guest-only, with the `guest` feature: the guest API too, and the guest agent, in the `guest`
 //!   and `worker` modules and the `runtime-adapter-guest` binary, a static
 //!   `x86_64-unknown-linux-musl` executable.
@@ -21,20 +21,15 @@
 //! client attaches to the session with the launch capability and sends those requests.
 //!
 //! The host program runs the guest agent in VMs of NVX's artifacts, in place of NVX's managed
-//! agent, through NVX's supervisor: `runtime-adapter-host launch` starts a VM, and later
+//! agent, through NVX's host VM API: the sidecar starts a VM, and later
 //! processes reattach to it and stop it with `runtime-adapter-host reattach` and `stop`, as an
 //! orchestrator does after it restarts. The `runtime` module takes the VMs' runtime identity from
 //! NVX's identity of its artifacts, with the guest agent's build in it, and the `initramfs` module
 //! writes the initramfs that puts the guest agent in place of the managed agent, where
 //! `runtime-adapter-guest init` serves the VM's control tty.
 //!
-//! The host program also launches VMs with a layered root, of an image over an upper, which it
-//! stages in the `staged` module, plans with NVX's typed plan for an adapter's own guest, which
-//! also renders the VM's network, if any, and hands OpenVMM as the files that its checks of the
-//! staged bindings opened, in the `layered` module, with the host directories and files that it
-//! shares with the root, whose export the `sharing` module plans with NVX's `filesystem::plan`. Its
-//! step hook, in the `hook` module, lets tests pause a launch, or end it as a crash would, at a
-//! named step. In those VMs, the guest agent's PID 1 starts a worker, in the `worker` module, which
+//! The host program launches VMs with a layered root and a static export plan through NVX's public
+//! host API. In those VMs, the guest agent's PID 1 starts a worker, in the `worker` module, which
 //! assembles the root through `crate::base::guest::root` outside PID 1, as the host's root configuration of
 //! the [`root`] module asks, applies the host's mapping table from the host export, and runs the
 //! [`probe`]s with which the host checks the root. The host runs that order, in the `host` module:
@@ -45,41 +40,21 @@
 //! publication of listeners that the root configuration names, and the host gives them the URL of
 //! the network's proxy, if any, in their environment.
 //!
-//! A VM whose kernel command line names the platform snapshot tier is a template's, which the
-//! worker captures before it assembles any root, so that every clone of the snapshot attaches a
-//! root of its own, in [`template`] mode. The host program's `runtime-adapter-host create`
-//! captures such a VM through NVX's template store, which publishes the snapshot as a generation
-//! of a template, in the `capture` module. In each clone, the worker repairs the restore, then
-//! activates the clone with the host's `Activate`, whose record the guest library applies, answers
-//! `Ready` with the activation, and serves the host's order as after a cold boot. On the host, the
-//! `host` module's clone order is the framing through which the restore sequence of
-//! `nvx::host::template` activates a clone and starts its sandbox, and the host program's
-//! `runtime-adapter-host start` starts a clone of a generation in a sandbox of its own, which
-//! leases the generation, in the `clone` module. Its `run` runs one execution in such a clone,
-//! then tears the clone down. The host program's `refresh` captures a new generation, `list` and
-//! `inspect` report the store's generations, and `remove` retires one, in the `generations`
-//! module, which also decides which generations the host program evicts.
+//! Snapshot and template support remains outside the production host feature while its NVX 0.2
+//! public API port is completed.
 
-#[cfg(feature = "host")]
-pub mod capture;
-#[cfg(feature = "host")]
-pub mod clone;
 pub mod base;
 pub mod contract;
+#[cfg(feature = "host")]
+pub mod error;
 pub mod exec;
 pub mod frame;
-#[cfg(feature = "host")]
-pub mod generations;
 #[cfg(all(feature = "guest", target_os = "linux"))]
 pub mod guest;
-#[cfg(feature = "host")]
-pub mod hook;
 #[cfg(feature = "host")]
 pub mod host;
 #[cfg(feature = "host")]
 pub mod initramfs;
-#[cfg(feature = "host")]
-pub mod layered;
 pub mod probe;
 pub mod resolver;
 pub mod root;
@@ -88,9 +63,7 @@ pub mod session;
 #[cfg(feature = "host")]
 pub mod runtime;
 #[cfg(feature = "host")]
-pub mod sharing;
-#[cfg(feature = "host")]
-pub mod staged;
+pub mod snapshot;
 pub mod template;
 #[cfg(all(feature = "guest", target_os = "linux"))]
 pub mod worker;

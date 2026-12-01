@@ -464,6 +464,7 @@ method nvx::host::runtime::IdentityPart::name
 struct nvx::host::runtime::LaunchOptions
 field nvx::host::runtime::LaunchOptions::control_auth_timeout
 field nvx::host::runtime::LaunchOptions::guest_shutdown
+field nvx::host::runtime::LaunchOptions::vmm_arguments
 const nvx::host::runtime::MAX_IDENTITY_LEN
 struct nvx::host::runtime::Runtime
 field nvx::host::runtime::Runtime::cpu_profile
@@ -587,6 +588,7 @@ field nvx::host::snapshot::TimeContract::lineage
 field nvx::host::snapshot::TimeContract::tsc_frequency_hz
 field nvx::host::snapshot::TimeContract::tsc_tolerance_ppm
 fn nvx::host::snapshot::finish_capture
+fn nvx::host::snapshot::publish_capture
 mod nvx::host::vm
 struct nvx::host::vm::Attached
 field nvx::host::vm::Attached::connection

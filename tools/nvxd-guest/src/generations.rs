@@ -52,7 +52,7 @@
 
 use std::time::Instant;
 
-use nvx::Result;
+use crate::error::{Error, Result};
 use crate::base::activation::StoreGeneration;
 use nvx::host::template::{
     ClassIdentity, Eligibility, Generation, HostTime, Lease, Retirement, Store,
@@ -124,7 +124,7 @@ pub fn entry(store: &Store, generation: StoreGeneration, now: &HostTime) -> Resu
         } else {
             "never published"
         };
-        return Err(nvx::Error::not_found(format!(
+        return Err(Error::not_found(format!(
             "the template store {} {why} a generation {generation}",
             store.dir().display()
         )));

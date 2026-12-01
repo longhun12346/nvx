@@ -194,7 +194,6 @@ pub(crate) fn make_sparse(_file: &File) -> io::Result<()> {
 }
 
 /// Fails: this host makes no template's files.
-#[cfg(feature = "cli")]
 pub(crate) fn rename_no_replace(_from: &Path, _to: &Path) -> io::Result<()> {
     Err(unsupported())
 }

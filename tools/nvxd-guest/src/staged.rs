@@ -16,7 +16,7 @@ use nvx::host::sandbox::distro::{DISTRO_POLICY_REVISION, DistroBinding};
 use nvx::host::sandbox::scratch::ScratchBinding;
 use crate::base::protocol::root::ImageFormat;
 use crate::base::uuid::Uuid;
-use nvx::{Error, Result};
+use crate::error::{Error, Result};
 use serde_json::{Value, json};
 
 use crate::layered::{self, Bindings};

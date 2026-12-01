@@ -72,7 +72,7 @@ use nvx::host::sandbox::{
 use nvx::protocol::HostMap;
 use crate::base::protocol::root::{ImageFormat, RootImage};
 use crate::base::uuid::Uuid;
-use nvx::{Error, Result};
+use crate::error::{Error, Result};
 use serde_json::{Value, json};
 
 use crate::exec::Start;

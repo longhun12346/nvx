@@ -12,7 +12,6 @@ use nix::sys::stat::Mode;
 use nix::unistd::Uid;
 
 use super::STORE_DIR_MODE;
-#[cfg(feature = "cli")]
 use crate::host::sys;
 use crate::host::sys::{Errno, GROUP_AND_OTHER_BITS};
 
@@ -138,7 +137,6 @@ pub(crate) fn make_sparse(_file: &File) -> io::Result<()> {
 /// Renames `from` to `to` unless `to` exists, which it leaves as it is, failing with
 /// [`io::ErrorKind::AlreadyExists`]: `renameat2` with `RENAME_NOREPLACE`, which a filesystem that
 /// cannot rename without replacing refuses.
-#[cfg(feature = "cli")]
 pub(crate) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     sys::rename_no_replace(from, to)
 }

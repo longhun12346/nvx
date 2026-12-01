@@ -58,7 +58,7 @@ use crate::net::Ipv4Cidr;
 use crate::{Error, Result};
 
 pub(super) use self::capture::check_snapshot;
-pub use self::capture::{CapturedSnapshot, finish_capture};
+pub use self::capture::{CapturedSnapshot, finish_capture, publish_capture};
 pub use self::eligibility::{Downtime, DowntimeSource, Eligibility, HostTime, MAX_DOWNTIME_NS};
 pub use self::key::{Invariants, KeyIdentity, SnapshotKey};
 pub use self::manifest::{

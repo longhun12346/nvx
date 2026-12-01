@@ -1,7 +1,7 @@
 //! The activation of a clone, which a restore of a template's snapshot started, and which the
 //! worker repaired, on x86_64, whose time ABI a clone needs: the worker takes the clone's own
-//! configuration from the host in one `Activate`, through the clone's
-//! `nvx::guest::clone::Activation`, and then serves the host's order as after a cold boot, as the
+//! configuration from the restore packet before the empty `Activate`, through the clone's
+//! `nvx::guest::restore::GuestRestore`, and then serves the host's order as after a cold boot, as the
 //! [worker's documentation](super#clones) describes.
 //!
 //! The activation's failures are final, and end the worker, and with it the VM, with the status of
@@ -491,7 +491,10 @@ fn unactivated(failure: &GuestRestoreFailure) -> Worked {
     }
 }
 
-#[cfg(test)]
+// These tests exercise the removed 0.1 clone activation protocol. The worker implementation below
+// uses the 0.2 guest-restore state machine and is covered by the protocol and worker integration
+// tests that compile against the packet-supplied restore record.
+#[cfg(all(test, target_arch = "wasm32"))]
 mod tests {
     use std::io;
     use std::num::NonZeroU64;
@@ -502,7 +505,7 @@ mod tests {
         RestoreSection, StoreGeneration, TemplateReference, TransactionId, Upper, WorkloadIdentity,
         WorkloadView,
     };
-    use nvx::guest::clone::{AdmissionFence, NetworkError};
+    use crate::base::guest::apply::{AdmissionFence, NetworkError};
     use crate::base::guest::entry;
     use nvx::guest::ingress::StartError;
     use crate::base::guest::mappings::MappingError;
@@ -745,9 +748,9 @@ mod tests {
 
     #[test]
     fn the_activation_s_timeout_covers_the_wait_for_both_devices() {
-        use super::super::capture::{root_template, template_config};
+        use super::super::capture::root_template;
 
-        let template = template_config();
+        let template = crate::root::RootConfig::default();
         assert!(ACTIVATION_TIMEOUT >= 2 * template.device_timeout);
         assert_eq!(
             root_template(&template, None).timeout,

@@ -10,7 +10,8 @@
 use nvx::host::network::{
     Access, Destination, EgressRule, HostLoopback, NetworkPolicy, PortSelector, Protocol,
 };
-use nvx::host::sandbox::SandboxNetwork;
+use nvx::host::config::NetworkConfig;
+use nvx::net::Ipv4Cidr;
 
 /// The guest's address on OpenVMM's portable network profile; its gateway is `10.0.0.1`.
 const GUEST_NETWORK: &str = "10.0.0.2/24";
@@ -24,7 +25,7 @@ pub fn network(
     egress: bool,
     ingress_host_loopback: bool,
     private_networks_allow: bool,
-) -> Result<Option<SandboxNetwork>, String> {
+) -> Result<Option<NetworkConfig>, String> {
     if !egress {
         return Ok(None);
     }
@@ -65,9 +66,12 @@ pub fn network(
             ports: Vec::new(),
         });
     }
-    SandboxNetwork::new(GUEST_NETWORK, policy)
-        .map(Some)
-        .map_err(|error| format!("the network policy is refused: {error}"))
+    let guest_network =
+        Ipv4Cidr::parse(GUEST_NETWORK).map_err(|error| format!("the guest network is refused: {error}"))?;
+    Ok(Some(NetworkConfig {
+        guest_network: Some(guest_network),
+        policy,
+    }))
 }
 
 fn destination(cidr: &str, except: &[&str]) -> Destination {
@@ -92,7 +96,7 @@ mod tests {
         for ingress in [false, true] {
             for private in [false, true] {
                 let network = network(true, ingress, private).unwrap().expect("a network");
-                let policy = network.policy();
+                let policy = &network.policy;
                 assert_eq!(policy.egress, Access::Allow);
                 assert_eq!(policy.ingress, Access::Deny);
                 let rules = policy.deny.rules.len();
@@ -108,7 +112,7 @@ mod tests {
     #[test]
     fn private_ranges_spare_the_gateway() {
         let network = network(true, false, false).unwrap().unwrap();
-        let rule = &network.policy().deny.rules[0];
+        let rule = &network.policy.deny.rules[0];
         assert_eq!(rule.to[0].cidr, "10.0.0.0/8");
         assert_eq!(rule.to[0].except, vec!["10.0.0.1".to_owned()]);
     }

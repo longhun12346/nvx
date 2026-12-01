@@ -193,6 +193,51 @@ fn finish_writes_matching_metadata_and_only_its_three_entries_are_published() {
 }
 
 #[test]
+fn publish_capture_preserves_the_source_and_never_replaces_a_destination() {
+    let fixture = Fixture::new();
+    let proof = exited();
+    let key = fixture.finish(&proof).unwrap().key;
+    let destination = fixture.dir.path().parent().unwrap().join("published");
+    assert!(publish_capture(&fixture.dir, &fixture.dir.path().join("nested")).is_err());
+    assert!(publish_capture(&fixture.dir, &fixture.dir.path().join("..").join("outside")).is_err());
+    publish_capture(&fixture.dir, &destination).unwrap();
+    assert_eq!(Snapshot::open(&destination).unwrap().key(), &key);
+    assert_eq!(fs::read_dir(&destination).unwrap().count(), 3);
+    assert!(fixture.dir.path().join(KEY_FILE).is_file());
+    assert!(publish_capture(&fixture.dir, &destination).unwrap_err().to_string().contains("already exists"));
+    assert_eq!(Snapshot::open(&destination).unwrap().key(), &key);
+}
+
+#[test]
+fn failed_staging_leaves_no_partial_destination_and_can_be_retried() {
+    let fixture = Fixture::new();
+    let key = fixture.finish(&exited()).unwrap().key;
+    let source = fixture.dir.path();
+    let parent = source.parent().unwrap();
+    let alias = parent.join("alias");
+    #[cfg(windows)]
+    crate::host::tests::junction(&alias, parent);
+    #[cfg(target_os = "linux")]
+    std::os::unix::fs::symlink(parent, &alias).unwrap();
+    assert!(publish_capture(&fixture.dir, &alias.join("published")).is_err());
+    #[cfg(windows)]
+    fs::remove_dir(&alias).unwrap();
+    #[cfg(target_os = "linux")]
+    fs::remove_file(&alias).unwrap();
+
+    let destination = parent.join("published");
+    write_private(&source.join(KEY_FILE), b"invalid key").unwrap();
+    assert!(publish_capture(&fixture.dir, &destination).is_err());
+    assert!(!destination.exists());
+    assert!(fs::read_dir(source).unwrap().all(|entry| {
+        !entry.unwrap().file_name().to_string_lossy().starts_with(".publish-")
+    }));
+    write_private(&source.join(KEY_FILE), &key.to_bytes()).unwrap();
+    publish_capture(&fixture.dir, &destination).unwrap();
+    assert_eq!(Snapshot::open(&destination).unwrap().key(), &key);
+}
+
+#[test]
 fn finish_refuses_absent_and_unsuccessful_capture_outcomes() {
     let proof = exited();
     let fixture = Fixture::new();

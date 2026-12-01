@@ -1249,6 +1249,7 @@ pub(in crate::host) fn runtime_arguments(runtime: &Runtime) -> Result<Vec<OsStri
             timeout.as_millis().to_string().into(),
         ]);
     }
+    arguments.extend(runtime.options.vmm_arguments.iter().cloned());
     Ok(arguments)
 }
 

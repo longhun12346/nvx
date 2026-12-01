@@ -9,12 +9,13 @@ use serde_json::json;
 
 use super::{
     CaptureContext, DESCRIPTION_FILE, KEY_FILE, MANIFEST_NAME, OPENVMM_DIR, SNAPSHOT_ARTIFACTS,
-    SnapshotKey, SnapshotManifest, check_openvmm,
+    Snapshot, SnapshotKey, SnapshotManifest, check_openvmm,
 };
 use crate::hex::hex;
 use crate::host::platform::{self, open_regular, read_at_most, sync_dir, write_private};
 use crate::host::process::Exited;
 use crate::host::vm_directory::{OUTCOME, VmDir};
+use crate::host::vm::create_private_dir;
 use crate::{Error, ErrorKind, Result};
 
 /// Longest outcome report of a capture's VM that the capture reads, in bytes.
@@ -96,6 +97,72 @@ pub fn finish_capture(
     write_private(&dir.path().join(DESCRIPTION_FILE), &description)?;
     sync_dir(dir.path())?;
     Ok(CapturedSnapshot { key })
+}
+
+/// Publishes the three snapshot entries together, without overwriting a destination.
+///
+/// The caller keeps the finished capture immutable until it removes its VM directory. Staging
+/// uses hard links within that directory, so failure leaves all source entries available for a
+/// retry. The destination parent must exist on the same filesystem and remain stable. A crash
+/// before publication can leave a private staging directory alongside the original entries.
+/// Failure to sync the parent after the rename reports that the snapshot was already published.
+pub fn publish_capture(source: &VmDir, destination: &Path) -> Result<()> {
+    use std::path::Component;
+
+    let source = VmDir::open(source.path())?;
+    if destination.components().any(|part| part == Component::ParentDir)
+        || destination.file_name().is_none()
+    {
+        return Err(Error::unsupported("a snapshot destination needs a name and no '..'"));
+    }
+    let destination = std::path::absolute(destination)
+        .map_err(|error| super::entry_error(destination, error))?;
+    let parent = destination.parent().expect("destination has a name");
+    for ancestor in parent.ancestors() {
+        let metadata = fs::symlink_metadata(ancestor).map_err(|e| super::entry_error(ancestor, e))?;
+        if !metadata.is_dir() || platform::is_reparse_point(&metadata) {
+            return Err(Error::io(format!("snapshot parent {} is not a plain directory", ancestor.display())));
+        }
+    }
+    let canonical = |path: &Path| fs::canonicalize(path).map_err(|e| super::entry_error(path, e));
+    if canonical(parent)?.starts_with(canonical(source.path())?) {
+        return Err(Error::unsupported("cannot publish inside the capture VM directory"));
+    }
+    match fs::symlink_metadata(&destination) {
+        Ok(_) => return Err(Error::io(format!("snapshot destination {} already exists", destination.display()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(super::entry_error(&destination, error)),
+    }
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce)
+        .map_err(|error| Error::other("cannot name snapshot staging").with_source(error))?;
+    let staging = source.path().join(format!(".publish-{}", hex(&nonce)));
+    create_private_dir(&staging)?;
+    let result = (|| {
+        let openvmm = source.path().join(OPENVMM_DIR);
+        check_openvmm(&openvmm)?;
+        create_private_dir(&staging.join(OPENVMM_DIR))?;
+        let link = |from: &Path, to: &Path| {
+            super::check_file(from)?;
+            fs::hard_link(from, to).map_err(|error| super::entry_error(to, error))
+        };
+        for name in SNAPSHOT_ARTIFACTS {
+            link(&openvmm.join(name), &staging.join(OPENVMM_DIR).join(name))?;
+        }
+        for name in [KEY_FILE, DESCRIPTION_FILE] {
+            link(&source.path().join(name), &staging.join(name))?;
+        }
+        Snapshot::open(&staging)?;
+        sync_dir(&staging.join(OPENVMM_DIR))?;
+        sync_dir(&staging)?;
+        platform::rename_no_replace(&staging, &destination)
+            .map_err(|error| super::entry_error(&destination, error))
+    })();
+    if let Err(error) = result {
+        fs::remove_dir_all(&staging).map_err(|cleanup| Error::io(format!("{error}; cannot remove staging {}: {cleanup}", staging.display())))?;
+        return Err(error);
+    }
+    sync_dir(parent).map_err(|error| Error::io(format!("snapshot published at {}, but its directory sync failed: {error}", destination.display())))
 }
 
 /// The outcome report of a VM, as OpenVMM writes it, of which a capture reads the outcome.

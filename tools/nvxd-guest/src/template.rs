@@ -89,6 +89,9 @@ mod openvmm {
 /// line of a template's VM.
 pub const PLATFORM_TIER: &str = "nvx_snapshot_tier=platform";
 
+/// Trusted bootstrap settings placed in the capture initramfs.
+pub const BOOTSTRAP_FILE: &str = "/etc/nvxd-capture-config";
+
 /// The status with which the worker of a template's VM, and with it the VM, ends once [`boot`]
 /// refused its kernel command line, or the worker could not read it, or [`parse_repair_delay`]
 /// refused its [`REPAIR_DELAY_FILE`], or the worker could not read that.
@@ -96,7 +99,7 @@ pub const COMMAND_LINE_STATUS: u8 = 20;
 
 /// The base of the statuses with which the worker of a template's VM ends once a stage of its
 /// capture failed: this base plus the stage's number, in the order in which
-/// `nvx::guest::clone::CaptureStage` declares the stages, from 21 for the fence to 28 for the
+/// `nvx::guest::snapshot::CaptureStage` declares the stages, from 21 for the fence to 28 for the
 /// release, or 29 for a stage that the worker does not know.
 pub const CAPTURE_STATUS_BASE: u8 = 20;
 
@@ -267,7 +270,7 @@ mod tests {
     /// The tokens that the platform tier's allowlist holds whole: the consoles, the reboot and
     /// panic settings, the sandbox's guest mode, NVX's configuration window, the tier itself, and
     /// the control tty.
-    const WHOLE: [&str; 9] = [
+    const WHOLE: [&str; 10] = [
         "earlycon=xe9",
         "console=hvc0",
         "console=hvc1",
@@ -277,6 +280,7 @@ mod tests {
         "nvx_config=0xd0010000,65536",
         PLATFORM_TIER,
         "nvx_control_tty=hvc2",
+        "quiet",
     ];
 
     #[test]
@@ -342,7 +346,6 @@ mod tests {
             "driver_async_probe=virtio_mmio",
             "init=/bin/sh",
             "rdinit=/bin/sh",
-            "quiet",
             "--",
             "--=1",
         ] {
@@ -374,7 +377,7 @@ mod tests {
                 .collect();
             assert_eq!(names, [&b"virtnet_dns"[..], b"quiet"], "{token:?}");
         }
-        assert!(!is_platform_token(b"quiet"));
+        assert!(is_platform_token(b"quiet"));
     }
 
     #[test]
@@ -479,7 +482,6 @@ mod tests {
     #[test]
     fn template_mode_refuses_a_token_outside_the_allowlist() {
         for token in [
-            "quiet",
             "init=/bin/sh",
             "console=ttyS0",
             "nvx_config=0xd0010000,65537",
@@ -531,10 +533,7 @@ mod tests {
         // what follows either in a platform token's value is a parameter of its own. Before the
         // no-break space's 0xa0, its first byte, 0xc2, stays in the platform token, which is then
         // not text, and so not on the allowlist, which takes tokens as OpenVMM's text.
-        for (separator, refused) in [
-            ("\u{0b}", &b"quiet"[..]),
-            ("\u{a0}", b"virtnet_dns=10.0.2.3\xc2"),
-        ] {
+        for (separator, refused) in [("\u{a0}", b"virtnet_dns=10.0.2.3\xc2")] {
             let command_line = format!(
                 "{} virtnet_dns=10.0.2.3{separator}quiet\n",
                 TEMPLATE.trim_end()
@@ -547,10 +546,7 @@ mod tests {
         }
         let mut latin1 = format!("{} virtnet_dns=10.0.2.3", TEMPLATE.trim_end()).into_bytes();
         latin1.extend_from_slice(b"\xa0quiet\n");
-        assert_eq!(
-            boot(&latin1),
-            Err(CommandLineError::Token(b"quiet".to_vec()))
-        );
+        assert_eq!(boot(&latin1), Ok(Boot::Template { gateway: None }));
         assert_eq!(
             CommandLineError::Token(b"\xff=\x01".to_vec()).to_string(),
             "the kernel command line names the platform snapshot tier, but holds `\\xff=\\x01`, \

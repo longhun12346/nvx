@@ -1,8 +1,10 @@
 # nvxd
 
-> **Status: ported to the `nvx` library.** The sidecar drives the VM through `nvx` (the
-> supervisor, sessions and execution engine, as `tests/runtime-adapter` does) with the runtime
-> adapter's guest agent. Working, with the engine's protocol and launch arguments unchanged:
+See the [upstream migration guide](../../doc/nvx-upstream-migration.md) for component compatibility, migration steps, and release verification.
+
+> **Status: migration in progress.** The guest adapter's control connection, runtime identity and
+> VM launch path now use the `nvx` 0.2 public API. The engine's protocol and launch arguments remain
+> the compatibility target:
 > `ready`, `probe` with the real 128 MiB boot probe and its cache, several sessions on one shared
 > VM (session cap, queue, run slots, generation fences), `exec` with streamed stdout/stderr,
 > backpressure and exit events, cancel (`signal`) of queued and running executions, `exec.status`,
@@ -44,7 +46,7 @@
 > Cold start: the first `session.open` of a fresh sidecar, which boots the VM and mounts the workspace, takes about
 > 0.24 s on the Win11 development host (the previous stack took 0.19 s; before the prewarm it was 0.69 s) and about
 > 0.8 s on the nested Windows 10 VM (nested, not physical; the previous stack 0.59 s). The digests of the files a
-> launch uses, the staged EROFS image and the composed initramfs are computed once per process, on parallel threads,
+> launch uses, the EROFS identity and the composed initramfs are computed once per process, on parallel threads,
 > and prewarming starts with the process; nothing is cached across processes, so every launch re-verifies the
 > files it uses (about 85 ms of the remaining cost, deliberately kept). `NVXD_TRACE_PHASES=1` prints the phase
 > timings and `tests/cold_start.py` measures 12 fresh starts.
@@ -58,6 +60,19 @@
 > `NVX_OPENVMM`, `NVX_KERNEL`, `NVX_INITRD`, `NVX_DISTRO` (a distro with Python and Node for the
 > suites that run them) and `NVX_GUEST_AGENT`; `tests/behaviour_checks.py` exercises the
 > operations above on a live VM.
+
+Snapshot capture and restore are available as migration paths. `--capture DIR` creates a separate
+NVX 0.2 platform-capture VM, waits for its confirmed exit, validates the OpenVMM snapshot, and
+publishes `key.bin`, `snapshot.json`, and `openvmm/` atomically into a new private directory. The
+destination must not already exist. `--snapshot DIR` restores that snapshot using matching vCPU, memory and session capacity settings. The
+sidecar validates the snapshot, starts the restore packet with the guest-restore record, waits for
+OpenVMM's restore-ready event, and then continues through the existing mapping and execution
+protocol. The WHP regression `tests/snapshot.py` checks capture, both session modes and the first workload UID. The migration guide lists the tested assets and outstanding release gates.
+
+`tests/network_policy.py` boots both session modes and checks gateway DNS, host-loopback policy,
+TCP/UDP port ownership and publication. Pass `--host-private-ip` with an RFC 1918 IPv4 address
+of the test host to exercise both private-network settings against a test-owned listener.
+It accepts the same `--nvxd`, `--repo`, `--initrd` and asset environment variables as `tests/snapshot.py`.
 
 `nvxd` is the NVX sidecar. It owns the stdio frame protocol,
 session lifecycle, live-share reconciliation, and the OpenVMM-backed execution

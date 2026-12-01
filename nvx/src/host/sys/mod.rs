@@ -10,7 +10,7 @@
 //! through libc's `prctl` too, since `nix` does not wrap seccomp. The Windows platform module
 //! still calls `windows-sys` directly.
 
-#[cfg(all(feature = "cli", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 mod fs;
 #[cfg(feature = "cli")]
 mod interrupt;
@@ -22,7 +22,7 @@ mod socket;
 #[cfg(target_os = "linux")]
 pub(crate) use nix::errno::Errno;
 
-#[cfg(all(feature = "cli", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 pub(crate) use fs::rename_no_replace;
 #[cfg(all(feature = "cli", target_os = "linux"))]
 pub(crate) use interrupt::read_interruptibly;

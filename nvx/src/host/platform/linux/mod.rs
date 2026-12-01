@@ -36,8 +36,9 @@ pub(crate) use self::log_claim::{claim_log, log_claim_held, serves_launch};
 pub(crate) use self::private::{
     check_snapshot_dir, check_store_dir, create_store_dir, make_sparse, private_file_problem,
 };
+pub(crate) use self::private::rename_no_replace;
 #[cfg(feature = "cli")]
-pub(crate) use self::private::{rename_no_replace, restore_private_file_mode};
+pub(crate) use self::private::restore_private_file_mode;
 // Outside this module, only the CLI, which checks the processes that its records name, and the
 // tests, which name the processes that they start, read a process's start time.
 #[cfg(any(test, feature = "cli"))]

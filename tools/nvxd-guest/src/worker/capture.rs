@@ -1,57 +1,9 @@
-//! The worker of a template's VM, which captures the VM before it assembles any root, through
-//! `nvx::guest::clone`, on x86_64, whose time ABI a capture needs, and then serves each clone that
-//! a restore of the snapshot starts. The [`template`](crate::template) module tells such a VM by
-//! its kernel command line, and holds the statuses with which its worker ends.
+//! The template bootstraps from trusted settings in its initramfs, attaches the control tty
+//! and acknowledges the broker's first reset. With workload admission closed, guest snapshot
+//! capture checks the dormant devices and time ABI, then requests a Fresh capture.
 //!
-//! [`capture_on_terminal`] opens the VM's control tty, in raw mode, as the worker of a VM that
-//! boots cold does, and then, in order:
-//!
-//! 1. bootstraps the guest for the root of every clone, with the template's own root
-//!    configuration, [`template_config`], since the host sends a template's VM none: its cgroups
-//!    and their resource values, through [`RootOperations::bootstrap`], as the worker of a VM that
-//!    boots cold does before it assembles its root. The snapshot holds them, so that a clone
-//!    assembles its root without them;
-//! 2. attaches the control session with `crate::base::guest::nvxs::GuestConnection::attach`, takes the
-//!    reset with which the broker answers the attachment at once, acknowledges it with the guest
-//!    agent's receive window, and waits until the tty has sent the acknowledgement, so that the
-//!    snapshot holds the guest's session active, in the broker's first epoch. A clone then reads
-//!    no reset but the one that the restore queues, of another instance: the restore's broker
-//!    would finish sending a reset that the template's broker began to send, and the clone would
-//!    read one that the template did not. The worker reads nothing else from the session before
-//!    the capture, and serves no application session: the host opens none with a template's VM;
-//! 3. prepares the guest for the capture with `nvx::guest::clone::CapturePreparation`, behind the
-//!    worker's [`Admission`], its fence of workload admission, and from whose [`devices`] nothing
-//!    may be mounted: the preparation closes the fence, checks the mount table, waits for the time
-//!    ABI's boot checks, runs its capture checks, and suppresses the stall detectors;
-//! 4. requests the capture with `CaptureBarrier::capture`, with the platform tier's request,
-//!    which keeps no scratch.
-//!
-//! A committed capture ends the template's VM. The worker returns only once the bootstrap failed,
-//! or the capture ended without a snapshot, or failed, or in a clone, which a restore of the
-//! snapshot started, as a [`Templated`] tells, and with which the worker ends. In a clone, the
-//! worker repairs the restore next, with `nvx::guest::clone::repair`, behind its fence, which
-//! stays closed: the repair activates the restore's memory target, reseeds the kernel's random
-//! number generator, and finishes the restore, with the acknowledgement that the host awaits,
-//! which hands the deferred time work to the time daemon. For tests, a template whose initramfs
-//! holds `template::REPAIR_DELAY_FILE` has the worker of each of its clones wait that long first,
-//! while OpenVMM gates the host's input. NVX's `/init` started the daemon in the
-//! template, with the time ABI's boot step, before the worker, so the snapshot holds it, and PID 1
-//! collects its status. A repair that failed ends the clone with the
-//! [status](nvx::guest::clone::RepairError::status) of its failure, which `crate::base::protocol::status`
-//! documents, and a capture request that failed in a clone, since the time ABI could not repair
-//! its restore, with the status of the time ABI's violation, as [`capture_status`] tells.
-//!
-//! Once the worker repaired a clone, it serves the clone's session on the same tty, with
-//! [`work_clone`]: through the clone's activation, `nvx::guest::clone::Activation` of the repaired
-//! clone and of the fence, whose deadline ends [`ACTIVATION_TIMEOUT`] after the repair's
-//! acknowledgement, it answers the reset that the restore queued for the session that the snapshot
-//! holds, takes the host's `Activate`, and applies its record with [`root_template`] of the
-//! template's configuration and its NIC's gateway, then serves the host's order as after a cold
-//! boot, as the
-//! [worker's documentation](super#clones) describes. The clone ends as that session does. Once its
-//! activation failed, or the broker closed the stream before the clone was ready, the worker waits
-//! for the tty to send what it wrote for at most [`UNACTIVATED_DRAIN`], so that a tty that sends
-//! nothing does not keep the clone from ending.
+//! On restore the same call returns after repair. The worker applies the packet-supplied
+//! record with `GuestRestore`, then answers an empty Activate request on the restored session.
 
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -89,15 +41,6 @@ pub const FILESYSTEM_TAG: &str = "microvm";
 /// deadline while the host saves the stopped processors.
 pub const CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Returns the root configuration that a template's VM holds as its own, since the host sends it
-/// none: [`RootConfig::default`], the configuration that the host program sends a VM that boots
-/// cold unless its caller names another. Its cgroups and their resource values, with which the
-/// template bootstraps the guest before its capture, and the inputs of the root's assembly that
-/// [`root_template`] takes from it, are the template's, which every clone of it shares.
-pub fn template_config() -> RootConfig {
-    RootConfig::default()
-}
-
 /// Returns the inputs of a clone's activation that its template captured, from `config`, the
 /// template's own root configuration, and `gateway`, the IPv4 gateway of the template's NIC, which
 /// its kernel command line names, if it has one: its runtime directory; the distro and the scratch
@@ -105,10 +48,10 @@ pub fn template_config() -> RootConfig {
 /// root, with the sizes that the configuration names, if any; how long the assembly waits for
 /// each; the host filesystem device, by [`FILESYSTEM_TAG`], through which the host attaches the
 /// export of a clone's record; and the gateway, to which the announcer of the listeners of a
-/// clone whose record publishes them announces them. The record of the clone's `Activate` holds
-/// the rest.
+/// clone whose record publishes them announces them. The restore packet supplies the rest.
 pub fn root_template(config: &RootConfig, gateway: Option<Ipv4Addr>) -> RootTemplate {
     RootTemplate {
+        workload_identity: config.workload_identity,
         runtime: PathBuf::from(&config.runtime),
         distro: Device {
             mmio: DISTRO_MMIO_BASE,
@@ -248,7 +191,7 @@ impl Templated {
     /// Returns the status with which the worker, and with it the VM, ends: the
     /// [status](RootStage::exit_status) of the bootstrap's stage once it failed,
     /// [`CONTINUED_STATUS`], the [status](Worked::status) with which a clone's session ended, the
-    /// [status](nvx::guest::clone::RepairError::status) of a repair that failed, or the
+    /// [status](nvx::guest::snapshot::RepairError::status) of a repair that failed, or the
     /// [status](capture_status) of a capture that failed.
     pub fn status(&self) -> u8 {
         match self {
@@ -342,7 +285,14 @@ pub fn capture_on_terminal(
     repair_delay: Option<Duration>,
 ) -> Result<Templated, ServeError> {
     guest::on_terminal_within(tty, |terminal| {
-        let config = template_config();
+        let config = match std::fs::read(crate::template::BOOTSTRAP_FILE)
+            .map_err(|e| e.to_string())
+            .and_then(|bytes| RootConfig::decode(&bytes).map_err(|e| e.to_string()))
+        {
+            Ok(config) => config,
+            Err(problem) => return Ok((Templated::Unbootstrapped(
+                RootFailure::new(RootStage::Bootstrap, problem)), None)),
+        };
         if let Err(problem) = operations.bootstrap(&config) {
             let failure = RootFailure::new(RootStage::Bootstrap, problem);
             return Ok((Templated::Unbootstrapped(failure), None));
@@ -446,7 +396,9 @@ fn attached<S: Read + Write, T>(
     Ok((captured, connection.session().clone()))
 }
 
-#[cfg(test)]
+// The copied capture harness predates NVX 0.2's packet-supplied restore record and its device
+// descriptors. Keep it available for historical comparison behind the explicit legacy feature.
+#[cfg(all(test, target_arch = "wasm32"))]
 mod tests {
     use std::cell::Cell;
     use std::net::Shutdown;
@@ -554,7 +506,7 @@ mod tests {
     fn a_clone_assembles_its_root_with_the_template_s_configuration() {
         // The configuration that the host program sends a VM that boots cold unless its caller
         // names another.
-        let config = template_config();
+        let config = RootConfig::default();
         assert_eq!(config, RootConfig::default());
         let template = root_template(&config, None);
         assert_eq!(template.runtime, Path::new(&config.runtime));

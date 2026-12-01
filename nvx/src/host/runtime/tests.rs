@@ -147,6 +147,7 @@ fn by_default_a_guest_that_powers_off_ends_its_vm() {
         LaunchOptions {
             guest_shutdown: GuestPowerAction::Exit,
             control_auth_timeout: None,
+            vmm_arguments: Vec::new(),
         }
     );
 }

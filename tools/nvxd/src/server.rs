@@ -12,7 +12,7 @@
 //!   leaves the other sessions running on the same VM; the VM is retired only when nothing refers
 //!   to it any more.
 //!
-//! The VM itself is [`crate::vm`]: NVX's supervisor and execution engine with the sidecar's guest
+//! The VM itself is [`crate::vm`]: NVX's host VM API and execution engine with the sidecar's guest
 //! agent; mounts, limits, OOM attribution, session isolation and the network policy are in the modules
 //! next to it.
 
@@ -858,7 +858,6 @@ impl Context {
         let mut config = self.config.clone();
         config.memory_mib = memory_mib;
         config.store = self.config.store.join(format!("vm-{}", self.next_id()));
-        let _ = std::fs::remove_dir_all(&config.store);
         let generation = self.inner.lock().unwrap().registry.generation() + 1;
         config.generation = generation;
         let weak: Weak<Context> = Arc::downgrade(self);
@@ -993,13 +992,12 @@ impl Context {
     fn boot_probe(&self) -> Result<(), (String, String)> {
         let mut config = self.config.clone();
         config.memory_mib = protocol::PROBE_MEMORY_MIB;
+        config.snapshot = None;
         // The capability VM only runs one probe; it does not host user sessions.
         config.session_capacity = 1;
-        config.store = self.config.store.join("probe");
-        let _ = std::fs::remove_dir_all(&config.store);
+        config.store = self.config.store.join(format!("probe-{}", self.next_id()));
         let vm = Vm::launch(config, |_| true)?;
-        vm.stop();
-        Ok(())
+        vm.stop()
     }
 
 
@@ -1547,7 +1545,11 @@ impl Context {
             self.retiring.store(false, Ordering::SeqCst);
             return false;
         };
-        vm.vm.stop();
+        if let Err((code, message)) = vm.vm.stop() {
+            eprintln!("nvxd: could not confirm shutdown of generation {}: {code} {message}", vm.generation);
+            self.wake.notify_all();
+            return false;
+        }
         eprintln!("nvxd: retired shared VM generation={} runtimeId={}", vm.generation, vm.runtime_id);
         self.wake.notify_all();
         true

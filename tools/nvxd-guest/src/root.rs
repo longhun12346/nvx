@@ -794,7 +794,7 @@ impl Ready {
         })
     }
 
-    /// Returns the readiness, which reports `activation`: what `nvx::guest::clone::Activation`
+    /// Returns the readiness, which reports `activation`: what `nvx::guest::restore::GuestRestore`
     /// returns once it completed a clone's activation, that the activation applied, with the
     /// restore's transaction ID.
     pub fn with_activation(self, activation: ReadyActivation) -> Self {
@@ -995,7 +995,7 @@ impl std::error::Error for MapFailure {}
 
 #[cfg(test)]
 mod tests {
-    use crate::base::activation::TransactionId;
+    use nvx::guest_restore::TransactionId;
     use nvx::protocol::{GuestHostMap, MAP_READ_ONLY, MAX_MAP_PATH_BYTES};
 
     use super::*;

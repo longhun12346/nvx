@@ -25,19 +25,9 @@
 //!
 //! # A clone's order
 //!
-//! A clone, which a restore of a template's snapshot started, takes the host's activation of its
-//! record instead of a root configuration: the guest assembles the clone's root from the record,
-//! with the inputs that the template's capture kept, as it activates the clone. Its first step is
-//! [`activate`], which sends the clone's activation record in an `Activate`, the first request of
-//! the session, and waits for the guest agent's `Ready`, whose build it checks as [`ready`] does,
-//! and which reports the clone's activation, for the host to check against the record. Then the
-//! restore sequence sends the clone's mapping table, which [`map_table`] sends as [`start_sandbox`]
-//! does after a cold boot, and `Start`. [`CloneOrder`] runs these steps as the adapter's framing of
-//! `nvx::host::template`'s restore sequence, which checks the activation, orders the steps, and
-//! which replaces a session that the order lost, as [`CloneOrder`] tells, while the clone was not
-//! ready or its `Ready` had not arrived: the clone answers the same record, byte for byte, with the
-//! same `Ready` in a new session, and has ended once the reset of a session that it took before it
-//! was ready failed its activation.
+//! OpenVMM supplies the record in the restore packet. After the restore-ready event,
+//! [`activate`] sends an empty Activate as the first request on a verified connection.
+//! The caller checks the reported transaction before [`start_sandbox`] sends MAPS and Start.
 
 mod executions;
 mod map_reply;
@@ -46,12 +36,7 @@ mod order_error;
 use std::fmt;
 use std::time::Instant;
 
-use crate::base::activation::ReadyActivation;
-use nvx::host::nvxs::{HostConnection, HostConnectionError};
-use nvx::host::platform::Transport;
-use nvx::host::template::CloneControl;
-use crate::base::protocol::nvxs::Identity;
-use crate::base::protocol::CAPABILITY_LEN;
+use nvx::host::vm::{Connection, ConnectionError, ConnectionErrorKind};
 use nvx::protocol::HostMap;
 
 use crate::frame::{BodyError, Decoder, FrameError, Message};
@@ -66,8 +51,8 @@ pub use order_error::OrderError;
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ClientError {
-    /// The control session failed, or its deadline passed.
-    Session(HostConnectionError),
+    /// The control connection failed, or its deadline passed.
+    Session(ConnectionError),
     /// A malformed message: one that the guest agent sent, or one that the host program asked to
     /// send, which the client did not send.
     Frame(FrameError),
@@ -120,9 +105,23 @@ impl std::error::Error for ClientError {
     }
 }
 
-impl From<HostConnectionError> for ClientError {
-    fn from(error: HostConnectionError) -> Self {
+impl From<ConnectionError> for ClientError {
+    fn from(error: ConnectionError) -> Self {
         Self::Session(error)
+    }
+}
+
+impl ClientError {
+    /// Returns whether the receive or the request timed out, which keeps the connection usable
+    /// for a receive.
+    pub fn is_timed_out(&self) -> bool {
+        matches!(self, Self::Session(error) if error.kind() == ConnectionErrorKind::TimedOut)
+    }
+
+    /// Returns whether the VM closed or reset the session, after which the host may connect
+    /// again, as `nvx::host::vm::ConnectionError::is_lost` tells.
+    pub fn is_lost(&self) -> bool {
+        matches!(self, Self::Session(error) if error.is_lost())
     }
 }
 
@@ -158,8 +157,8 @@ impl From<FrameError> for ClientError {
 /// client on any failure after the framing accepted it, a timeout and an answer whose body does
 /// not decode included, because an answer that arrived later would answer the wrong request.
 pub struct Client {
-    /// The host's end of the control session.
-    connection: HostConnection,
+    /// The host's authenticated control connection to the VM's guest.
+    connection: Connection,
     /// Decoder of the guest agent's messages.
     decoder: Decoder,
     /// Payload of the guest's last DATA record.
@@ -171,26 +170,16 @@ pub struct Client {
 }
 
 impl Client {
-    /// Attaches to the control session over `transport`, a stream to its host endpoint, with the
-    /// launch `capability`, and waits until `deadline` while the broker waits for the guest.
-    pub fn attach(
-        transport: Box<dyn Transport>,
-        capability: &[u8; CAPABILITY_LEN],
-        deadline: Instant,
-    ) -> Result<Self, ClientError> {
-        let connection = HostConnection::attach(transport, capability, deadline)?;
-        Ok(Self {
+    /// Returns the client of `connection`, a control connection that `nvx::host::vm` opened and
+    /// authenticated, as `Launched::connect` and `vm::attach` do.
+    pub fn new(connection: Connection) -> Self {
+        Self {
             connection,
             decoder: Decoder::new(),
             payload: Vec::new(),
             taken: 0,
             ended: false,
-        })
-    }
-
-    /// Returns the identity of the session's epoch that the broker attached the client to.
-    pub fn identity(&self) -> Identity {
-        self.connection.identity()
+        }
     }
 
     /// Sends `message` to the guest agent by `deadline`, or without a time limit, in as many of
@@ -246,8 +235,8 @@ impl Client {
             // The decoder took the whole payload, so the next one replaces it.
             self.payload = match self.connection.receive(deadline) {
                 Ok(payload) => payload,
-                Err(HostConnectionError::TimedOut) => {
-                    return Err(HostConnectionError::TimedOut.into());
+                Err(error) if error.kind() == ConnectionErrorKind::TimedOut => {
+                    return Err(error.into());
                 }
                 Err(error) => return Err(self.fail(error.into())),
             };
@@ -308,8 +297,9 @@ impl Client {
     ///
     /// A record of more than [`MAX_ACTIVATE_BODY`](crate::frame::MAX_ACTIVATE_BODY) bytes fails
     /// before anything is sent, and the client stays usable.
-    pub fn activate(&mut self, record: &[u8], deadline: Instant) -> Result<Ready, ClientError> {
-        let request = Message::Activate(record.to_vec());
+    pub fn activate(&mut self, deadline: Instant) -> Result<Ready, ClientError> {
+        // Since nvx 0.2 a clone's record comes in its restore packet: the request carries none.
+        let request = Message::Activate(Vec::new());
         match self.request(&request, deadline)? {
             Message::Ready(body) => self.decoded(Ready::decode(&body)),
             reply => Err(self.mismatched(&request, &reply)),
@@ -439,7 +429,7 @@ impl fmt::Debug for Client {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Client")
-            .field("identity", &self.identity())
+            .field("connection", &self.connection)
             .field("ended", &self.ended)
             .finish_non_exhaustive()
     }
@@ -526,15 +516,8 @@ pub fn map_table(
 /// Fails with [`OrderError::Build`] for a guest agent of another build, to which it sends nothing
 /// more, and with [`OrderError::Client`] once the client fails: as the session ends once the
 /// clone's activation failed, or a reset ended the attachment.
-pub fn activate(
-    client: &mut Client,
-    record: &[u8],
-    build: &str,
-    deadline: Instant,
-) -> Result<Ready, OrderError> {
-    let ready = client
-        .activate(record, deadline)
-        .map_err(OrderError::Client)?;
+pub fn activate(client: &mut Client, build: &str, deadline: Instant) -> Result<Ready, OrderError> {
+    let ready = client.activate(deadline).map_err(OrderError::Client)?;
     if ready.build() != build {
         return Err(OrderError::Build {
             reported: ready.build().to_owned(),
@@ -542,78 +525,4 @@ pub fn activate(
         });
     }
     Ok(ready)
-}
-
-/// [A clone's order](self#a-clones-order), as the adapter's framing of the clone's control
-/// session, through which `nvx::host::template`'s restore sequence activates the clone and starts
-/// its sandbox: it attaches a [`Client`] over each connection to the clone's control endpoint,
-/// runs [`activate`] with the guest agent's build that the host ships, then [`map_table`] with the
-/// mapping table that the restore sequence gives it, which the clone's record announces, and
-/// `Start`.
-///
-/// It takes a session for lost once a reset of the broker, the end of the broker's stream, or a
-/// failure of the transport ended it, while the client attached or awaited the clone's `Ready`:
-/// the clone may answer the same record in a new session. OpenVMM's broker ends the stream both to
-/// end an attachment and to refuse one, as it refuses a host whose authentication outlasts the
-/// broker's deadline, so the order takes such a refusal for a lost session too, whose retries the
-/// restore sequence's limit of sessions bounds. Any other failure is final: a refusal that the
-/// broker sends, a deadline that passed, a guest agent of another build, and a message that breaks
-/// the framing.
-///
-/// It takes no failure for the guest's refusal of the request's mapping table, which
-/// [`CloneControl::refused`] tells: the guest's `MapFailed` does not tell whether the request's
-/// mappings or a failure of the guest's own failed the table, so the restore sequence attributes
-/// it, as any other failure of the table, to what the host saw of it, a broken protocol, unless
-/// the deadline passed or the session was lost.
-#[derive(Clone, Copy, Debug)]
-pub struct CloneOrder<'a> {
-    /// The guest agent's build that the host ships.
-    pub build: &'a str,
-}
-
-impl CloneControl for CloneOrder<'_> {
-    type Session = Client;
-    type Error = OrderError;
-
-    fn attach(
-        &mut self,
-        transport: Box<dyn Transport>,
-        capability: &[u8; CAPABILITY_LEN],
-        deadline: Instant,
-    ) -> Result<Client, OrderError> {
-        Client::attach(transport, capability, deadline).map_err(OrderError::Client)
-    }
-
-    fn activate(
-        &mut self,
-        session: &mut Client,
-        record: &[u8],
-        deadline: Instant,
-    ) -> Result<Option<ReadyActivation>, OrderError> {
-        activate(session, record, self.build, deadline).map(|ready| ready.activation())
-    }
-
-    fn map(
-        &mut self,
-        session: &mut Client,
-        table: &[HostMap],
-        deadline: Instant,
-    ) -> Result<(), OrderError> {
-        map_table(session, table, deadline)
-    }
-
-    fn start(&mut self, session: &mut Client, deadline: Instant) -> Result<(), OrderError> {
-        session.start(deadline).map_err(OrderError::Client)
-    }
-
-    fn lost(&self, error: &OrderError) -> bool {
-        matches!(
-            error,
-            OrderError::Client(ClientError::Session(
-                HostConnectionError::Reset(_)
-                    | HostConnectionError::Closed
-                    | HostConnectionError::Io(_)
-            ))
-        )
-    }
 }

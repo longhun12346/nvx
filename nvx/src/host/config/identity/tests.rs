@@ -179,6 +179,7 @@ fn what_each_launch_or_clone_sets_leaves_the_identity_alone() {
             runtime.options = LaunchOptions {
                 guest_shutdown: GuestPowerAction::Halt,
                 control_auth_timeout: Some(Duration::from_secs(9)),
+                vmm_arguments: Vec::new(),
             };
         }),
         ("the view", |_, config, _| {

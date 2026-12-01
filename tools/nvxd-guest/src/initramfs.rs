@@ -7,12 +7,15 @@
 //! exec /sbin/nvx-managed-agent /dev/hvc2 - nvx-managed UID GID NAME HOME
 //! ```
 //!
-//! and a VM with a layered root, whose kernel command line has `nvx_sandbox=1`, to NVX's init
-//! agent, which assembles the root, without arguments:
+//! and a VM with a layered root, whose kernel command line has `nvx_sandbox=1`, to NVX's init,
+//! which assembles the root, with the process ID of the time daemon that `/init` started, and of
+//! the announcer of the workload's listeners when the network publishes them:
 //!
 //! ```text
-//! exec /sbin/nvx-init-agent
+//! exec /sbin/nvx-init TIME_DAEMON_PID [ANNOUNCER_PID]
 //! ```
+//!
+//! NVX before 0.2 named it `/sbin/nvx-init-agent`, without arguments.
 //!
 //! [`write`](fn@write) copies that initramfs, and appends to the copy a second archive, in the
 //! `newc` format, which Linux unpacks over the first:
@@ -23,9 +26,11 @@
 //! - a symbolic link from [`MANAGED_AGENT`] to that script;
 //! - a script, at [`LAYERED_LAUNCHER`], that runs the guest agent as
 //!   `runtime-adapter-guest init /dev/hvc2 layered`, PID 1 of a VM with a layered root, which
-//!   names the control tty, [`CONTROL_TTY`], itself, since `/init` passes NVX's init agent none;
-//! - and a symbolic link from [`INIT_AGENT`] to that script, so that NVX's init agent never
-//!   assembles the root in the adapter's VMs;
+//!   names the control tty, [`CONTROL_TTY`], itself, and ignores the process IDs that `/init`
+//!   passes: the guest agent's PID 1 collects the status of every child, those it inherits
+//!   included;
+//! - and symbolic links from [`INIT`] and [`INIT_AGENT`] to that script, so that NVX's init never
+//!   assembles the root in the adapter's VMs, whichever name `/init` runs it by;
 //! - for the capture of a template whose clones delay their repair, for tests, the delay's file,
 //!   [`REPAIR_DELAY_FILE`], in the `/etc` directory of NVX's initramfs.
 //!
@@ -52,7 +57,9 @@ pub const MANAGED_AGENT: &str = "/sbin/nvx-managed-agent";
 /// Path of the script that runs the guest agent's PID 1 of a VM with a layered root, in place of
 /// NVX's init agent.
 pub const LAYERED_LAUNCHER: &str = "/sbin/runtime-adapter-layered";
-/// Path of NVX's init agent, which `/init` runs in a VM with a layered root.
+/// Path of NVX's init, which `/init` runs in a VM with a layered root since NVX 0.2.
+pub const INIT: &str = "/sbin/nvx-init";
+/// Path of NVX's init agent, which `/init` ran in a VM with a layered root before NVX 0.2.
 pub const INIT_AGENT: &str = "/sbin/nvx-init-agent";
 /// The VM's control tty, which `/init` requires of both lifecycles that NVX's agents serve.
 pub const CONTROL_TTY: &str = "/dev/hvc2";
@@ -117,6 +124,14 @@ fn naming(path: &Path) -> impl Fn(io::Error) -> io::Error + '_ {
     move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
+/// Appends trusted bootstrap settings to an aligned copy of the composed initramfs.
+pub fn append_bootstrap(path: &Path, settings: &[u8]) -> io::Result<()> {
+    let mut archive = Vec::new();
+    push(&mut archive, 1, &crate::template::BOOTSTRAP_FILE[1..], REGULAR | 0o600, settings)?;
+    push(&mut archive, 0, TRAILER, 0, &[])?;
+    File::options().append(true).open(path)?.write_all(&archive)
+}
+
 /// Returns the archive that [`write`](fn@write) appends, with the guest agent `guest_agent`, and
 /// the file that delays the repair of each clone of a template by `repair_delay`, if any: every
 /// entry that the [module documentation](self) lists, owned by root, then the trailer.
@@ -132,6 +147,7 @@ pub fn archive(guest_agent: &[u8], repair_delay: Option<Duration>) -> io::Result
         // A link's data is its target.
         (MANAGED_AGENT, SYMLINK | 0o777, LAUNCHER.as_bytes()),
         (LAYERED_LAUNCHER, REGULAR | 0o755, layered_script.as_bytes()),
+        (INIT, SYMLINK | 0o777, LAYERED_LAUNCHER.as_bytes()),
         (INIT_AGENT, SYMLINK | 0o777, LAYERED_LAUNCHER.as_bytes()),
     ];
     if let Some(delay) = &delay {

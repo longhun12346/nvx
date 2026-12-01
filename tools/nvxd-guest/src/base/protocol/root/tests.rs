@@ -5,10 +5,10 @@
 use serde_json::Value;
 
 use super::*;
-use crate::base::contract;
+use crate::contract;
 
 /// The command lines that every reader of the boot tokens agrees on.
-const FIXTURE: &str = include_str!("../../../tests/fixtures/root-tokens.json");
+const FIXTURE: &str = include_str!("../../../../tests/fixtures/root-tokens.json");
 /// The filesystem UUID of the tests' EROFS images.
 const EROFS_UUID: &str = "0123abcd-4567-89ef-0123-456789abcdef";
 /// The disk GUID of the tests' GPT images.
@@ -238,7 +238,7 @@ fn the_boot_contract_version_names_these_tokens() {
             contract::BOOT_CONTRACT_VERSION,
             contract::MICROVM_ABI_VERSION
         ),
-        (3, 2),
+        (5, 1),
         "a change to the boot tokens of a layered root or to the microVM ABI changes the boot \
          contract: increment BOOT_CONTRACT_VERSION, and update this test with it"
     );

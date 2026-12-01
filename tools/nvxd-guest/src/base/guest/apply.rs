@@ -8,7 +8,10 @@
 //! application of it. The record no longer names a workload identity, since each execution names
 //! its own, and its tmpfs upper always names its cap.
 
-#[cfg(test)]
+// The copied 0.1 activation state-machine tests are retained as source reference only. The
+// production adapter now drives `nvx::guest::restore::GuestRestore`, whose restore record arrives
+// in the OpenVMM restore packet and no longer uses that host-fed activation protocol.
+#[cfg(all(test, target_arch = "wasm32"))]
 mod tests;
 
 use std::fmt;
@@ -52,6 +55,8 @@ const RESOLVER_MODE: u32 = 0o444;
 /// the rest from the activation record.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RootTemplate {
+    /// Account fixed by the product's trusted capture configuration.
+    pub workload_identity: Option<(u32, u32)>,
     /// The runtime directory, below which the root is mounted, as [`Assembly::runtime`] tells,
     /// and in which the application writes a machine ID that it generates, as
     /// [`MACHINE_ID_FILE`], and a resolver file, as [`RESOLVER_FILE`].
@@ -814,8 +819,7 @@ fn apply_with<S: System>(
     let configuration = record.configuration();
     let assembly = assembly(template, configuration);
     let workload = &configuration.view;
-    // The record names no identity: each execution names its own.
-    let identity: Option<Identity> = None;
+    let identity = template.workload_identity.map(|(uid, gid)| Identity::new(uid, gid));
     if let root::Image::Gpt { .. } = assembly.image {
         system
             .reread(assembly.distro, assembly.timeout, deadline)

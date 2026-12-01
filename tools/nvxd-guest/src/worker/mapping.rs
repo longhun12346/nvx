@@ -2,10 +2,10 @@
 //! export, as an adapter maps the host paths of its sandboxes:
 //!
 //! - `map` inspects the mappings that the worker applied from the host's mapping table, through
-//!   the root itself, with `nvx::guest::root::Root::map`, which checks their targets against the
+//!   the root itself, with `crate::base::guest::root::Root::map`, which checks their targets against the
 //!   container root's reserved set, and the export that they come from;
 //! - `map-checks` maps from the export through mappers of the adapter's own,
-//!   `nvx::guest::mappings::Mapper`, with reserved sets of its choice, and tears down what it
+//!   `crate::base::guest::mappings::Mapper`, with reserved sets of its choice, and tears down what it
 //!   mapped. The links that it plants in the root lead to `/tmp/runtime-adapter-outside`, an empty
 //!   directory outside it.
 //!
@@ -35,10 +35,10 @@ use std::thread;
 
 use nix::errno::Errno;
 use nix::mount::{self, MsFlags};
-use nvx::guest::mappings::{
+use crate::base::guest::mappings::{
     Access, InvalidMapping, Mapper, Mapping, MappingError, Reserved, SourceRoot, TargetRoot,
 };
-use nvx::guest::root::Root;
+use crate::base::guest::root::Root;
 
 use super::probes::{self, Context};
 use crate::probe::{Facts, Probe};
@@ -47,7 +47,7 @@ use crate::probe::{Facts, Probe};
 /// export.
 pub const PROBES: [&str; 2] = ["map", "map-checks"];
 
-/// The mount point of the host export, below the runtime directory, as `nvx::guest::root` names
+/// The mount point of the host export, below the runtime directory, as `crate::base::guest::root` names
 /// it.
 const EXPORT: &str = "hostfs/root";
 /// The directory of the export's mount point, below the runtime directory, which only root may

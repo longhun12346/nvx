@@ -2,7 +2,7 @@
 //! guest's readiness, the host's mapping table, and the failures of the root's stages and of the
 //! table that the guest reports.
 //!
-//! The boot tokens of `nvx::protocol::root` carry what NVX's boot contract defines: the image's
+//! The boot tokens of `crate::base::protocol::root` carry what NVX's boot contract defines: the image's
 //! format and the identity that the guest expects of it, and the upper. A [`RootConfig`] carries
 //! the rest that the root needs, which only the adapter defines, after the host attaches: the
 //! runtime directory, the cgroups, their resource values, the sizes that the block devices must
@@ -53,7 +53,7 @@
 //! characters without a space, such as [`GUEST_BUILD`](crate::GUEST_BUILD). A clone, which a
 //! restore of a template's snapshot started, answers the host's Activate with its `Ready` once it
 //! activated, which reports its activation after the build: the canonical encoding of
-//! `nvx::activation::ReadyActivation`, `1`, then the transaction ID of the restore whose record it
+//! `crate::base::activation::ReadyActivation`, `1`, then the transaction ID of the restore whose record it
 //! applied. A cold boot's `Ready` reports no activation, since a root configuration, not an
 //! activation record, configures its root.
 //!
@@ -72,7 +72,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
-use nvx::activation::ReadyActivation;
+use nvx::guest_restore::GuestRestoreReady as ReadyActivation;
 use nvx::protocol::{
     GuestMapsPayload, HostMap, MAX_HOST_MAPPINGS, decode_guest_maps_payload, encode_maps_payloads,
 };
@@ -167,7 +167,7 @@ const FIELDS: [&str; 18] = [
 ];
 
 /// The overlay mode that a configuration names, which the guest's assembly applies: the
-/// `nvx::guest::root::OverlayMode` of the same name, which selects the overlay's one option set.
+/// `crate::base::guest::root::OverlayMode` of the same name, which selects the overlay's one option set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayMode {
     /// `trusted-lowers`: `metacopy=on,xino=on`, for lowers whose overlay xattrs the guest trusts.
@@ -196,7 +196,7 @@ impl OverlayMode {
 }
 
 /// Whether the guest's assembly allows an ext4 scratch a journal, which a configuration names:
-/// the `nvx::guest::root::Journal` of the same name, which the assembly checks in the scratch's
+/// the `crate::base::guest::root::Journal` of the same name, which the assembly checks in the scratch's
 /// superblock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalPolicy {
@@ -225,7 +225,7 @@ impl JournalPolicy {
 }
 
 /// Whether a sandbox's listeners are published, which a configuration names: the
-/// `nvx::guest::entry::Publication` of the same name, with which the guest's executions enter the
+/// `crate::base::guest::entry::Publication` of the same name, with which the guest's executions enter the
 /// root.
 ///
 /// The host publishes them through its network: NVX's `/init` starts an announcer of the guest's
@@ -995,7 +995,7 @@ impl std::error::Error for MapFailure {}
 
 #[cfg(test)]
 mod tests {
-    use nvx::activation::TransactionId;
+    use crate::base::activation::TransactionId;
     use nvx::protocol::{GuestHostMap, MAP_READ_ONLY, MAX_MAP_PATH_BYTES};
 
     use super::*;

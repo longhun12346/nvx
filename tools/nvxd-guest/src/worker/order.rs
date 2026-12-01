@@ -2,7 +2,7 @@
 //! it applies the host's mapping table, in parts, then starts the sandbox at the host's `Start`,
 //! and only then runs the host's executions.
 
-use nvx::guest::mappings::{MappingTable, TableError};
+use crate::base::guest::mappings::{MappingTable, TableError};
 
 use super::RootOperations;
 use crate::frame::Message;
@@ -12,7 +12,7 @@ use crate::root::MapFailure;
 /// table, and whether the host started the sandbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Order {
-    /// The host's mapping table, which `nvx::guest::mappings::MappingTable` keeps: how many
+    /// The host's mapping table, which `crate::base::guest::mappings::MappingTable` keeps: how many
     /// mappings the root configuration announced, how many of them the worker applied, in order,
     /// and whether the worker answered a part with `MapFailed`, which latches the table, after
     /// which the worker refuses every later part, and the start.
@@ -62,7 +62,7 @@ impl Order {
     /// mappings, or `MapFailed` once it refused the part, or failed to apply one of its mappings,
     /// after which it refuses every later part.
     ///
-    /// The table, through `nvx::guest::mappings::MappingTable::apply`, refuses a part as a whole,
+    /// The table, through `crate::base::guest::mappings::MappingTable::apply`, refuses a part as a whole,
     /// at the mapping that it expects next, once the table failed, and if the part does not
     /// decode, holds no mapping, or does not continue the table: its first mapping is not the one
     /// that the worker expects next, or its last is past the count that the configuration

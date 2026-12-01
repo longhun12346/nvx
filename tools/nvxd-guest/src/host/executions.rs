@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Instant;
 
-use nvx::exec::{Key, Timers, Unit, Violation};
+use crate::base::exec::{Key, Timers, Unit, Violation};
 use nvx::host::nvxs::HostConnectionError;
 
 use super::{Client, ClientError};

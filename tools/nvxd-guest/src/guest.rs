@@ -1,6 +1,6 @@
 //! The adapter's guest agent: it serves the host program over the guest's end of the control
 //! session between the host and the guest, with the adapter's own [framing](crate::frame), through
-//! `nvx::guest::nvxs`, and on a tty through `nvx::guest::terminal`.
+//! `crate::base::guest::nvxs`, and on a tty through `nvx::guest::terminal`.
 //!
 //! [`session`] runs the session, and hands each of the host's messages to a handler, which
 //! answers it and says whether serving goes on. [`serve`] runs it with the guest agent of a VM
@@ -13,10 +13,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use nvx::guest::nvxs::{GuestConnection, GuestConnectionError};
+use crate::base::guest::nvxs::{GuestConnection, GuestConnectionError};
 use nvx::guest::terminal::Terminal;
-use nvx::protocol::OUTER_MIN_RECEIVE_WINDOW;
-use nvx::protocol::nvxs::GuestEvent;
+use crate::base::protocol::OUTER_MIN_RECEIVE_WINDOW;
+use crate::base::protocol::nvxs::GuestEvent;
 
 use crate::frame::{Decoder, FrameError, Message};
 

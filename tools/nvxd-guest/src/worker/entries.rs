@@ -1,5 +1,5 @@
 //! The probe that enters the worker's assembled root as an adapter's root profiles do: through
-//! `nvx::guest::entry` and `nvx::guest::spawn`, each execution in new mount, PID, and UTS
+//! `crate::base::guest::entry` and `crate::base::guest::spawn`, each execution in new mount, PID, and UTS
 //! namespaces, with the root moved over `/`, a view of its own, and an identity with only the
 //! capabilities that the entry allows.
 //!
@@ -75,11 +75,11 @@ use nix::sys::signal::{SigSet, Signal};
 use nix::sys::socket::{AddressFamily, SockFlag, SockProtocol, SockType};
 use nix::sys::wait::{self, WaitStatus};
 use nix::unistd::Pid;
-use nvx::guest::entry::{
+use crate::base::guest::entry::{
     AccountError, AccountMode, Capabilities, Capability, Entry, Error as EntryError, Identity,
     MachineId, Publication,
 };
-use nvx::guest::spawn::{Cgroup, Command};
+use crate::base::guest::spawn::{Cgroup, Command};
 
 use super::probes::{self, Context, MOUNTINFO};
 use crate::probe::{Facts, Probe};

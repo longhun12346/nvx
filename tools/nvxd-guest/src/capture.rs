@@ -44,8 +44,8 @@ use nvx::host::sandbox::distro::{DISTRO_POLICY_REVISION, DistroBinding};
 use nvx::host::sandbox::{SandboxNetwork, SandboxPlan};
 use nvx::host::store::ArtifactIdentity;
 use nvx::host::template::{BlockGeometry, Capture, CaptureClass, Invariants};
-use nvx::protocol::root::ImageFormat;
-use nvx::uuid::Uuid;
+use crate::base::protocol::root::ImageFormat;
+use crate::base::uuid::Uuid;
 use nvx::{Hypervisor, Result};
 
 use crate::layered::plan;

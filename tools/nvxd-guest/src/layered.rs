@@ -70,8 +70,8 @@ use nvx::host::sandbox::{
     SandboxUpper,
 };
 use nvx::protocol::HostMap;
-use nvx::protocol::root::{ImageFormat, RootImage};
-use nvx::uuid::Uuid;
+use crate::base::protocol::root::{ImageFormat, RootImage};
+use crate::base::uuid::Uuid;
 use nvx::{Error, Result};
 use serde_json::{Value, json};
 

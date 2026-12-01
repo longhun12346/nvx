@@ -15,13 +15,13 @@
 //! messages of a layered root, of its probes, and of executions have encodings of their own, which
 //! the [`root`](crate::root), [`probe`](crate::probe), and [`exec`](crate::exec) modules write and
 //! read, and that of a clone's activation is the canonical encoding of an activation record, which
-//! `nvx::activation` writes and reads: a body that does not decode is a [`BodyError`], which the
+//! `crate::base::activation` writes and reads: a body that does not decode is a [`BodyError`], which the
 //! receiver answers or refuses, while the stream goes on.
 
 use std::fmt;
 
-use nvx::activation::MAX_RECORD_BYTES;
-use nvx::protocol::OUTER_MAX_PAYLOAD;
+use crate::base::activation::MAX_RECORD_BYTES;
+use crate::base::protocol::OUTER_MAX_PAYLOAD;
 
 /// Bytes of a message's header: the body's length, then the message's kind.
 pub const HEADER_LEN: usize = 5;
@@ -40,7 +40,7 @@ pub const MAX_TEXT_BODY: usize = 4096;
 pub const MAX_CONTROL_BODY: usize = 64;
 
 /// Most bytes of the body of an `Activate`: the canonical encoding of an activation record, which
-/// holds at most `nvx::activation::MAX_RECORD_BYTES`.
+/// holds at most `crate::base::activation::MAX_RECORD_BYTES`.
 pub const MAX_ACTIVATE_BODY: usize = MAX_RECORD_BYTES;
 
 /// A message of the adapter's framing.
@@ -116,7 +116,7 @@ pub enum Message {
     Started,
     /// The host's activation of a clone, which a restore of a template's snapshot started: the
     /// clone's activation record, in its canonical encoding, which
-    /// `nvx::activation::ActivationRecord::encode` writes, and which the guest decodes and checks
+    /// `crate::base::activation::ActivationRecord::encode` writes, and which the guest decodes and checks
     /// itself. The guest answers it with [`Message::Ready`] once it activated the clone.
     Activate(Vec<u8>),
     /// Fork extension: asks the guest, once the sandbox started, to bind a child of the host export
@@ -1035,7 +1035,7 @@ mod tests {
         let ready = Message::Ready(vec![0; MAX_TEXT_BODY]).encode().unwrap();
         assert_eq!(ready.len(), HEADER_LEN + MAX_TEXT_BODY);
         // An Activate carries the largest record, whose limit is the activation record's own.
-        assert_eq!(MAX_ACTIVATE_BODY, nvx::activation::MAX_RECORD_BYTES);
+        assert_eq!(MAX_ACTIVATE_BODY, crate::base::activation::MAX_RECORD_BYTES);
         let activate = Message::Activate(vec![0; MAX_ACTIVATE_BODY])
             .encode()
             .unwrap();

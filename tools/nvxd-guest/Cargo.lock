@@ -141,6 +141,7 @@ dependencies = [
 name = "nvxd-guest"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "libc",
  "nix",
  "nvx",

@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
-use nvx::guest::cgroup::{ExecutionCgroup, Layout, Scope};
+use runtime_adapter::base::guest::cgroup::{ExecutionCgroup, Layout, Scope};
 use runtime_adapter::session::{decode_open, Sessions};
 
 const PROBE: &str = "/p8-session-probe";

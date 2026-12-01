@@ -34,7 +34,7 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
-use nvx::activation::{
+use crate::base::activation::{
     Journal, MachineIdMode, OverlayMode as RecordOverlay, StoreGeneration, WorkloadIdentity,
     WorkloadView,
 };
@@ -43,8 +43,8 @@ use nvx::host::process::BootId;
 use nvx::host::sandbox::distro::DISTRO_POLICY_REVISION;
 use nvx::host::sandbox::{SandboxNetwork, SandboxPlan};
 use nvx::host::template::{CloneRequest, HostClock, HostTime};
-use nvx::protocol::root::ImageFormat;
-use nvx::uuid::Uuid;
+use crate::base::protocol::root::ImageFormat;
+use crate::base::uuid::Uuid;
 use nvx::{Error, Result};
 use serde_json::{Value, json};
 

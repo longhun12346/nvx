@@ -18,13 +18,13 @@ use nix::errno::Errno;
 use nix::poll::{self, PollFd, PollFlags, PollTimeout};
 use nix::sys::signal::{self, Signal};
 use nix::sys::wait::{self, WaitPidFlag, WaitStatus};
-use nvx::exec::{Key, LaunchFailure, Runner, Settlement, Stream, Violation, runner};
-use nvx::guest::cgroup::{ExecutionCgroup, Layout, Scope};
-use nvx::guest::entry::{self, AccountError, Capabilities, Capability, Prepared, Publication};
-use nvx::guest::exec::binding::{Binding, Event};
-use nvx::guest::exec::{Execution, Options, Pipes, Source};
-use nvx::guest::process::Child;
-use nvx::guest::spawn::Command;
+use crate::base::exec::{Key, LaunchFailure, Runner, Settlement, Stream, Violation, runner};
+use crate::base::guest::cgroup::{ExecutionCgroup, Layout, Scope};
+use crate::base::guest::entry::{self, AccountError, Capabilities, Capability, Prepared, Publication};
+use crate::base::guest::exec::binding::{Binding, Event};
+use crate::base::guest::exec::{Execution, Options, Pipes, Source};
+use crate::base::guest::process::Child;
+use crate::base::guest::spawn::Command;
 
 use super::connection::{BACKLOG, Connection};
 use super::{Entrance, EntryOperations, MAX_EXECUTION_MEMORY, MAX_EXECUTIONS, MAX_HISTORY};
@@ -1082,7 +1082,7 @@ fn refusal(error: &entry::Error) -> Errno {
     }
 }
 
-/// Returns the identity of `nvx::guest::entry` that a start's `identity` names.
+/// Returns the identity of `crate::base::guest::entry` that a start's `identity` names.
 fn entry_identity(identity: &Identity) -> entry::Identity {
     let capabilities = (0..64)
         .filter(|number| identity.capabilities & 1 << number != 0)

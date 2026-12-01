@@ -35,7 +35,7 @@
 //! shares with the root, whose export the `sharing` module plans with NVX's `filesystem::plan`. Its
 //! step hook, in the `hook` module, lets tests pause a launch, or end it as a crash would, at a
 //! named step. In those VMs, the guest agent's PID 1 starts a worker, in the `worker` module, which
-//! assembles the root through `nvx::guest::root` outside PID 1, as the host's root configuration of
+//! assembles the root through `crate::base::guest::root` outside PID 1, as the host's root configuration of
 //! the [`root`] module asks, applies the host's mapping table from the host export, and runs the
 //! [`probe`]s with which the host checks the root. The host runs that order, in the `host` module:
 //! it checks that the guest agent that assembled the root is of the build that it ships, sends the
@@ -64,6 +64,8 @@
 pub mod capture;
 #[cfg(feature = "host")]
 pub mod clone;
+pub mod base;
+pub mod contract;
 pub mod exec;
 pub mod frame;
 #[cfg(feature = "host")]
@@ -131,9 +133,9 @@ pub const GUEST_BUILD: &str = env!("CARGO_PKG_VERSION");
 pub fn contract() -> String {
     format!(
         "control contract {} (microVM ABI {}, NVXS v{}, NVXC v{})",
-        nvx::contract::CONTROL_CONTRACT_REVISION,
-        nvx::contract::MICROVM_ABI_VERSION,
-        nvx::protocol::OUTER_VERSION,
-        nvx::protocol::APP_VERSION,
+        contract::CONTROL_CONTRACT_REVISION,
+        contract::MICROVM_ABI_VERSION,
+        crate::base::protocol::OUTER_VERSION,
+        crate::base::protocol::APP_VERSION,
     )
 }

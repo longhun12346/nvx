@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use nvx::host::sandbox::SandboxPlan;
 use nvx::host::sandbox::distro::{DISTRO_POLICY_REVISION, DistroBinding};
 use nvx::host::sandbox::scratch::ScratchBinding;
-use nvx::protocol::root::ImageFormat;
-use nvx::uuid::Uuid;
+use crate::base::protocol::root::ImageFormat;
+use crate::base::uuid::Uuid;
 use nvx::{Error, Result};
 use serde_json::{Value, json};
 

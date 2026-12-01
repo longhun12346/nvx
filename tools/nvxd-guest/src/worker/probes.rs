@@ -81,7 +81,7 @@ const NAMESPACES: [&str; 7] = ["cgroup", "ipc", "mnt", "net", "pid", "user", "ut
 /// What the probes check: the worker's root and cgroups, and PID 1's unrelated child.
 #[derive(Clone, Copy, Debug)]
 pub struct Context<'a> {
-    /// The runtime directory, below which `nvx::guest::root` mounts the root: the layers below
+    /// The runtime directory, below which `crate::base::guest::root` mounts the root: the layers below
     /// `layers`, the upper, an ext4 scratch at `scratch` or a tmpfs at `tmpfs`, and the overlay,
     /// the root, at `rootfs`.
     pub runtime: &'a Path,

@@ -5,7 +5,7 @@
 //! [worker's documentation](super#clones) describes.
 //!
 //! The activation's failures are final, and end the worker, and with it the VM, with the status of
-//! `nvx::protocol::status` that [`failure_status`] selects by the failure's class.
+//! `crate::base::protocol::status` that [`failure_status`] selects by the failure's class.
 //!
 //! The worker of a clone also answers the [`ACTIVATION_PROBE`] once the clone is ready, at any
 //! time, executions running or not, with when the events of the clone's activation and order
@@ -30,13 +30,14 @@ use std::io::{Read, Write};
 use std::os::fd::AsFd;
 use std::time::{Duration, Instant};
 
-use nvx::activation::{self, ActivationRecord, ReadyActivation};
-use nvx::guest::clone::{
-    Activation, ActivationAction, ActivationCause, ActivationFailure, ActivationInput, ApplyError,
-    RootTemplate,
+use crate::base::guest::apply::{ApplyError, RootTemplate};
+use crate::base::guest::cgroup::Layout;
+use crate::base::guest::entry::{Identity, Publication};
+use nvx::guest::restore::{
+    GuestRestore, GuestRestoreAction, GuestRestoreCause, GuestRestoreFailure, GuestRestoreInput,
 };
-use nvx::guest::entry::{Identity, Publication};
-use nvx::protocol::status;
+use nvx::guest_restore::{self, GuestRestoreReady, GuestRestoreRecord};
+use crate::base::protocol::status;
 
 use super::capture::Admission;
 use super::connection::Connection;
@@ -62,7 +63,7 @@ pub const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(120);
 pub const ACTIVATION_PROBE: &str = "activation";
 
 /// Returns the status with which the worker of a clone, and with it the VM, ends once the clone's
-/// activation failed with `failure`: the status of `nvx::protocol::status` of the failure's
+/// activation failed with `failure`: the status of `crate::base::protocol::status` of the failure's
 /// class, by its cause:
 ///
 /// - [`ACTIVATION_DEADLINE`](status::ACTIVATION_DEADLINE): the deadline passed before the clone
@@ -94,16 +95,15 @@ pub const ACTIVATION_PROBE: &str = "activation";
 ///   activation that did not run, or started the sandbox before the clone was ready, or again.
 ///
 /// A cause that this build of the adapter does not know ends it with `ACTIVATION_PROTOCOL`.
-pub fn failure_status(failure: &ActivationFailure) -> u8 {
+pub fn failure_status(failure: &GuestRestoreFailure) -> u8 {
     match failure.cause() {
-        ActivationCause::Expired => status::ACTIVATION_DEADLINE,
-        ActivationCause::Reset
-        | ActivationCause::Request
-        | ActivationCause::Transaction { .. }
-        | ActivationCause::Changed => status::ACTIVATION_PROTOCOL,
-        ActivationCause::Record(_) | ActivationCause::Cold => status::ACTIVATION_RECORD,
-        ActivationCause::Resources { .. } => status::ACTIVATION_RESOURCES,
-        ActivationCause::Failed(error) => match error.downcast_ref::<ApplyError>() {
+        GuestRestoreCause::Expired => status::ACTIVATION_DEADLINE,
+        GuestRestoreCause::Request | GuestRestoreCause::Accept => status::ACTIVATION_PROTOCOL,
+        GuestRestoreCause::Record(_) | GuestRestoreCause::Cold | GuestRestoreCause::Missing => {
+            status::ACTIVATION_RECORD
+        }
+        GuestRestoreCause::Resources { .. } => status::ACTIVATION_RESOURCES,
+        GuestRestoreCause::Failed(error) => match error.downcast_ref::<ApplyError>() {
             Some(ApplyError::Gpt(_) | ApplyError::Assembly(_)) => status::ACTIVATION_ROOT,
             Some(
                 ApplyError::Account { .. } | ApplyError::MachineId { .. } | ApplyError::View { .. },
@@ -113,7 +113,7 @@ pub fn failure_status(failure: &ActivationFailure) -> u8 {
             // A failure of the application that this build does not know.
             _ => status::ACTIVATION_ROOT,
         },
-        ActivationCause::Completion | ActivationCause::Start => status::ACTIVATION_ORDER,
+        GuestRestoreCause::Completion | GuestRestoreCause::Start => status::ACTIVATION_ORDER,
         _ => status::ACTIVATION_PROTOCOL,
     }
 }
@@ -122,8 +122,15 @@ pub fn failure_status(failure: &ActivationFailure) -> u8 {
 /// assembly that the clone's template captured, the application that awaits the activation's
 /// completion, if any, and the worker's order once the clone is ready.
 pub(super) struct CloneState {
-    /// The clone's activation, behind the worker's fence of workload admission.
-    activation: Activation<Admission>,
+    /// The clone's guest restore. The worker's fence of workload admission stays closed until the
+    /// clone is ready: `nvx` 0.2's guest restore holds no fence, so the worker opens it once the
+    /// guest restore is ready.
+    activation: GuestRestore,
+    /// The worker's fence of workload admission, closed since the capture.
+    fence: Admission,
+    /// The cgroups of the template's bootstrap, in which the clone's executions run once it is
+    /// ready, which the worker takes when it applies the record.
+    cgroups: Option<Option<Layout>>,
     /// The inputs of the root's assembly that the clone's template captured.
     template: RootTemplate,
     /// The application of the accepted record, once it ran, until the worker
@@ -148,9 +155,6 @@ struct Applied {
     /// The publication of the listeners of every execution: that of the record's network, and
     /// unpublished without one.
     publication: Publication,
-    /// The number of retries of the Activate that joined the application, which its completion
-    /// answers too.
-    joined: usize,
 }
 
 impl CloneState {
@@ -159,13 +163,16 @@ impl CloneState {
     /// the repair, if the template set a delay, and whose repair acknowledged the restore at
     /// `acknowledged`, if it did.
     pub(super) fn new(
-        activation: Activation<Admission>,
+        activation: GuestRestore,
+        fence: Admission,
         template: RootTemplate,
         acknowledged: Option<Instant>,
         repair_delay: Option<Duration>,
     ) -> Self {
         Self {
             activation,
+            fence,
+            cgroups: None,
             template,
             applied: None,
             order: None,
@@ -184,7 +191,7 @@ impl CloneState {
     pub(super) fn reset(&mut self) -> Option<Worked> {
         let now = Instant::now();
         self.timeline.reset.get_or_insert(now);
-        let action = self.activation.input(now, ActivationInput::Reset);
+        let action = self.activation.input(now, GuestRestoreInput::Reset);
         action.err().map(|failure| unactivated(&failure))
     }
 
@@ -221,8 +228,9 @@ impl CloneState {
         if kind != Message::Activate(Vec::new()).kind() {
             return None;
         }
-        let input = ActivationInput::TooLong(length);
-        let failure = self.activation.input(Instant::now(), input).err()?;
+        // An `Activate` carries no body since `nvx` 0.2: the record comes in the restore packet.
+        let _ = length;
+        let failure = self.activation.input(Instant::now(), GuestRestoreInput::Request).err()?;
         Some(unactivated(&failure))
     }
 
@@ -248,27 +256,23 @@ impl CloneState {
         message: Message,
     ) -> Result<Step<Worked>, ServeError> {
         self.timeline.message.get_or_insert(now);
+        // The host asks for the clone's Ready with an empty `Activate`, whose record the restore
+        // packet carried; an `Activate` with a body is a host of the previous protocol.
         let input = match &message {
-            Message::Activate(record) => ActivationInput::Activate(record),
-            _ => ActivationInput::Request,
+            Message::Activate(body) if body.is_empty() => GuestRestoreInput::Ready,
+            _ => GuestRestoreInput::Request,
         };
         let action = match self.activation.input(now, input) {
             Ok(action) => action,
             Err(failure) => return Ok(self.end(executions, &failure)),
         };
         Ok(match action {
-            ActivationAction::Apply(record) => {
-                self.apply(operations, &record);
-                Step::Continue(Vec::new())
+            GuestRestoreAction::Join => Step::Continue(Vec::new()),
+            GuestRestoreAction::Ready(activation) => {
+                self.become_ready(executions);
+                Step::Continue(vec![ready(activation)])
             }
-            ActivationAction::Join => {
-                if let Some(applied) = &mut self.applied {
-                    applied.joined += 1;
-                }
-                Step::Continue(Vec::new())
-            }
-            ActivationAction::Ready(activation) => Step::Continue(vec![ready(activation)]),
-            ActivationAction::Serve => {
+            GuestRestoreAction::Serve => {
                 if let Some(answer) = self.timeline.answer(&message) {
                     return Ok(Step::Continue(vec![answer]));
                 }
@@ -289,7 +293,7 @@ impl CloneState {
                 }
                 step
             }
-            ActivationAction::Continue | ActivationAction::Acknowledge => {
+            GuestRestoreAction::Continue | GuestRestoreAction::Acknowledge => {
                 Step::Continue(Vec::new())
             }
         })
@@ -299,20 +303,20 @@ impl CloneState {
     /// `operations`, with the template's inputs, by the activation's deadline, and keeps the
     /// application's result, with the record's hostname, its publication of listeners, and the
     /// number of its mappings, until the worker [settles](Self::settle) the activation with it.
-    fn apply(&mut self, operations: &mut dyn RootOperations, record: &ActivationRecord) {
+    fn apply(&mut self, operations: &mut dyn RootOperations, record: &GuestRestoreRecord) {
         // The application's waits for the devices end by the activation's deadline, past which
         // the completion fails the activation, whatever the application's result.
         let deadline = self.activation.deadline();
         let result = operations.apply(record, &self.template, deadline);
         let configuration = record.configuration();
-        // A record announces at most `nvx::activation::MAX_MAPPINGS` mappings, which fit a `u32`.
+        // A record announces at most `crate::base::activation::MAX_MAPPINGS` mappings, which fit a `u32`.
         let mappings = configuration.mappings as u32;
         // The executions enter the root with the record's publication of listeners, as a launch's
         // executions enter it with its root configuration's: published, which refuses
         // `CAP_NET_BIND_SERVICE` and `CAP_NET_RAW`, under a network that publishes them, and
         // unpublished otherwise, a clone without a network included.
         let publication = match configuration.network.as_ref() {
-            Some(network) if network.publication == activation::Publication::Published => {
+            Some(network) if network.publication == guest_restore::Publication::Published => {
                 Publication::Published
             }
             _ => Publication::Unpublished,
@@ -320,47 +324,79 @@ impl CloneState {
         self.applied = Some(Applied {
             result,
             mappings,
-            hostname: configuration.workload.hostname.clone(),
+            hostname: configuration.view.hostname.clone(),
             publication,
-            joined: 0,
         });
     }
 
-    /// Completes the activation with the result of the application that ran, if any, once the
-    /// worker took what the session received while it ran, which comes before `Ready`, and
-    /// returns the worker's step: `Ready`, which reports the activation, for the `Activate` and
-    /// for each retry that joined its application, once the clone is ready, after which
-    /// `executions` run in the cgroups that the template's bootstrap prepared, as the record's
-    /// workload identity, if it has one, with the record's hostname and publication of listeners,
-    /// and the worker's order awaits the record's mappings; or the end, once the activation
-    /// failed.
-    pub(super) fn settle(
+    /// Accepts `record`, the bytes of the guest-restore record that the clone's restore packet
+    /// carried, as `nvx::guest::snapshot::Repaired::activation_record` returns them, applies it
+    /// through `operations`, with the template's inputs, by the guest restore's deadline, and
+    /// completes the guest restore with the application's result, before the worker reads the
+    /// session: the record came with the restore, so nothing waits for the host. Returns how the
+    /// worker ends once the guest restore failed.
+    pub(super) fn apply_packet(
         &mut self,
         operations: &mut dyn RootOperations,
         executions: &mut Executions,
-    ) -> Option<Step<Worked>> {
-        let applied = self.applied.take()?;
-        let (result, identity) = match applied.result {
-            Ok(identity) => (Ok(()), identity),
-            Err(error) => (Err(error.into()), None),
+        record: Option<&[u8]>,
+    ) -> Option<Worked> {
+        let accepted = match self.activation.accept(Instant::now(), record) {
+            Ok(accepted) => accepted,
+            Err(failure) => return Some(unactivated(&failure)),
         };
-        Some(match self.activation.complete(Instant::now(), result) {
-            Ok(activation) => {
-                self.timeline.ready = Some(Instant::now());
-                let identity = identity.map(|identity| (identity.uid(), identity.gid()));
-                let sandbox =
-                    Sandbox::new(identity, applied.publication).with_hostname(applied.hostname);
-                executions.run_in(operations.cgroups(), sandbox);
-                self.order = Some(Order::new(applied.mappings));
-                Step::Continue(vec![ready(activation); 1 + applied.joined])
+        self.cgroups = Some(operations.cgroups());
+        self.apply(operations, &accepted);
+        let applied = self.applied.as_ref().expect("the record applied");
+        let result = match &applied.result {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error.to_string().into()),
+        };
+        match self.activation.complete(Instant::now(), result) {
+            Ok(_) => None,
+            Err(failure) => {
+                executions.clear();
+                Some(unactivated(&failure))
             }
-            Err(failure) => self.end(executions, &failure),
-        })
+        }
+    }
+
+    /// Makes the clone ready once the guest restore answered the host's request for Ready: opens
+    /// the worker's fence of workload admission, after which `executions` run in the cgroups that
+    /// the template's bootstrap prepared, with the record's hostname and publication of listeners,
+    /// each as the identity that it names, and gives the worker its order, which awaits the
+    /// record's mappings.
+    fn become_ready(&mut self, executions: &mut Executions) {
+        if self.order.is_some() {
+            return;
+        }
+        let Some(applied) = self.applied.take() else {
+            return;
+        };
+        self.timeline.ready = Some(Instant::now());
+        self.fence.open();
+        let identity = match applied.result {
+            Ok(identity) => identity.map(|identity| (identity.uid(), identity.gid())),
+            Err(_) => None,
+        };
+        let sandbox = Sandbox::new(identity, applied.publication).with_hostname(applied.hostname);
+        executions.run_in(self.cgroups.take().expect("the clone's cgroups"), sandbox);
+        self.order = Some(Order::new(applied.mappings));
+    }
+
+    /// Nothing waits for the application since `nvx` 0.2: the record applies from the restore
+    /// packet before the session is read.
+    pub(super) fn settle(
+        &mut self,
+        _operations: &mut dyn RootOperations,
+        _executions: &mut Executions,
+    ) -> Option<Step<Worked>> {
+        None
     }
 
     /// Drops the worker's executions, which ends their programs, once the activation failed with
     /// `failure`, and returns the end of the worker.
-    fn end(&mut self, executions: &mut Executions, failure: &ActivationFailure) -> Step<Worked> {
+    fn end(&mut self, executions: &mut Executions, failure: &GuestRestoreFailure) -> Step<Worked> {
         executions.clear();
         Step::End(Vec::new(), unactivated(failure))
     }
@@ -368,7 +404,7 @@ impl CloneState {
 
 /// Returns the worker's `Ready` once the activation completed, which reports `activation` after
 /// the guest agent's build.
-fn ready(activation: ReadyActivation) -> Message {
+fn ready(activation: GuestRestoreReady) -> Message {
     let ready = Ready::new(GUEST_BUILD).expect("this crate's version is a build");
     Message::Ready(ready.with_activation(activation).encode())
 }
@@ -448,7 +484,7 @@ impl Timeline {
 
 /// Returns how the worker ends once the activation failed with `failure`: with its
 /// [status](failure_status), and its description.
-fn unactivated(failure: &ActivationFailure) -> Worked {
+fn unactivated(failure: &GuestRestoreFailure) -> Worked {
     Worked::Unactivated {
         status: failure_status(failure),
         problem: failure.to_string(),
@@ -461,17 +497,17 @@ mod tests {
     use std::num::NonZeroU64;
     use std::path::PathBuf;
 
-    use nvx::activation::{
+    use crate::base::activation::{
         Configuration, ExpectedResources, Identity, Image, MachineIdMode, OverlayMode,
         RestoreSection, StoreGeneration, TemplateReference, TransactionId, Upper, WorkloadIdentity,
         WorkloadView,
     };
     use nvx::guest::clone::{AdmissionFence, NetworkError};
-    use nvx::guest::entry;
+    use crate::base::guest::entry;
     use nvx::guest::ingress::StartError;
-    use nvx::guest::mappings::MappingError;
-    use nvx::guest::root::{self, Assembly, Device, Error as RootError, Role};
-    use nvx::protocol::root::DISTRO_MMIO_BASE;
+    use crate::base::guest::mappings::MappingError;
+    use crate::base::guest::root::{self, Assembly, Device, Error as RootError, Role};
+    use crate::base::protocol::root::DISTRO_MMIO_BASE;
 
     use super::super::capture::FILESYSTEM_TAG;
     use super::*;

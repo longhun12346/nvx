@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use nix::errno::Errno;
 use nix::fcntl::{self, FcntlArg, OFlag};
 use nix::poll::{self, PollFd, PollFlags, PollTimeout};
-use nvx::guest::nvxs::GuestConnectionError;
-use nvx::protocol::nvxs::{GuestEvent, GuestSession, SessionError};
+use crate::base::guest::nvxs::GuestConnectionError;
+use crate::base::protocol::nvxs::{GuestEvent, GuestSession, SessionError};
 
 use crate::frame::{Decoder, Message};
 use crate::guest::{RECEIVE_WINDOW, ServeError};

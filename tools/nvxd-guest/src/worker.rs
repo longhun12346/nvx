@@ -1,5 +1,5 @@
 //! The adapter's worker: the guest agent of a VM with a layered root. It assembles the root through
-//! `nvx::guest::root` in a process of its own, never PID 1, and serves the host program until the
+//! `crate::base::guest::root` in a process of its own, never PID 1, and serves the host program until the
 //! host stops it.
 //!
 //! # PID 1 and the worker
@@ -21,11 +21,11 @@
 //! 1. It opens the tty and attaches the session.
 //! 2. It receives the host's root configuration, a [`RootConfig`], and checks it.
 //! 3. It reads the boot layout of the root from the kernel command line with
-//!    `nvx::protocol::root::RootLayout::parse`, and the host export, if the command line names one,
-//!    with `nvx::protocol::export::HostExport::parse`, then bootstraps the guest, assembles the
+//!    `crate::base::protocol::root::RootLayout::parse`, and the host export, if the command line names one,
+//!    with `crate::base::protocol::export::HostExport::parse`, then bootstraps the guest, assembles the
 //!    root, and mounts the export out of the root. If the configuration names a workload identity
 //!    for the whole sandbox, it then checks the identity's account in the assembled root, in
-//!    existing-account mode, through `nvx::guest::entry`.
+//!    existing-account mode, through `crate::base::guest::entry`.
 //! 4. It answers `Ready`, with the guest agent's build, [`GUEST_BUILD`], or `RootFailed` with the
 //!    stage that failed, and then ends.
 //! 5. It applies the host's mapping table beneath the root, from the export, in the parts that
@@ -75,7 +75,7 @@
 //!    that the restore queued, the only one that the clone reads, which ends the activation's
 //!    transport bootstrap and restricts the session.
 //! 2. The host sends one `Activate`, whose body is the canonical encoding of a clone's
-//!    `nvx::activation::ActivationRecord`. The activation decodes and checks it, and checks the
+//!    `crate::base::activation::ActivationRecord`. The activation decodes and checks it, and checks the
 //!    resources that it expects against those that the repair found, before anything has a side
 //!    effect.
 //! 3. The worker applies the record through `RootOperations::apply`, which runs
@@ -125,7 +125,7 @@
 //! a record that publishes them with the session's stream, in its loop, and nothing else: once
 //! the announcer ended, before the clone is ready or after, the gateway keeps publishing the
 //! listeners that it last announced, and learns of no later change of them, so the activation
-//! fails finally with `nvx::protocol::status`'s `ACTIVATION_NETWORK`, as an application whose
+//! fails finally with `crate::base::protocol::status`'s `ACTIVATION_NETWORK`, as an application whose
 //! announcer could not start does.
 //!
 //! Until the clone is ready, its session takes nothing but that `Activate`: another reset, any
@@ -136,7 +136,7 @@
 //! activation finally, as does an application that failed, which nothing retries. Once the clone
 //! is ready, the worker answers a retry of the same `Activate`, byte for byte, with the same
 //! `Ready`, without applying it again, and fails the activation on another. A failed activation
-//! ends the worker, and with it the VM, with the status of `nvx::protocol::status` of the
+//! ends the worker, and with it the VM, with the status of `crate::base::protocol::status` of the
 //! failure's class, from 50 to 58, as `activation::failure_status` selects it, once the worker
 //! dropped its executions and wrote what it queued, for at most [`UNACTIVATED_DRAIN`], so that a
 //! stream that takes nothing, as once the broker failed, does not keep the clone from ending, and
@@ -150,9 +150,9 @@
 //!
 //! The root configuration announces how many mappings the host's mapping table holds, and the host
 //! sends the table once the root is ready, in parts, each in a `Maps`, in order. The worker keeps
-//! its account of the table in NVX's `nvx::guest::mappings::MappingTable`, which checks each part
+//! its account of the table in NVX's `crate::base::guest::mappings::MappingTable`, which checks each part
 //! and hands its mappings to [`RootOperations::map`], which applies them beneath the root, in
-//! order, from the host export, through `nvx::guest::root::Root::map`, and answers the part with
+//! order, from the host export, through `crate::base::guest::root::Root::map`, and answers the part with
 //! `Mapped`, or with `MapFailed`, whose [`MapFailure`](crate::root::MapFailure) holds how many of
 //! the table's mappings it applied:
 //!
@@ -181,7 +181,7 @@
 //!
 //! Once the host started the sandbox, the worker runs the host's [executions](crate::exec),
 //! several at once, each through NVX's execution engine, whose runner the guest binding of
-//! `nvx::guest::exec` binds to the program, with the limits and the timers that its start names,
+//! `crate::base::guest::exec` binds to the program, with the limits and the timers that its start names,
 //! such as frame-counted credit and one output pool that standard output and error share. One
 //! loop that never blocks serves the session and every execution: it takes the host's messages as
 //! they arrive, steps every execution, queues the executions' messages for the host, and then
@@ -216,7 +216,7 @@
 //!   cannot prepare, or whose program it cannot spawn, with a terminal record whose launch failed
 //!   at stage 0, with `EAGAIN`, `ENOMEM`, the `errno` of the refusal, or that of the preparation
 //!   or the spawn.
-//! - Each program enters the assembled root through `nvx::guest::entry`, as an [`Entrance`]
+//! - Each program enters the assembled root through `crate::base::guest::entry`, as an [`Entrance`]
 //!   describes it: in new mount, PID, and UTS namespaces, with the root moved over `/`, with the
 //!   sandbox's hostname, the entry's default, `nvx-sandbox`, after a cold boot, and the record's in
 //!   a clone, and no time status, and with the publication of listeners that the root
@@ -246,7 +246,7 @@
 //!   and the worker supervises.
 //! - Each execution runs in a cgroup of its own below the workload cgroup, `execution-N`, where N
 //!   counts the cgroups that the worker prepared. The worker prepares it with
-//!   `nvx::guest::cgroup::ExecutionCgroup::prepare`, and the program joins it as it spawns,
+//!   `crate::base::guest::cgroup::ExecutionCgroup::prepare`, and the program joins it as it spawns,
 //!   before it runs, so that its descendants start in it, however they leave its process group or
 //!   session. The execution settles through that cgroup alone, which leaves the other executions
 //!   running: once the program ended, as its status, which the execution collects itself,
@@ -318,28 +318,30 @@ use nix::sys::signal::{self, Signal};
 use nix::sys::wait::{self, Id, WaitPidFlag, WaitStatus};
 use nix::unistd::Pid;
 #[cfg(target_arch = "x86_64")]
-use nvx::activation::ActivationRecord;
-use nvx::gpt::Expected;
-use nvx::guest::cgroup::Layout;
+use nvx::guest_restore::GuestRestoreRecord;
+use crate::base::gpt::Expected;
+use crate::base::guest::cgroup::Layout;
 #[cfg(target_arch = "x86_64")]
-use nvx::guest::clone::{self, Activation, ApplyError, RootTemplate};
-use nvx::guest::entry::{self, Entry, Identity, Prepared, Publication};
+use crate::base::guest::apply::{self as clone, ApplyError, RootTemplate};
 #[cfg(target_arch = "x86_64")]
-use nvx::guest::ingress::Announcer;
-use nvx::guest::mappings::{self as mappings, Access, Mapping, SourceRoot, TargetRoot};
-use nvx::guest::nvxs::GuestConnectionError;
-use nvx::guest::process::Child;
-use nvx::guest::root::{
+use nvx::guest::restore::GuestRestore;
+use crate::base::guest::entry::{self, Entry, Identity, Prepared, Publication};
+#[cfg(target_arch = "x86_64")]
+use crate::base::guest::ingress::Announcer;
+use crate::base::guest::mappings::{self as mappings, Access, Mapping, SourceRoot, TargetRoot};
+use crate::base::guest::nvxs::GuestConnectionError;
+use crate::base::guest::process::Child;
+use crate::base::guest::root::{
     self, Assembly, Bootstrap, Device, Image, Journal, Resources, Root, Upper, UpperKind,
 };
-use nvx::guest::spawn::{self, Spawned};
-use nvx::protocol::export::HostExport;
+use crate::base::guest::spawn::{self, Spawned};
+use crate::base::protocol::export::HostExport;
 #[cfg(target_arch = "x86_64")]
-use nvx::protocol::nvxs::GuestSession;
-use nvx::protocol::root::{
+use crate::base::protocol::nvxs::GuestSession;
+use crate::base::protocol::root::{
     DISTRO_MMIO_BASE, ImageFormat, RootLayout, RootUpper, SCRATCH_MMIO_BASE,
 };
-use nvx::protocol::status;
+use crate::base::protocol::status;
 
 use crate::GUEST_BUILD;
 use crate::exec::HostMessage;
@@ -392,7 +394,7 @@ const COMMAND_LINE: &str = "/proc/cmdline";
 /// Where the guest's time daemon publishes its status, which executions see at the same path.
 const TIME_STATUS: &str = "/run/nvx/time";
 
-/// How one execution enters the assembled root: the inputs of its `nvx::guest::entry::Entry` that
+/// How one execution enters the assembled root: the inputs of its `crate::base::guest::entry::Entry` that
 /// the worker chooses. The entry keeps its defaults for the rest: new mount, PID, and UTS
 /// namespaces, with the root moved over `/`, the image's own machine ID and `/etc/resolv.conf`,
 /// and no time status, which leave `Entry::bind_runtime` nothing to bind, and every device node.
@@ -421,7 +423,7 @@ impl Entrance {
 }
 
 /// The operations through which the executions enter the assembled root: those of
-/// `nvx::guest::entry` in a VM, in [`LibraryRoot`], and a fake's in tests, which cannot enter a
+/// `crate::base::guest::entry` in a VM, in [`LibraryRoot`], and a fake's in tests, which cannot enter a
 /// root without privileges.
 pub trait EntryOperations {
     /// Prepares the entry of an execution into the assembled root, as `entrance` describes it,
@@ -447,10 +449,10 @@ pub trait EntryOperations {
     }
 }
 
-/// The operations of a layered root that the worker runs: those of `nvx::guest::root` in a VM, in
+/// The operations of a layered root that the worker runs: those of `crate::base::guest::root` in a VM, in
 /// [`LibraryRoot`], and a fake's in tests. Each fails with the problem, as text, and
 /// [`map`](Self::map) with the mapping that failed too, but the [entry's](EntryOperations), which
-/// fail as `nvx::guest::entry` does.
+/// fail as `crate::base::guest::entry` does.
 pub trait RootOperations: EntryOperations {
     /// Returns the kernel command line, from which the worker reads the boot layout of the root,
     /// and the host export.
@@ -568,7 +570,7 @@ pub trait RootOperations: EntryOperations {
     #[cfg(target_arch = "x86_64")]
     fn apply(
         &mut self,
-        record: &ActivationRecord,
+        record: &GuestRestoreRecord,
         template: &RootTemplate,
         deadline: Option<Instant>,
     ) -> Result<Option<Identity>, ApplyError>;
@@ -602,7 +604,7 @@ pub enum Worked {
     /// fence of workload admission closed, or once it was ready, as once the announcer of the
     /// workload's listeners that its application started ended.
     Unactivated {
-        /// The status of `nvx::protocol::status` of the failure's class, with which the worker
+        /// The status of `crate::base::protocol::status` of the failure's class, with which the worker
         /// ends.
         status: u8,
         /// The failure, as `nvx::guest::clone::ActivationFailure` describes it: the state in which
@@ -670,17 +672,22 @@ pub fn work_clone<S: Read + Write + AsFd>(
     stream: S,
     session: GuestSession,
     operations: &mut dyn RootOperations,
-    activation: Activation<Admission>,
+    activation: GuestRestore,
+    fence: Admission,
+    record: Option<&[u8]>,
     template: RootTemplate,
     acknowledged: Option<Instant>,
     repair_delay: Option<Duration>,
 ) -> Result<Worked, ServeError> {
-    let state = CloneState::new(activation, template, acknowledged, repair_delay);
-    serve(
-        Connection::resume(stream, session)?,
-        operations,
-        Phase::Clone(Box::new(state)),
-    )
+    let mut state = CloneState::new(activation, fence, template, acknowledged, repair_delay);
+    let connection = Connection::resume(stream, session)?;
+    // The record came in the restore packet: the clone applies it before it reads the session,
+    // which then carries the reset that the restore queued and the host's request for Ready.
+    let mut executions = Executions::new();
+    if let Some(worked) = state.apply_packet(operations, &mut executions, record) {
+        return Ok(worked);
+    }
+    serve(connection, operations, Phase::Clone(Box::new(state)))
 }
 
 /// Where the worker is in its order: before its root is ready, through a root configuration or a
@@ -1307,11 +1314,11 @@ fn run_probe(operations: &mut dyn RootOperations, body: &[u8]) -> Message {
     Message::ProbeFailed(truncated(&problem, MAX_TEXT_BODY).as_bytes().to_vec())
 }
 
-/// The root operations of `nvx::guest::root` on the guest's kernel, whose probes the [`probes`]
+/// The root operations of `crate::base::guest::root` on the guest's kernel, whose probes the [`probes`]
 /// module runs.
 ///
 /// Dropping it closes the descriptors that probes keep open and the host export's root, then
-/// unmounts a root that it still holds, as `nvx::guest::root::Root` does when it drops, ignoring
+/// unmounts a root that it still holds, as `crate::base::guest::root::Root` does when it drops, ignoring
 /// failures, once it removed the runtime's binds that a clone's application made on it.
 pub struct LibraryRoot {
     /// The process ID of PID 1's unrelated child, which the probes check, if PID 1 named one.
@@ -1333,7 +1340,7 @@ pub struct LibraryRoot {
     live: Vec<String>,
     /// The binds of the runtime files that [`RootOperations::bind_runtime`] made, which the
     /// teardown removes first.
-    runtime_binds: Option<nvx::guest::entry::RuntimeBinds>,
+    runtime_binds: Option<crate::base::guest::entry::RuntimeBinds>,
     /// Fork extension: the isolated sessions, destroyed before the root's teardown.
     sessions: crate::session::Sessions,
 }
@@ -1413,7 +1420,7 @@ impl RootOperations for LibraryRoot {
         fs::read(COMMAND_LINE).map_err(|error| format!("cannot read {COMMAND_LINE}: {error}"))
     }
 
-    /// Runs `nvx::guest::root::bootstrap` with the configuration's cgroups and resource values.
+    /// Runs `crate::base::guest::root::bootstrap` with the configuration's cgroups and resource values.
     fn bootstrap(&mut self, config: &RootConfig) -> Result<(), String> {
         if let Some(capacity) = config.session_capacity {
             self.sessions.configure_storage(
@@ -1433,7 +1440,7 @@ impl RootOperations for LibraryRoot {
         Ok(())
     }
 
-    /// Runs `nvx::guest::root::assemble` on the block devices at the MMIO bases of their roles:
+    /// Runs `crate::base::guest::root::assemble` on the block devices at the MMIO bases of their roles:
     /// the EROFS image, with the identity that the boot tokens expect of it, or the GPT disk, with
     /// the disk GUID that they expect of it, whose first partition holds at most the
     /// configuration's bound, over the ext4 scratch, with the configuration's journal policy, or
@@ -1475,7 +1482,9 @@ impl RootOperations for LibraryRoot {
                     Some(JournalPolicy::Forbidden) => Journal::Forbidden,
                 },
             },
-            RootUpper::Ram => Upper::Tmpfs,
+            RootUpper::Ram => Upper::Tmpfs {
+                max_memory_percent: None,
+            },
         };
         let overlay = match config.overlay_mode {
             None => root::OverlayMode::default(),
@@ -1504,7 +1513,7 @@ impl RootOperations for LibraryRoot {
         Ok(())
     }
 
-    /// Runs `nvx::guest::root::Root::mount_export` with the export's tag, and the access of its
+    /// Runs `crate::base::guest::root::Root::mount_export` with the export's tag, and the access of its
     /// mode, and keeps the export's root, from which the worker maps the host's mapping table.
     fn mount_export(&mut self, export: &HostExport) -> Result<(), String> {
         let Some(root) = self.root.as_mut().map(Assembled::root_mut) else {
@@ -1517,7 +1526,7 @@ impl RootOperations for LibraryRoot {
         Ok(())
     }
 
-    /// Runs `nvx::guest::root::Root::map` from the host export's root, with each mapping in turn,
+    /// Runs `crate::base::guest::root::Root::map` from the host export's root, with each mapping in turn,
     /// so that a failure tells how many of the mappings before it the root applied.
     fn map(&mut self, mappings: &[Mapping]) -> Result<(), MapError> {
         let root = self.root.as_mut().map(Assembled::root_mut);
@@ -1537,7 +1546,7 @@ impl RootOperations for LibraryRoot {
         Ok(())
     }
 
-    /// Binds a child of the host export at a target in the root, with `nvx::guest::mappings::bind`,
+    /// Binds a child of the host export at a target in the root, with `crate::base::guest::mappings::bind`,
     /// which checks the walk, the kinds and the mounts as a table's mapping does, and tracks nothing.
     fn bind_live(&mut self, source: &str, target: &str, read_only: bool) -> Result<(), String> {
         let (Some(assembled), Some(export)) = (self.root.as_ref(), self.export.as_ref()) else {
@@ -1591,7 +1600,7 @@ impl RootOperations for LibraryRoot {
         let (Some(bootstrap), Some(root)) = (&self.bootstrap, root) else {
             return Err("the worker holds no root to probe".to_owned());
         };
-        // The upper's mount point, below the runtime directory, as `nvx::guest::root` names it.
+        // The upper's mount point, below the runtime directory, as `crate::base::guest::root` names it.
         let upper = match root.upper() {
             UpperKind::Scratch => "scratch",
             UpperKind::Tmpfs => "tmpfs",
@@ -1624,7 +1633,7 @@ impl RootOperations for LibraryRoot {
         probes::run(probe, &context, &mut self.held)
     }
 
-    /// Runs `nvx::guest::root::Root::teardown`, once it closed the host export's root, which keeps
+    /// Runs `crate::base::guest::root::Root::teardown`, once it closed the host export's root, which keeps
     /// the export busy, and, for a clone, `nvx::guest::clone::Applied::teardown`, which stops the
     /// announcer that the application started, if any, and removes the runtime's binds that the
     /// application made on the root first, since they keep the root's mount busy too. A root whose
@@ -1727,7 +1736,7 @@ impl RootOperations for LibraryRoot {
     #[cfg(target_arch = "x86_64")]
     fn apply(
         &mut self,
-        record: &ActivationRecord,
+        record: &GuestRestoreRecord,
         template: &RootTemplate,
         deadline: Option<Instant>,
     ) -> Result<Option<Identity>, ApplyError> {

@@ -11,7 +11,7 @@
 //!    and their resource values, through [`RootOperations::bootstrap`], as the worker of a VM that
 //!    boots cold does before it assembles its root. The snapshot holds them, so that a clone
 //!    assembles its root without them;
-//! 2. attaches the control session with `nvx::guest::nvxs::GuestConnection::attach`, takes the
+//! 2. attaches the control session with `crate::base::guest::nvxs::GuestConnection::attach`, takes the
 //!    reset with which the broker answers the attachment at once, acknowledges it with the guest
 //!    agent's receive window, and waits until the tty has sent the acknowledgement, so that the
 //!    snapshot holds the guest's session active, in the broker's first epoch. A clone then reads
@@ -37,7 +37,7 @@
 //! while OpenVMM gates the host's input. NVX's `/init` started the daemon in the
 //! template, with the time ABI's boot step, before the worker, so the snapshot holds it, and PID 1
 //! collects its status. A repair that failed ends the clone with the
-//! [status](nvx::guest::clone::RepairError::status) of its failure, which `nvx::protocol::status`
+//! [status](nvx::guest::clone::RepairError::status) of its failure, which `crate::base::protocol::status`
 //! documents, and a capture request that failed in a clone, since the time ABI could not repair
 //! its restore, with the status of the time ABI's violation, as [`capture_status`] tells.
 //!
@@ -60,16 +60,18 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use nvx::guest::clone::{
-    self, Activation, AdmissionFence, CaptureBarrier, CaptureCause, CaptureError,
-    CapturePreparation, CaptureStage, Captured, Devices, RepairError, Repaired, RootTemplate,
+use crate::base::guest::apply::RootTemplate;
+use crate::base::guest::nvxs::GuestConnection;
+use crate::base::guest::root::Device;
+use nvx::guest::restore::GuestRestore;
+use nvx::guest::snapshot::{
+    self, CaptureCause, CaptureFailure, CaptureStage, Captured, Devices, Disks, Disposition,
+    RepairError, Repaired,
 };
-use nvx::guest::nvxs::GuestConnection;
-use nvx::guest::root::Device;
 use nvx::guest::terminal::Terminal;
 use nvx::guest::time::TimeError;
-use nvx::protocol::nvxs::GuestSession;
-use nvx::protocol::root::{DISTRO_MMIO_BASE, SCRATCH_MMIO_BASE};
+use crate::base::protocol::nvxs::GuestSession;
+use crate::base::protocol::root::{DISTRO_MMIO_BASE, SCRATCH_MMIO_BASE};
 
 use super::activation::ACTIVATION_TIMEOUT;
 use super::{RootOperations, UNACTIVATED_DRAIN, Worked, open_tty, work_clone};
@@ -81,6 +83,11 @@ use crate::template::{CAPTURE_STATUS_BASE, CONTINUED_STATUS};
 /// a template's VM, and the device of the host export that the worker of a VM that boots cold
 /// mounts, and that the application of a clone's record mounts if the record has an export.
 pub const FILESYSTEM_TAG: &str = "microvm";
+
+/// How long a template's capture may take before its request: the checks, the wait for the time
+/// ABI's boot checks, and the suppression of the stall detectors. The request itself has no
+/// deadline while the host saves the stopped processors.
+pub const CAPTURE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Returns the root configuration that a template's VM holds as its own, since the host sends it
 /// none: [`RootConfig::default`], the configuration that the host program sends a VM that boots
@@ -122,9 +129,10 @@ pub fn root_template(config: &RootConfig, gateway: Option<Ipv4Addr>) -> RootTemp
 ///
 /// The worker of a template's VM admits no execution before the capture, nor in a clone, which it
 /// repairs behind the fence, before the clone's activation opens it, once the clone is ready.
-/// Closing the fence acquires it, as `nvx::guest::clone` requires:
-/// [`close`](AdmissionFence::close) fails while the fence is closed, whoever closed it, and leaves
-/// it closed.
+/// `nvx` 0.2's capture holds no fence of its own, so the worker closes this one before the capture
+/// and keeps it closed through the repair and the guest restore. Closing the fence acquires it:
+/// [`close`](Admission::close) fails while the fence is closed, whoever closed it, and leaves it
+/// closed.
 #[derive(Debug, Default)]
 pub struct Admission {
     /// Whether the fence is closed, so that no execution starts.
@@ -138,8 +146,10 @@ impl Admission {
     }
 }
 
-impl AdmissionFence for Admission {
-    fn close(&mut self) -> io::Result<()> {
+impl Admission {
+    /// Closes the fence, which acquires it: fails while the fence is closed, whoever closed it,
+    /// and leaves it closed.
+    pub fn close(&mut self) -> io::Result<()> {
         if self.closed {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
@@ -150,7 +160,8 @@ impl AdmissionFence for Admission {
         Ok(())
     }
 
-    fn open(&mut self) {
+    /// Opens the fence, once the clone is ready.
+    pub fn open(&mut self) {
         self.closed = false;
     }
 }
@@ -160,14 +171,8 @@ impl AdmissionFence for Admission {
 /// boots cold assembles its root, and the host filesystem device, by [`FILESYSTEM_TAG`].
 pub fn devices() -> Devices {
     Devices {
-        distro: Device {
-            mmio: DISTRO_MMIO_BASE,
-            sectors: None,
-        },
-        scratch: Device {
-            mmio: SCRATCH_MMIO_BASE,
-            sectors: None,
-        },
+        distro: DISTRO_MMIO_BASE,
+        scratch: SCRATCH_MMIO_BASE,
         filesystem_tag: FILESYSTEM_TAG.to_owned(),
     }
 }
@@ -187,6 +192,7 @@ pub fn stage_status(stage: CaptureStage) -> u8 {
             CaptureStage::GenerationId => 6,
             CaptureStage::Capture => 7,
             CaptureStage::Release => 8,
+            CaptureStage::Repair => 9,
             _ => 9,
         }
 }
@@ -195,12 +201,15 @@ pub fn stage_status(stage: CaptureStage) -> u8 {
 /// `error`: the [status](nvx::guest::time::Violation::status) of the time ABI's violation, 195 or
 /// 193, when the request failed with one, as in a clone whose restore the time ABI could not
 /// repair, and the [status](stage_status) of the stage that failed otherwise.
-pub fn capture_status(error: &CaptureError) -> u8 {
-    let violation = match error.cause() {
+pub fn capture_status(error: &CaptureFailure) -> u8 {
+    if let Disposition::MustEnd { status } = error.disposition {
+        return status;
+    }
+    let violation = match &error.cause {
         CaptureCause::Time(TimeError::Violation(violation)) => Some(violation.status()),
         _ => None,
     };
-    failure_status(error.stage(), violation)
+    failure_status(error.stage, violation)
 }
 
 /// Returns the status of a capture that failed at `stage`, with a violation of the time ABI of
@@ -232,7 +241,7 @@ pub enum Templated {
     Unrepaired(RepairError),
     /// A stage of the capture failed. The preparation released what it took, and a failed
     /// request left the fence closed.
-    Failed(CaptureError),
+    Failed(CaptureFailure),
 }
 
 impl Templated {
@@ -348,22 +357,39 @@ pub fn capture_on_terminal(
             })
         };
         let (captured, session) = attached(terminal, send, || {
-            let preparation = CapturePreparation::new(Admission::default(), devices());
-            match preparation.prepare().and_then(CaptureBarrier::capture) {
+            let mut fence = Admission::default();
+            if let Err(error) = fence.close() {
+                let failure = CaptureFailure {
+                    stage: CaptureStage::Fence,
+                    cause: CaptureCause::Io(error),
+                    disposition: Disposition::Resumed,
+                };
+                return Capture::Ended(Templated::Failed(failure));
+            }
+            // `nvx` 0.2's capture repairs a clone before it returns, behind the fence, which
+            // stays closed; the delay of the tests' templates then postpones the guest restore.
+            let deadline = Instant::now() + CAPTURE_TIMEOUT;
+            match snapshot::capture(&devices(), Disks::Fresh, deadline) {
                 Ok(Captured::Continued) => Capture::Ended(Templated::Continued),
-                Ok(Captured::Restored(restored)) => {
-                    // The repair runs behind the fence, which stays closed.
-                    let (restore, fence) = restored.into_parts();
-                    // Until the repair acknowledges the restore, OpenVMM reads no host input.
+                Ok(Captured::Restored(repaired)) => {
                     if let Some(delay) = repair_delay {
                         thread::sleep(delay);
                     }
-                    match clone::repair(restore) {
-                        Ok(repaired) => Capture::Repaired { repaired, fence },
-                        Err(error) => Capture::Ended(Templated::Unrepaired(error)),
-                    }
+                    Capture::Repaired { repaired, fence }
                 }
-                Err(error) => Capture::Ended(Templated::Failed(error)),
+                Err(CaptureFailure {
+                    cause: CaptureCause::Repair(error),
+                    ..
+                }) => Capture::Ended(Templated::Unrepaired(error)),
+                Err(failure) => Capture::Ended(Templated::Failed(failure)),
+                // An outcome of a later release: the guest cannot tell that it may go on.
+                Ok(_) => Capture::Ended(Templated::Failed(CaptureFailure {
+                    stage: CaptureStage::Capture,
+                    cause: CaptureCause::Pending,
+                    disposition: Disposition::MustEnd {
+                        status: CAPTURE_STATUS_BASE + 9,
+                    },
+                })),
             }
         })?;
         let (repaired, fence) = match captured {
@@ -372,13 +398,15 @@ pub fn capture_on_terminal(
         };
         // The activation's deadline starts at the repair's acknowledgement of the restore.
         let acknowledged = repaired.acknowledged_at();
-        let activation = Activation::new(&repaired, fence, ACTIVATION_TIMEOUT, Instant::now());
+        let activation = GuestRestore::new(&repaired, ACTIVATION_TIMEOUT, Instant::now());
         let template = root_template(&config, gateway);
         let worked = work_clone(
             open_tty(tty)?,
             session,
             operations,
             activation,
+            fence,
+            repaired.activation_record(),
             template,
             acknowledged,
             repair_delay,
@@ -424,9 +452,9 @@ mod tests {
     use std::net::Shutdown;
     use std::os::unix::net::UnixStream;
 
-    use nvx::guest::nvxs::GuestConnectionError;
-    use nvx::protocol::nvxs::{GuestState, Identity, RecordType, SessionError, encode_record};
-    use nvx::protocol::status;
+    use crate::base::guest::nvxs::GuestConnectionError;
+    use crate::base::protocol::nvxs::{GuestState, Identity, RecordType, SessionError, encode_record};
+    use crate::base::protocol::status;
 
     use super::*;
     use crate::template::COMMAND_LINE_STATUS;

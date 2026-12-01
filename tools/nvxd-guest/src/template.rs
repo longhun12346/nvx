@@ -8,7 +8,7 @@
 //!
 //! OpenVMM adds [`PLATFORM_TIER`], `nvx_snapshot_tier=platform`, to the kernel command line of a
 //! VM that captures a platform snapshot. [`boot`] reads the command line as the kernel splits it,
-//! with `nvx::protocol::cmdline::parameters`: a command line without that parameter boots cold,
+//! with `crate::base::protocol::cmdline::parameters`: a command line without that parameter boots cold,
 //! as before, whatever else it holds. A platform snapshot holds the platform's invariant
 //! configuration alone, which every clone shares, so with that parameter, `boot` refuses any
 //! parameter that [`is_platform_token`] does not accept: the platform tier's allowlist, OpenVMM's
@@ -17,7 +17,7 @@
 //! parameters, though init may still read it from `/proc/cmdline`, so `boot` also refuses a
 //! template's command line that holds either, as OpenVMM refuses them in the command line of a VM
 //! with a control console. It then reads the IPv4 gateway of the template's NIC, if the template
-//! has one, with `nvx::protocol::cmdline::gateway`, which refuses a gateway that OpenVMM would not
+//! has one, with `crate::base::protocol::cmdline::gateway`, which refuses a gateway that OpenVMM would not
 //! render: the announcer of each clone that publishes its listeners announces them to it.
 //!
 //! For tests, the initramfs of a template's VM may hold [`REPAIR_DELAY_FILE`], which
@@ -31,9 +31,9 @@
 //! status, 13, once the bootstrap of the guest for the template's root failed, with
 //! [`CAPTURE_STATUS_BASE`] plus the number of the stage of the capture that failed, and with
 //! [`CONTINUED_STATUS`] once the capture ended without a snapshot. In a clone, which it repairs,
-//! it ends with the status of the repair's failure, which `nvx::protocol::status` documents, and
+//! it ends with the status of the repair's failure, which `crate::base::protocol::status` documents, and
 //! once it repaired the clone, as the clone's session ends: with the status of the class of the
-//! clone's activation's failure, which `nvx::protocol::status` documents too, or, once the clone
+//! clone's activation's failure, which `crate::base::protocol::status` documents too, or, once the clone
 //! was ready, as the worker of a VM that boots cold does. A committed capture ends the template's
 //! VM before the worker returns.
 
@@ -41,8 +41,8 @@ use std::net::Ipv4Addr;
 use std::time::Duration;
 use std::{fmt, str};
 
-use nvx::protocol::ProtocolError;
-use nvx::protocol::cmdline::{self, Parameter};
+use crate::base::protocol::ProtocolError;
+use crate::base::protocol::cmdline::{self, Parameter};
 
 /// Returns whether `token`, a parameter of a kernel command line as the command line spells it,
 /// such as `nr_cpus=2`, is on the platform tier's allowlist: whether OpenVMM's capture of a
@@ -129,7 +129,7 @@ pub enum CommandLineError {
     Quote,
     /// A `--`, after which the kernel hands the rest of the command line to init.
     Delimiter,
-    /// A gateway that OpenVMM would not render, as `nvx::protocol::cmdline::gateway` tells: a
+    /// A gateway that OpenVMM would not render, as `crate::base::protocol::cmdline::gateway` tells: a
     /// `virtnet_gw=` token that repeats, or that does not name one IPv4 address in its canonical
     /// text.
     Gateway(ProtocolError),
@@ -235,7 +235,7 @@ pub fn parse_repair_delay(contents: &[u8]) -> Option<Duration> {
 
 #[cfg(test)]
 mod tests {
-    use nvx::protocol::status;
+    use crate::base::protocol::status;
 
     use super::*;
     use crate::root::RootStage;

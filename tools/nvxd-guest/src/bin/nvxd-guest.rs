@@ -25,7 +25,7 @@
 //!   `runtime_adapter::worker::capture` describes: it exits with 13 once the template's bootstrap
 //!   failed, or with 20 to 30. In a clone, which it repairs, then activates and serves, it exits
 //!   with 40 to 45, 193, or 195 once the repair failed, with 50 to 58 once the clone's activation
-//!   failed, as `nvx::protocol::status` documents, and, once the clone was ready, as the worker of
+//!   failed, as `runtime_adapter::base::protocol::status` documents, and, once the clone was ready, as the worker of
 //!   a VM that boots cold does. It exits with 1 once its session failed. Each comes after a
 //!   diagnostic on standard error, unless a committed capture ended the VM; see
 //!   `runtime_adapter::template`.

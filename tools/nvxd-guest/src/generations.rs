@@ -53,7 +53,7 @@
 use std::time::Instant;
 
 use nvx::Result;
-use nvx::activation::StoreGeneration;
+use crate::base::activation::StoreGeneration;
 use nvx::host::template::{
     ClassIdentity, Eligibility, Generation, HostTime, Lease, Retirement, Store,
 };

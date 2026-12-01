@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use nvx::exec::{
+use crate::base::exec::{
     Cause, Key, LaunchFailure, Limits, Outcome, Peer, Pool, Runner, Settlement, Status, Stream,
     Timers, Window, peer, runner,
 };

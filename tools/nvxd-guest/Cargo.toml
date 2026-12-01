@@ -23,7 +23,7 @@ default = []
 host = ["nvx/host", "dep:serde_json"]
 # The guest agent: the guest API of `nvx` and the `runtime-adapter-guest` binary, which builds as a
 # static `x86_64-unknown-linux-musl` executable.
-guest = ["nvx/guest", "dep:nix", "dep:libc"]
+guest = ["nvx/guest", "dep:nix", "dep:libc", "dep:getrandom"]
 # A diagnostic agent that injects the faults of the cleanup suite (never part of a product build).
 fault-observer = ["guest"]
 # The P8 guest probe: a privileged integration probe of the session isolation, booted by
@@ -46,13 +46,22 @@ serde_json = { version = "1.0.120", optional = true }
 libc = { version = "0.2", optional = true }
 nix = { version = "0.31.3", default-features = false, features = [
     "fs",
+    "ioctl",
+    "mman",
     "mount",
+    "net",
     "poll",
     "process",
     "sched",
     "signal",
     "socket",
+    "term",
+    "time",
+    "uio",
+    "user",
 ], optional = true }
+# The vendored guest base (src/base) generates machine IDs, seeds and capabilities.
+getrandom = { version = "0.4", optional = true }
 
 # The guest agent's tests open pseudo-terminals, and trace a child. The guest side of `nvx`
 # depends on the same release, with `term` among its own features.

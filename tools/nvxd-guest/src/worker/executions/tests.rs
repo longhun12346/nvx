@@ -8,11 +8,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::poll::{self, PollFd, PollFlags, PollTimeout};
-use nvx::exec::{Cause, Key, Limits, Outcome, Status, Timers, Window};
-use nvx::guest::entry::{self, Prepared};
-use nvx::guest::process::Child;
-use nvx::guest::spawn::{Command, Spawned};
-use nvx::protocol::nvxs::{RecordParser, RecordType, encode_record};
+use crate::base::exec::{Cause, Key, Limits, Outcome, Status, Timers, Window};
+use crate::base::guest::entry::{self, Prepared};
+use crate::base::guest::process::Child;
+use crate::base::guest::spawn::{Command, Spawned};
+use crate::base::protocol::nvxs::{RecordParser, RecordType, encode_record};
 
 use super::Executions;
 use crate::exec::{AccountMode, GuestMessage, HostMessage, Identity, Start};

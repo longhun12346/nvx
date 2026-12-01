@@ -46,12 +46,13 @@ mod order_error;
 use std::fmt;
 use std::time::Instant;
 
-use nvx::activation::ReadyActivation;
+use crate::base::activation::ReadyActivation;
 use nvx::host::nvxs::{HostConnection, HostConnectionError};
 use nvx::host::platform::Transport;
 use nvx::host::template::CloneControl;
-use nvx::protocol::nvxs::Identity;
-use nvx::protocol::{CAPABILITY_LEN, HostMap};
+use crate::base::protocol::nvxs::Identity;
+use crate::base::protocol::CAPABILITY_LEN;
+use nvx::protocol::HostMap;
 
 use crate::frame::{BodyError, Decoder, FrameError, Message};
 use crate::probe::{Facts, Probe, ProbeReply};

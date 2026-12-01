@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -23,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import publish_nvx_crate  # noqa: E402
 from nvx_tools import crate_release  # noqa: E402
 from nvx_tools.build_constants import BuildConstants  # noqa: E402
-from nvx_tools.common import ScriptError  # noqa: E402
+from nvx_tools.common import CommandResult, ScriptError, run_capture  # noqa: E402
 from nvx_tools.crate_release import Version  # noqa: E402
 
 NAME = "demo"
@@ -72,8 +73,8 @@ CRATE_FILES = {
     "Cargo.lock": LOCKFILE,
     "LICENSE": "MIT\n",
     "README.md": "# demo\n",
-    "build.rs": "fn main() {}\n",
-    "artifacts.json": "{}\n",
+    "public-api/linux.txt": "mod demo\n",
+    "public-api/windows.txt": "mod demo\n",
     "src/lib.rs": "//! Demo.\n",
     "src/main.rs": "fn main() {}\n",
 }
@@ -87,11 +88,12 @@ def _version(text: str) -> Version:
 
 
 class _Checkout:
-    """A Git repository whose `crate/` directory holds a crate."""
+    """A Git repository whose `directory`, first `crate/`, holds a crate."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.crate_dir = root / "crate"
+        self.directory = "crate"
+        self.crate_dir = root / self.directory
         root.mkdir(parents=True)
         self.git("init", "-q")
         for key, value in (
@@ -130,6 +132,13 @@ class _Checkout:
     @property
     def head(self) -> str:
         return self.git("rev-parse", "HEAD")
+
+    def move(self, directory: str) -> str:
+        """Move the crate to `directory`, and commit the move."""
+        self.git("mv", self.directory, directory)
+        self.directory = directory
+        self.crate_dir = self.root / directory
+        return self.commit(f"Move the crate to {directory}")
 
     def status(self) -> str:
         return self.git("status", "--porcelain", "--untracked-files=all")
@@ -183,12 +192,12 @@ def _pack(
     manifest = crate_release.read_manifest(
         (checkout.crate_dir / "Cargo.toml").read_bytes(), "Cargo.toml"
     )
-    dirty = bool(checkout.git("status", "--porcelain", "--", "crate"))
+    dirty = bool(checkout.git("status", "--porcelain", "--", checkout.directory))
     if dirty and not allow_dirty:
         raise ScriptError("command failed with exit 101: cargo package")
     files = {
-        path.removeprefix("crate/"): (checkout.root / path).read_bytes()
-        for path in checkout.git("ls-files", "-z", "--", "crate").split("\0")
+        path.removeprefix(f"{checkout.directory}/"): (checkout.root / path).read_bytes()
+        for path in checkout.git("ls-files", "-z", "--", checkout.directory).split("\0")
         if path
     }
     files["Cargo.toml.orig"] = files["Cargo.toml"]
@@ -199,7 +208,7 @@ def _pack(
     if dirty:
         git["dirty"] = True
     files[".cargo_vcs_info.json"] = (
-        json.dumps({"git": git, "path_in_vcs": "crate"}, indent=2) + "\n"
+        json.dumps({"git": git, "path_in_vcs": checkout.directory}, indent=2) + "\n"
     ).encode()
     if transform is not None:
         transform(files)
@@ -255,7 +264,7 @@ class _CratesIo:
         try:
             _root, package = _pack(checkout, transform=transform)
         finally:
-            checkout.git("checkout", "--", "crate")
+            checkout.git("checkout", "--", checkout.directory)
         self.add(version, package, yanked=yanked)
 
 
@@ -264,19 +273,23 @@ def package_url(version: str) -> str:
 
 
 class _Cargo:
-    """`cargo package`, `cargo build`, and `cargo publish` over a checkout,
-    as `run_checked` runs them."""
+    """`cargo package`, `cargo build`, `cargo install`, and `cargo publish`
+    over a checkout, as `run_checked` runs them, and the guest tool that
+    `cargo install` installs, as `run_capture` runs it."""
 
     def __init__(self, checkout: _Checkout, crates_io: _CratesIo) -> None:
         self.checkout = checkout
         self.crates_io = crates_io
         self.commands: list[list[str]] = []
         self.environments: list[dict[str, str]] = []
+        self.directories: list[Path | None] = []
         # Changes the files of every package, as a broken packer would.
         self.transform: Callable[[dict[str, bytes]], None] | None = None
         # Changes what an upload stores, as a broken registry would; None
         # stores nothing.
         self.store: Callable[[bytes], bytes | None] = lambda package: package
+        # What the installed guest tool's test mode exits with and prints.
+        self.tool = CommandResult((), 0, crate_release.GUEST_TOOL_OUTPUT, b"")
 
     def __call__(
         self,
@@ -289,10 +302,16 @@ class _Cargo:
         command = [os.fspath(arg) for arg in args]
         self.commands.append(command)
         self.environments.append(dict(env or {}))
+        self.directories.append(cwd)
         if command[:2] == ["cargo", "build"]:
             manifest = Path(command[command.index("--manifest-path") + 1])
             if not manifest.is_file():
                 raise ScriptError(f"{manifest} does not exist")
+            return
+        if command[:2] == ["cargo", "install"]:
+            source = Path(command[command.index("--path") + 1])
+            if not (source / "Cargo.toml").is_file():
+                raise ScriptError(f"{source} holds no package")
             return
         if command[:2] not in (["cargo", "package"], ["cargo", "publish"]):
             raise AssertionError(f"unexpected command {command}")
@@ -311,12 +330,31 @@ class _Cargo:
         if stored is not None:
             self.crates_io.add(root.removeprefix(f"{NAME}-"), stored)
 
+    def capture(
+        self,
+        args: Sequence[str | os.PathLike[str]],
+        *,
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> CommandResult:
+        """Run the installed guest tool, which records its command, or Git."""
+        command = [os.fspath(arg) for arg in args]
+        if Path(command[0]).name != crate_release.GUEST_TOOL:
+            return run_capture(args, cwd=cwd, env=env)
+        self.commands.append(command)
+        self.environments.append(dict(env or {}))
+        self.directories.append(cwd)
+        return CommandResult(
+            tuple(command), self.tool.returncode, self.tool.stdout, self.tool.stderr
+        )
+
     def subcommands(self) -> list[str]:
         return [command[1] for command in self.commands]
 
     def reset(self) -> None:
         self.commands.clear()
         self.environments.clear()
+        self.directories.clear()
 
 
 class _Response:
@@ -525,9 +563,9 @@ class ManifestTests(unittest.TestCase):
             )
 
     def test_the_nvx_crate_declares_a_version_that_ci_can_publish(self):
-        crate = BuildConstants.REPO_ROOT / "nvx-rs"
+        crate = BuildConstants.REPO_ROOT / "nvx"
         manifest = crate_release.read_manifest(
-            (crate / "Cargo.toml").read_bytes(), "nvx-rs/Cargo.toml"
+            (crate / "Cargo.toml").read_bytes(), "nvx/Cargo.toml"
         )
         self.assertEqual(manifest.name, "nvx")
         counter = manifest.version.counter
@@ -568,7 +606,7 @@ class RegistryTests(unittest.TestCase):
             ("ab", "2/ab"),
             ("nvx", "3/n/nvx"),
             ("Serde", "se/rd/serde"),
-            ("nvx_rs", "nv/x_/nvx_rs"),
+            ("nvx_cli", "nv/x_/nvx_cli"),
         ):
             with self.subTest(name=name):
                 self.assertEqual(crate_release.index_path(name), path)
@@ -822,7 +860,7 @@ class PackageCheckTests(unittest.TestCase):
             (generated_crlf, r"Cargo\.toml holds CR line endings"),
             (vcs(sha1="f" * 40), f"records {'f' * 40}, not"),
             (vcs(dirty=False), "records a clean checkout, but one that declares"),
-            (vcs(path_in_vcs="nvx-rs"), "records the path 'nvx-rs', not 'crate'"),
+            (vcs(path_in_vcs="nvx"), "records the path 'nvx', not 'crate'"),
         ):
             with self.subTest(problem=problem):
                 with self.assertRaisesRegex(
@@ -831,6 +869,19 @@ class PackageCheckTests(unittest.TestCase):
                     rf"packed from [0-9a-f]{{40}}:\n(.*\n)*.*{problem}",
                 ):
                     self.check("0.1.0-alpha.4", transform)
+
+    def test_a_package_must_hold_the_snapshots_of_its_public_api(self):
+        # Its users check the public API that it promises against them.
+        for snapshot in ("public-api/linux.txt", "public-api/windows.txt"):
+
+            def missing(files: dict[str, bytes], snapshot: str = snapshot) -> None:
+                del files[snapshot]
+
+            with self.subTest(snapshot=snapshot):
+                with self.assertRaisesRegex(
+                    ScriptError, "\n" + re.escape(f"{snapshot} is missing") + "$"
+                ):
+                    self.check(DECLARED, missing)
 
     def test_a_package_of_the_declared_version_is_clean(self):
         def dirty(files: dict[str, bytes]) -> None:
@@ -914,19 +965,18 @@ class ReleaseTests(unittest.TestCase):
             "GITHUB_OUTPUT": str(self.output),
             "GITHUB_STEP_SUMMARY": str(self.summary),
             "PATH": os.environ.get("PATH", ""),
-            "NVX_BUNDLE": "skip",
-            "NVX_BUNDLE_DIR": str(root / "bundle"),
-            "NVX_BUNDLE_HYPERVISOR": "mshv",
         }
 
-    def package(self, platform: str = "linux") -> crate_release.Plan:
-        with patch.object(crate_release, "run_checked", self.cargo):
+    def package(self) -> crate_release.Plan:
+        with (
+            patch.object(crate_release, "run_checked", self.cargo),
+            patch.object(crate_release, "run_capture", self.cargo.capture),
+        ):
             return crate_release.package_release(
                 self.checkout.crate_dir,
                 self.work_dir,
                 registry=self.crates_io.registry(),
                 environment=self.environment,
-                platform=platform,
             )
 
     def package_job(self) -> tuple[str, str]:
@@ -990,24 +1040,16 @@ class ReleaseTests(unittest.TestCase):
         )
         self.assertEqual(self.checkout.status(), "")
         self.assertFalse((self.work_dir / crate_release.STATE_FILE).exists())
-        self.assertEqual(self.cargo.subcommands(), ["package", "build", "build"])
+        self.assertEqual(
+            self.cargo.subcommands(), ["package", "build", "install", "test"]
+        )
         self.assertNotIn("--allow-dirty", self.cargo.commands[0])
         self.assertIn("--no-verify", self.cargo.commands[0])
         self.assertIn("--locked", self.cargo.commands[0])
         built = self.work_dir / "build" / f"demo-{DECLARED}"
-        for command, environment, hypervisor in zip(
-            self.cargo.commands[1:],
-            self.cargo.environments[1:],
-            ("kvm", "mshv"),
-            strict=True,
-        ):
-            with self.subTest(hypervisor=hypervisor):
-                self.assertIn("--all-features", command)
-                self.assertIn("--locked", command)
-                self.assertIn(str(built / "Cargo.toml"), command)
-                self.assertEqual(environment["NVX_BUNDLE_HYPERVISOR"], hypervisor)
-                self.assertNotIn("NVX_BUNDLE", environment)
-                self.assertNotIn("NVX_BUNDLE_DIR", environment)
+        self.assertIn("--all-features", self.cargo.commands[1])
+        self.assertIn("--locked", self.cargo.commands[1])
+        self.assertIn(str(built / "Cargo.toml"), self.cargo.commands[1])
         self.assertEqual(
             (built / "src" / "lib.rs").read_bytes(),
             CRATE_FILES["src/lib.rs"].encode(),
@@ -1019,10 +1061,68 @@ class ReleaseTests(unittest.TestCase):
             self.summary.read_text(encoding="utf-8"),
         )
 
-    def test_windows_builds_its_one_bundle(self):
-        self.package(platform="win32")
-        self.assertEqual(self.cargo.subcommands(), ["package", "build"])
-        self.assertNotIn("NVX_BUNDLE_HYPERVISOR", self.cargo.environments[1])
+    def test_the_package_job_installs_and_runs_the_guest_tool_of_the_package(self):
+        # A user installs the guest tools from the published crate, with the
+        # guest feature and profile and nothing of the repository.
+        self.package()
+        built = self.work_dir / "build" / f"demo-{DECLARED}"
+        install, run = self.cargo.commands[2:]
+        tools = self.work_dir / "guest-tools"
+        self.assertEqual(
+            install,
+            [
+                "cargo",
+                "install",
+                "--locked",
+                "--path",
+                str(built),
+                "--no-default-features",
+                "--features",
+                "guest",
+                "--profile",
+                "guest",
+                "--bin",
+                "nvx-ingress",
+                "--root",
+                str(tools),
+                "--target-dir",
+                str(self.work_dir / "guest-target"),
+            ],
+        )
+        snapshot = self.work_dir / "guest-snapshot"
+        self.assertEqual(
+            run, [str(tools / "bin" / "nvx-ingress"), "test", str(snapshot)]
+        )
+        # Both run in the job's work directory, outside the checkout.
+        self.assertEqual(self.cargo.directories[2:], [self.work_dir, self.work_dir])
+        self.assertFalse(self.work_dir.is_relative_to(self.checkout.root))
+        self.assertEqual((snapshot / "0" / "time").read_bytes(), b"0\n")
+        for table in ("tcp", "tcp6", "udp", "udp6"):
+            with self.subTest(table=table):
+                self.assertEqual(
+                    (snapshot / "0" / "net" / table).read_bytes(),
+                    b"  sl  local_address rem_address st tx rx tr tm retr uid "
+                    b"timeout inode\n",
+                )
+        self.assertEqual(self.outputs()["publish"], "true")
+
+    def test_a_guest_tool_that_does_not_run_as_it_should_publishes_nothing(self):
+        for tool, message in (
+            (
+                CommandResult((), 1, b"", b"failed\n"),
+                "nvx-ingress test exited 1\nfailed",
+            ),
+            (
+                CommandResult((), 0, b"0 4e56584c0100000111011c21\n", b""),
+                r"nvx-ingress test printed b'0 4e56584c0100000111011c21\\n', not "
+                r"b'0 4e56584c01000000\\n'",
+            ),
+        ):
+            with self.subTest(message=message):
+                self.cargo.tool = tool
+                with self.assertRaisesRegex(ScriptError, message):
+                    self.package()
+                self.assertEqual(self.outputs(), {})
 
     def test_a_changed_crate_publishes_the_next_number(self):
         self.crates_io.release(self.checkout)
@@ -1081,6 +1181,42 @@ class ReleaseTests(unittest.TestCase):
             self.summary.read_text(encoding="utf-8"),
         )
 
+    def test_a_moved_crate_compares_its_files_with_its_old_directory(self):
+        self.crates_io.release(self.checkout)
+        base = self.checkout.head[:12]
+        self.checkout.move("moved")
+        plan = self.package()
+        self.assertEqual(
+            plan,
+            crate_release.Plan(
+                False,
+                _version(DECLARED),
+                f"moved/ holds the files of crate/ in {base}, from which demo "
+                f"{DECLARED} was packed",
+            ),
+        )
+        self.assertEqual(self.cargo.commands, [])
+        self.change_crate()
+        plan = self.package()
+        self.assertEqual(
+            plan,
+            crate_release.Plan(
+                True,
+                _version("0.1.0-alpha.4"),
+                f"moved/ differs from crate/ in {base}, from which demo "
+                f"{DECLARED} was packed",
+            ),
+        )
+        # The new version records the crate's new directory.
+        package = self.work_dir / "target" / "package" / "demo-0.1.0-alpha.4.crate"
+        self.assertEqual(
+            crate_release.read_vcs_info(
+                crate_release.read_crate(package, "demo-0.1.0-alpha.4"), package.name
+            ),
+            crate_release.VcsInfo(self.checkout.head, True, "moved"),
+        )
+        self.assertEqual(self.outputs()["publish"], "true")
+
     def test_an_older_commit_publishes_nothing(self):
         older = self.checkout.head
         self.change_crate()
@@ -1131,7 +1267,13 @@ class ReleaseTests(unittest.TestCase):
             ),
             (
                 vcs({"git": {"sha1": self.checkout.head}, "path_in_vcs": "other"}),
-                "was packed from 'other', not from 'crate'",
+                f"was packed from 'other', which is not a directory of "
+                f"{self.checkout.head}",
+            ),
+            (
+                vcs({"git": {"sha1": self.checkout.head}, "path_in_vcs": "README.md"}),
+                f"was packed from 'README.md', which is not a directory of "
+                f"{self.checkout.head}",
             ),
         ):
             with self.subTest(message=message):
@@ -1342,6 +1484,21 @@ class ReleaseTests(unittest.TestCase):
             self.publish()
 
 
+class ChangelogTests(unittest.TestCase):
+    def test_the_newest_entry_is_the_series_that_the_crate_declares(self):
+        # CHANGELOG.md lists the breaking releases, each the first version of
+        # the series whose floor nvx/Cargo.toml then declares, so a pull
+        # request that starts another series adds its entry.
+        root = BuildConstants.REPO_ROOT
+        manifest = crate_release.read_manifest(
+            (root / "nvx" / "Cargo.toml").read_bytes(), "nvx/Cargo.toml"
+        )
+        entries = re.findall(
+            r"(?m)^## (\S+)$", (root / "CHANGELOG.md").read_text(encoding="utf-8")
+        )
+        self.assertEqual(entries[:1], [str(manifest.version)])
+
+
 class CommandLineTests(unittest.TestCase):
     def test_runs_the_step_on_the_crate(self):
         with (
@@ -1351,7 +1508,7 @@ class CommandLineTests(unittest.TestCase):
         ):
             publish_nvx_crate.main(["package"])
             package.assert_called_once_with(
-                (BuildConstants.REPO_ROOT / "nvx-rs").resolve(),
+                (BuildConstants.REPO_ROOT / "nvx").resolve(),
                 (BuildConstants.BUILD_DIR / "nvx-crate").resolve(),
             )
             publish_nvx_crate.main(
@@ -1366,7 +1523,7 @@ class CommandLineTests(unittest.TestCase):
                 ]
             )
             prepare.assert_called_once_with(
-                (BuildConstants.REPO_ROOT / "nvx-rs").resolve(),
+                (BuildConstants.REPO_ROOT / "nvx").resolve(),
                 Path("work").resolve(),
                 _version("0.1.0-alpha.4"),
                 "a" * 64,

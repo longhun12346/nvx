@@ -6,6 +6,21 @@ import re
 from pathlib import Path
 from typing import Final
 
+from .kernel_features import KERNEL_CONFIG_CHECKS, KERNEL_FEATURES
+
+
+def _kernel_check(name: str) -> tuple[str, ...]:
+    """The settings and expectations of the inventory features that a kernel
+    configuration check requires, in inventory order and without repeats."""
+    members = KERNEL_CONFIG_CHECKS[name]
+    assignments: list[str] = []
+    for feature in KERNEL_FEATURES:
+        if feature.name in members:
+            for assignment in (*feature.settings, *feature.expects):
+                if assignment not in assignments:
+                    assignments.append(assignment)
+    return tuple(assignments)
+
 
 class BuildConstants:
     REPO_ROOT: Final = Path(__file__).resolve().parents[2]
@@ -36,8 +51,15 @@ class KernelBuildConstants:
     BUILD_STAMP_NAME: Final = ".nvx-build.json"
     BUILD_CONFIG_NAME: Final = ".config"
     INPUT_CONFIG: Final = Path("kernel") / "config-microvm"
+    # The record of every symbol that INPUT_CONFIG sets beyond the feature
+    # inventory, with the Kconfig rule that sets it.
+    DERIVED_CONFIG: Final = Path("kernel") / "config-microvm.derived"
     DEBUG_CONFIG_FRAGMENT: Final = Path("kernel") / "config-microvm-debug"
     PATCH_DIRECTORY: Final = Path("kernel") / "patches"
+    # The build directory in which the kernel build and `kernel-config`
+    # generate the configuration from the inventory, beside WORK_DIRECTORY_NAME.
+    INVENTORY_WORK_DIRECTORY_NAME: Final = "linux-inventory"
+    CONFIG_ARTIFACTS_DIRECTORY_NAME: Final = "kernel-config"
     BINARY_NAME: Final = "vmlinux"
     CONFIG_NAME: Final = f"{BINARY_NAME}.config"
     PROVENANCE_NAME: Final = "vmlinux.provenance.json"
@@ -46,70 +68,17 @@ class KernelBuildConstants:
     DEBUG_BINARY_NAME: Final = "vmlinux-debug"
     DEBUG_CONFIG_NAME: Final = f"{DEBUG_BINARY_NAME}.config"
     DEBUG_PROVENANCE_NAME: Final = f"{DEBUG_BINARY_NAME}.provenance.json"
-    REQUIRED_VIRTIO_CONSOLE_CONFIG: Final = (
-        "CONFIG_HVC_DRIVER=y",
-        "CONFIG_VIRTIO=y",
-        "CONFIG_VIRTIO_CONSOLE=y",
-        "CONFIG_VIRTIO_MMIO=y",
-        "CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y",
-    )
-    REQUIRED_SHARED_STATUS_CONFIG: Final = ("CONFIG_VIRTIO_MMIO_SHARED_STATUS=y",)
-    REQUIRED_DIRECT_BOOT_CONFIG: Final = (
-        "# CONFIG_ACPI is not set",
-        "# CONFIG_PVH is not set",
-        "CONFIG_X86_MPPARSE=y",
-        "CONFIG_X86_LOCAL_APIC=y",
-        "CONFIG_X86_IO_APIC=y",
-        "CONFIG_VIRTIO_MMIO=y",
-        "CONFIG_VIRTIO_MMIO_CMDLINE_DEVICES=y",
-    )
-    REQUIRED_SANDBOX_CONFIG: Final = (
-        "CONFIG_BPF_SYSCALL=y",
-        "CONFIG_CGROUP_BPF=y",
-        "CONFIG_CGROUP_PIDS=y",
-        "CONFIG_EROFS_FS=y",
-        "CONFIG_EROFS_FS_ZIP=y",
-        "CONFIG_EROFS_FS_ZIP_ZSTD=y",
-        "CONFIG_EXT4_FS=y",
-        "CONFIG_MEMCG=y",
-        "CONFIG_NET_NS=y",
-        "CONFIG_OVERLAY_FS=y",
-        "# CONFIG_OVERLAY_FS_REDIRECT_ALWAYS_FOLLOW is not set",
-        "CONFIG_SECCOMP_FILTER=y",
-        "CONFIG_UNIX=y",
-        "CONFIG_VETH=y",
-        "CONFIG_VIRTIO_BLK=y",
-    )
-    # The portable network profile configures an IPv6 identity next to the
-    # IPv4 one. SIT would add an sit0 device that decapsulates IPv6 from IPv4.
-    REQUIRED_NETWORK_CONFIG: Final = (
-        "CONFIG_INET=y",
-        "CONFIG_IPV6=y",
-        "# CONFIG_IPV6_SIT is not set",
-        "CONFIG_VIRTIO_NET=y",
-    )
-    REQUIRED_TIME_ABI_CONFIG: Final = (
-        "CONFIG_HYPERVISOR_GUEST=y",
-        "CONFIG_PARAVIRT=y",
-        "# CONFIG_HYPERV is not set",
-        "# CONFIG_KVM_GUEST is not set",
-        "# CONFIG_CPU_FREQ is not set",
-    )
-    # x86 makes runtime-generated code, such as the ITS mitigation thunks,
-    # read-only only through STRICT_MODULE_RWX (ARCH_HAS_EXECMEM_ROX), which
-    # needs MODULES. No module is ever built or shipped: there is no autoload
-    # helper, no symbol is exported, and init disables module loading before
-    # anything else runs.
-    REQUIRED_HARDENING_CONFIG: Final = (
-        "CONFIG_STRICT_KERNEL_RWX=y",
-        "CONFIG_MODULES=y",
-        "CONFIG_STRICT_MODULE_RWX=y",
-        "CONFIG_ARCH_HAS_EXECMEM_ROX=y",
-        'CONFIG_MODPROBE_PATH=""',
-        "CONFIG_TRIM_UNUSED_KSYMS=y",
-        "CONFIG_MITIGATION_ITS=y",
-        "CONFIG_DEBUG_WX=y",
-    )
+    # The groups of settings that build-kernel, packaging, and `nvx.py verify`
+    # require, each the settings and expectations of the features of the
+    # inventory (kernel_features.py) that KERNEL_CONFIG_CHECKS names, where
+    # each feature's rationale says why NVX needs it.
+    REQUIRED_VIRTIO_CONSOLE_CONFIG: Final = _kernel_check("virtio-console")
+    REQUIRED_SHARED_STATUS_CONFIG: Final = _kernel_check("shared-status")
+    REQUIRED_DIRECT_BOOT_CONFIG: Final = _kernel_check("direct-boot")
+    REQUIRED_SANDBOX_CONFIG: Final = _kernel_check("sandbox")
+    REQUIRED_NETWORK_CONFIG: Final = _kernel_check("network")
+    REQUIRED_TIME_ABI_CONFIG: Final = _kernel_check("time-abi")
+    REQUIRED_HARDENING_CONFIG: Final = _kernel_check("hardening")
     DEBUG_WATCHDOG_CONFIG: Final = (
         "CONFIG_SOFTLOCKUP_DETECTOR=y",
         "CONFIG_DETECT_HUNG_TASK=y",
@@ -129,7 +98,7 @@ class OpenVMMBuildConstants:
     TARGET_DIRECTORY_NAME: Final = "target"
     BUILD_PROFILE: Final = "release"
     MUSL_SYSROOT: Final = Path(".packages") / "extracted" / "x86_64-sysroot"
-    RUST_TOOLCHAIN: Final = "1.95.0"
+    RUST_TOOLCHAIN: Final = "1.97.1"
     GNU_RUST_TARGET: Final = "x86_64-unknown-linux-gnu"
     MUSL_RUST_TARGET: Final = "x86_64-unknown-linux-musl"
     WINDOWS_RUST_TARGET: Final = "x86_64-pc-windows-msvc"
@@ -149,7 +118,12 @@ class OpenVMMBuildConstants:
     CACHE_DIRECTORY_NAME: Final = "openvmm-cache"
     PROVENANCE_NAME: Final = "openvmm.provenance.json"
     PROVENANCE_FORMAT: Final = 1
-    MICROVM_ABI_VERSION: Final = 2
+    MICROVM_ABI_VERSION: Final = 1
+    # The microVM ABI version under which benchmarks record their history.
+    # OpenVMM's v4 microVM restarted its ABI version at 1 without changing the
+    # machine that the benchmarks measure, so its results continue the series
+    # of ABI 3, and version 1 keeps naming the legacy unsuffixed history.
+    MICROVM_PERFORMANCE_ABI_VERSION: Final = 3
     CONTROL_SESSION_PROTOCOL_VERSION: Final = 1
     CONTROL_CONTRACT_REVISION: Final = "nvx-microvm-v2-control-v2"
 
@@ -157,25 +131,19 @@ class OpenVMMBuildConstants:
 class GuestRustBuildConstants:
     """Pinned inputs and outputs of the Rust guest-binary build."""
 
-    DIRECTORY: Final = BuildConstants.REPO_ROOT / "nvx-rs"
+    DIRECTORY: Final = BuildConstants.REPO_ROOT / "nvx"
     # The inputs of every guest executable, relative to a checkout's root: these
     # files, and every file under SOURCE_DIRECTORIES that SOURCE_PATTERN matches.
     SOURCE_FILES: Final = (
-        Path("nvx-rs") / "Cargo.toml",
-        Path("nvx-rs") / "Cargo.lock",
-        Path("nvx-rs") / "build.rs",
+        Path("nvx") / "Cargo.toml",
+        Path("nvx") / "Cargo.lock",
         Path("rust-toolchain.toml"),
         Path("scripts") / "nvx_tools" / "build_constants.py",
         Path("scripts") / "nvx_tools" / "guest_binaries.py",
     )
-    SOURCE_DIRECTORY: Final = Path("nvx-rs") / "src"
+    SOURCE_DIRECTORY: Final = Path("nvx") / "src"
     # The Cargo configuration that a build in the crate reads, and the sources.
-    SOURCE_DIRECTORIES: Final = (Path("nvx-rs") / ".cargo", SOURCE_DIRECTORY)
-    # Test-only modules that no guest build compiles, besides `tests.rs` files and
-    # `tests` directories.
-    TEST_MODULES: Final = (
-        SOURCE_DIRECTORY / "guest" / "managed_agent" / "loopback.rs",
-    )
+    SOURCE_DIRECTORIES: Final = (Path("nvx") / ".cargo", SOURCE_DIRECTORY)
     TOOLCHAIN_FILE: Final = BuildConstants.REPO_ROOT / "rust-toolchain.toml"
     TOOLCHAIN: Final = OpenVMMBuildConstants.RUST_TOOLCHAIN
     TARGET: Final = OpenVMMBuildConstants.MUSL_RUST_TARGET
@@ -188,7 +156,7 @@ class GuestRustBuildConstants:
     BUILD_MANIFEST_FORMAT: Final = 1
     BUILD_MANIFEST_DOMAIN: Final = "nvx-rust-guest-binary-build"
     OUTPUT_DIRECTORY_NAME: Final = "guest-binaries"
-    SOURCE_PATHS: Final = ("nvx-rs", "rust-toolchain.toml")
+    SOURCE_PATHS: Final = ("nvx", "rust-toolchain.toml")
     BINARIES: Final = (
         "nvx-console-pending",
         "nvx-mmio-write",
@@ -199,6 +167,7 @@ class GuestRustBuildConstants:
         "nvx-ingress",
         "nvx-time",
         "nvx-time-probe",
+        "nvx-init",
     )
     # Executables that earlier builds produced. A build removes them from the output
     # of an earlier build whose manifest records them.
@@ -210,33 +179,28 @@ class GuestRustBuildConstants:
         "nvx-ingress",
         "nvx-time",
         "nvx-time-probe",
+        "nvx-init",
     )
     # Matches the path, relative to a checkout's root, of every input of the guest
     # executables: SOURCE_FILES, the Cargo configuration, and every source file
     # but the host side, that is, the `host` and `testing` modules and the
-    # binaries other than BINARIES, and the test modules. A guest build fails when
-    # Cargo's dep-info lists a file outside the set that it selects.
+    # binaries other than BINARIES, and the test modules, the `tests.rs` files and
+    # the files of the `tests` directories. A guest build fails when Cargo's
+    # dep-info lists a file outside the set that it selects.
     SOURCE_PATTERN: Final = re.compile(
         "|".join(re.escape(path.as_posix()) for path in SOURCE_FILES)
-        + r"|nvx-rs/\.cargo/.+"
-        + r"|nvx-rs/src/bin/(?:"
+        + r"|nvx/\.cargo/.+"
+        + r"|nvx/src/bin/(?:"
         + "|".join(re.escape(binary) for binary in BINARIES)
         + r")\.rs"
-        + r"|(?!(?:"
-        + "|".join(re.escape(path.as_posix()) for path in TEST_MODULES)
-        + r")$)"
-        + r"nvx-rs/src/(?!bin/|(?:host|testing)(?:/|\.rs$))"
+        + r"|nvx/src/(?!bin/|(?:host|testing)(?:/|\.rs$))"
         + r"(?!(?:[^/]+/)*tests(?:/|\.rs$)).+"
     )
 
 
 class AlpineBuildConstants:
     GUEST_NAME: Final = "alpine"
-    GUEST_DIRECTORY: Final = Path("guest") / GUEST_NAME
-    GUEST_SOURCE_DIRECTORIES: Final = (
-        BuildConstants.COMMON_GUEST_DIRECTORY,
-        GUEST_DIRECTORY,
-    )
+    GUEST_SOURCE_DIRECTORIES: Final = (BuildConstants.COMMON_GUEST_DIRECTORY,)
     DISTRIBUTION: Final = "Alpine Linux"
     VERSION: Final = "3.24.1"
     BRANCH: Final = "v3.24"
@@ -377,6 +341,18 @@ class UbuntuBuildConstants:
     SOURCE_OUTPUT_ENTRIES: Final = frozenset(
         ("manifest.json", "metadata", "packages", "SHA256SUMS")
     )
+    # The maintainer actions that the build has reviewed, by package. It runs
+    # none of them, and it refuses a package whose actions differ. Besides the
+    # lock's packages, the list covers Ubuntu's python3 and the packages that
+    # it adds to Ubuntu Base. On a new installation, their scripts
+    # byte-compile Python modules, which precompile_python does for the
+    # standard library; record dpkg diversions, an installation marker,
+    # py3compile's /etc/python3/debian_config, and empty /usr/local
+    # directories for locally installed modules; create /etc/inputrc and
+    # /etc/localtime, without which readline and the C library keep their
+    # defaults, UTC for the time zone; and create /etc/hosts and /etc/networks
+    # if they are missing, which they are not in Ubuntu Base. The rest do
+    # nothing on a new installation, and the triggers run ldconfig.
     KNOWN_PACKAGE_CONTROL_ACTIONS: Final[dict[str, frozenset[str]]] = {
         # Workload tools: certificate setup is reproduced by workloads.configure_trust;
         # Python compilation is explicit. Font caches are lazily generated by fontconfig;
@@ -411,8 +387,15 @@ class UbuntuBuildConstants:
 
         "iputils-ping": frozenset({"postinst"}),
         "libcap2": frozenset({"triggers"}),
+        "libexpat1": frozenset({"triggers"}),
+        "libffi8": frozenset({"triggers"}),
         "libidn2-0": frozenset({"triggers"}),
+        "libpython3.14-minimal": frozenset({"postinst", "postrm", "prerm"}),
+        "libpython3.14-stdlib": frozenset({"prerm"}),
+        "libreadline8t64": frozenset({"postrm", "preinst", "triggers"}),
+        "libsqlite3-0": frozenset({"triggers"}),
         "libunistring5": frozenset({"triggers"}),
+        "netbase": frozenset({"postinst", "postrm"}),
         "netcat-openbsd": frozenset({"postinst", "prerm"}),
         # Python 3 and Node.js runtimes. The initramfs build never runs maintainer
         # scripts; their effects (byte-compiling, update-alternatives, debconf, default
@@ -421,20 +404,13 @@ class UbuntuBuildConstants:
         "libada-url0-3": frozenset({"triggers"}),
         "libbrotli1": frozenset({"triggers"}),
         "libcares2": frozenset({"triggers"}),
-        "libexpat1": frozenset({"triggers"}),
-        "libffi8": frozenset({"triggers"}),
         "libicu78": frozenset({"triggers"}),
         "libllhttp9.3": frozenset({"triggers"}),
         "libnghttp2-14": frozenset({"triggers"}),
         "libnode127": frozenset({"triggers"}),
-        "libpython3.14-minimal": frozenset({"postinst", "postrm", "prerm"}),
-        "libpython3.14-stdlib": frozenset({"prerm"}),
-        "libreadline8t64": frozenset({"postrm", "preinst", "triggers"}),
         "libsimdjson29": frozenset({"triggers"}),
         "libsimdutf31": frozenset({"triggers"}),
-        "libsqlite3-0": frozenset({"triggers"}),
         "libuv1t64": frozenset({"triggers"}),
-        "netbase": frozenset({"postinst", "postrm"}),
         "node-undici": frozenset({"postinst", "postrm", "preinst", "prerm"}),
         "nodejs": frozenset({"postinst", "prerm"}),
         "python3": frozenset({"postinst", "postrm", "preinst", "prerm"}),
@@ -490,7 +466,7 @@ class DockerBuildConstants:
     DOCKERFILE: Final = Path("docker") / "Dockerfile"
     RUST_BUILDER_IMAGE: Final = (
         f"rust:{GuestRustBuildConstants.TOOLCHAIN}-slim-bookworm@"
-        "sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082"
+        "sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3"
     )
     ALPINE_TARGET: Final = "artifacts"
     UBUNTU_TARGET: Final = "ubuntu-guest-artifacts"
@@ -498,6 +474,7 @@ class DockerBuildConstants:
     AZURELINUX_INITRAMFS_TARGET: Final = "azurelinux-initramfs-artifacts"
     ALL_GUESTS_TARGET: Final = "all-guest-artifacts"
     DEBUG_KERNEL_TARGET: Final = "kernel-debug-artifacts"
+    KERNEL_CONFIG_TARGET: Final = "kernel-config-artifacts"
     LINUX_SOURCE_TARGET: Final = "linux-source-artifacts"
     OUTPUT_TYPE: Final = "local"
     DEBUG_KERNEL_ARTIFACT_NAMES: Final = (
@@ -538,7 +515,7 @@ class ReleaseBuildConstants:
     PROJECT_SOURCE_PATHS: Final = (
         ".github/agents/nvx-adversary.md",
         "guest",
-        "nvx-rs",
+        "nvx",
         "ubuntu",
         "azurelinux",
         "data/linux-kvm-virtual-machine.csv",
@@ -560,7 +537,7 @@ class ReleaseBuildConstants:
         "requirements-dev.txt",
         "rust-toolchain.toml",
     )
-    PROJECT_SOURCE_EXCLUDES: Final = (Path("nvx-rs") / "target",)
+    PROJECT_SOURCE_EXCLUDES: Final = (Path("nvx") / "target",)
     GUEST_ARTIFACT_NAMES: Final = (
         KernelBuildConstants.BINARY_NAME,
         KernelBuildConstants.CONFIG_NAME,

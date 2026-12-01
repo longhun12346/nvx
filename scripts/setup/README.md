@@ -11,8 +11,15 @@ Runner-only mode, which `--runner-only` on Linux and `-RunnerOnly` on Windows
 select, prepares a persistent GitHub Actions runner for NVX's CI jobs instead,
 and needs no checkout.
 
-For Azure VMSS bootstrapping, see [Azure provisioning](azure/README.md). The
-scripts in this directory remain usable on supported hosts outside Azure.
+On Azure, [`azure/`](azure/README.md) provisions NVX's CI runners on existing
+virtual machine scale sets with `nvx_azure`, a Python package that needs only
+the standard library: each instance runs it from the scale set's custom data
+when it is provisioned, and it checks the instance's identity, prepares its
+data disk and backend, runs `setup-linux.sh` or `setup-windows-whp.ps1` in
+runner-only mode, and registers the runner with a registration token that it
+requests with a GitHub credential from Key Vault. `azure/build_package.py`
+packages it, with these scripts and the tool manifest, into that custom data.
+The scripts in this directory remain usable on supported hosts outside Azure.
 
 They do not create machines or initialize a checkout. Runner-only mode
 consumes a short-lived registration token from standard input and does not
@@ -29,7 +36,8 @@ checkout; see [Tool versions](#tool-versions).
 `setup-linux.sh` requires `--backend kvm` or `--backend mshv` in both modes. It
 supports distributions with `apt-get`, `dnf`, or `tdnf`, such as Ubuntu and
 Azure Linux. Both modes install the same native build dependencies, the
-pinned rustup, Rust release, and cargo-nextest, and a udev rule that lets only
+pinned rustup, Rust release with its `llvm-tools` component, cargo-nextest,
+and cargo-llvm-cov, and a udev rule that lets only
 the backend's group open its device, `/dev/kvm` or `/dev/mshv`; on MSHV, they
 load `mshv_root` when the device is missing. They differ in everything else:
 
@@ -75,7 +83,7 @@ then stream it to the target without placing it in shell history. On Linux:
 scp scripts/setup/setup-linux.sh scripts/setup/tool-versions.conf HOST:/tmp/
 gh api --method POST repos/microsoft/nvx/actions/runners/registration-token \
   --jq .token |
-  ssh HOST 'sh /tmp/setup-linux.sh --runner-only --backend kvm --runner-name azure-kvm-1 --runner-token-stdin'
+  ssh HOST 'sh /tmp/setup-linux.sh --runner-only --backend kvm --runner-name azure-intel-kvm-1 --runner-token-stdin'
 ```
 
 For Windows/WHP, stage `setup-windows-whp.ps1` and `tool-versions.conf` in one
@@ -205,7 +213,7 @@ Validate an installed runner without changing the host:
 
 ```bash
 sh scripts/setup/setup-linux.sh \
-  --runner-only --backend kvm --runner-name azure-kvm-1 --check-only
+  --runner-only --backend kvm --runner-name azure-intel-kvm-1 --check-only
 ```
 
 ```powershell
@@ -229,7 +237,7 @@ that pass and validate the runner:
 ```bash
 scp scripts/setup/setup-linux.sh scripts/setup/tool-versions.conf HOST:/tmp/
 ssh HOST 'sh /tmp/setup-linux.sh --runner-only --backend kvm'
-ssh HOST 'sh /tmp/setup-linux.sh --runner-only --backend kvm --runner-name azure-kvm-1 --check-only'
+ssh HOST 'sh /tmp/setup-linux.sh --runner-only --backend kvm --runner-name azure-intel-kvm-1 --check-only'
 ```
 
 ```powershell
@@ -240,11 +248,18 @@ ssh HOST powershell.exe -NoProfile -ExecutionPolicy Bypass `
   -File C:\setup-windows-whp.ps1 -RunnerOnly -RunnerName nvx-windows-3 -CheckOnly
 ```
 
+The same pass adds the `llvm-tools` component and the pinned cargo-llvm-cov to
+a runner whose setup predates them. The weekly
+[nvx scenario coverage](../../doc/ci.md#nvx-scenario-coverage) job needs
+both on the KVM runners, and fails its check of them on a runner that lacks
+either.
+
 ## Linux development hosts
 
 Development-host mode prepares a Linux/KVM or Linux/MSHV checkout for the user
 who runs the script. It installs native build dependencies, Docker with Buildx,
-and the Rust and cargo-nextest releases that the manifest pins, and configures
+and the Rust, cargo-nextest, and cargo-llvm-cov releases that the manifest
+pins, with Rust's `llvm-tools` component, and configures
 group-based access to Docker and to the backend's device. A host that already
 has a Docker CLI keeps its Docker, such as Docker's own `docker-ce`, which the
 distribution's packages would replace; install Buildx for it if it lacks the
@@ -267,9 +282,11 @@ Validate dependencies without changing the host or requiring build artifacts:
 sh scripts/setup/setup-linux.sh --backend kvm --check-only --skip-build
 ```
 
-Omit `--skip-build` to also validate the built artifacts and the command that
-NVX generates for the backend. Use `--workspace PATH` when the script is
-outside the checkout.
+Omit `--skip-build` to also validate the built artifacts, build `nvx` from
+the `nvx` package with the command of
+[Usage](../../doc/usage.md#nvx) and record its provenance, and check the
+command that `nvx run --dry-run` generates for the backend. Use
+`--workspace PATH` when the script is outside the checkout.
 
 To produce a revision-bound guest bundle for a Windows build:
 
@@ -290,8 +307,9 @@ separate `build-guest` invocation without provisioning or rebuilding the host.
 ## Windows / WHP
 
 Run the complete bootstrap from an elevated Windows PowerShell session. It uses
-WinGet to install missing tools, installs the Rust and cargo-nextest releases
-that the manifest pins, enables Windows Hypervisor Platform, and builds OpenVMM.
+WinGet to install missing tools, installs the Rust, cargo-nextest, and
+cargo-llvm-cov releases that the manifest pins, with Rust's `llvm-tools`
+component, enables Windows Hypervisor Platform, and builds OpenVMM.
 Runner-only provisioning additionally enables Hyper-V for its in-box PCAT and
 SVGA firmware. The script never reboots automatically.
 
@@ -313,14 +331,17 @@ Validate dependencies without changing the host or requiring build artifacts:
 .\scripts\setup\setup-windows-whp.ps1 -CheckOnly -SkipBuild
 ```
 
-Omit `-SkipBuild` to also validate the guest artifacts, OpenVMM binary, and
-generated WHP command. Use `-Workspace PATH` when the script is outside the
-checkout.
+Omit `-SkipBuild` to also validate the guest artifacts and the OpenVMM binary,
+build `nvx` from the `nvx` package with the command of
+[Usage](../../doc/usage.md#nvx) and record its provenance, and check the
+command that `nvx run --dry-run` generates for WHP. Use `-Workspace PATH`
+when the script is outside the checkout.
 
 ## Tool versions
 
 [`tool-versions.conf`](tool-versions.conf) pins the Rust toolchain, rustup,
-cargo-nextest, sccache, and Actions runner releases that the setup scripts and
+cargo-nextest, cargo-llvm-cov, sccache, and Actions runner releases that the
+setup scripts and
 the [Specula runner setup](../../.github/specula/README.md) install, and the
 SHA-256 checksum of each release artifact that they download; none of them
 repeats a pin. Each line is a `#` comment or `KEY=VALUE` without spaces:

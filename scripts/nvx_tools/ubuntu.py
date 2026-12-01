@@ -777,6 +777,19 @@ def _validate_ubuntu_identity(root: Path) -> None:
         )
 
 
+def _debug_ranges_suppressed() -> bool:
+    """Whether -X no_debug_ranges or PYTHONNODEBUGRANGES is in effect.
+
+    Without debug ranges the compiler leaves the column positions out of the
+    code objects that it writes, so the bytecode of a source changes with the
+    build machine's setting.
+    """
+    if sys.version_info < (3, 11):
+        return False
+    probe = compile("value", "<debug-ranges>", "eval")
+    return all(position[2] is None for position in probe.co_positions())
+
+
 def precompile_python(root: Path) -> None:
     """Byte-compiles the Python standard library of the root, if it has one.
 
@@ -786,7 +799,9 @@ def precompile_python(root: Path) -> None:
     imports. Unchecked-hash files carry no timestamp and the recorded source
     path is the path inside the guest rather than the build directory, which
     keeps the output deterministic. Bytecode only fits the exact minor version
-    of the interpreter that wrote it, so the build interpreter must match.
+    of the interpreter that wrote it, so the build interpreter must match. The
+    Docker build runs Debian's Python rather than Ubuntu's, so a root with
+    Python builds natively.
     """
     libraries = sorted(
         path
@@ -801,12 +816,21 @@ def precompile_python(root: Path) -> None:
         ):
             raise ScriptError(
                 f"byte-compiling {library.name} needs a final-release Python "
-                f"{major}.{minor} build interpreter; this is {sys.version.split()[0]}"
+                f"{major}.{minor} build interpreter; this is "
+                f"{sys.version.split()[0]}, so build the Ubuntu root natively "
+                f"with Python {major}.{minor}"
+            )
+        if _debug_ranges_suppressed():
+            raise ScriptError(
+                f"byte-compiling {library.name} needs the build interpreter's "
+                "debug ranges; unset PYTHONNODEBUGRANGES and drop "
+                "-X no_debug_ranges"
             )
         # compileall follows the build interpreter's settings unless told
         # otherwise: -O would write only *.opt-1.pyc files, which the guest's
         # interpreter does not read, and a cache prefix would send the bytecode
-        # to a host directory instead of the root.
+        # to a host directory instead of the root. Debug ranges cannot be
+        # restored in process, so the check above refuses their suppression.
         cache_prefix = sys.pycache_prefix
         sys.pycache_prefix = None
         try:
@@ -828,10 +852,12 @@ def precompile_python(root: Path) -> None:
 
 
 def require_posix_permissions(work: Path) -> None:
-    """Reject filesystems that silently discard the rootfs permission bits.
+    """Rejects a work directory whose filesystem discards permission bits.
 
-    Windows has no POSIX modes at all and the Ubuntu build only runs on Linux (or WSL), so
-    the check applies where the build can run.
+    The Ubuntu root is assembled with exact modes, and a filesystem that keeps
+    none of them (a Windows drive seen from WSL) would silently produce a root
+    with the wrong ones. Native Windows has no POSIX modes and cannot run this
+    build, so the check is skipped there.
     """
     if sys.platform == "win32":
         return
@@ -842,8 +868,9 @@ def require_posix_permissions(work: Path) -> None:
             probe.chmod(mode)
             if stat.S_IMODE(probe.stat().st_mode) != mode:
                 raise ScriptError(
-                    f"Ubuntu work directory {work} does not preserve POSIX permissions; "
-                    "use a native Linux filesystem (for example /tmp under WSL)"
+                    f"Ubuntu work directory {work} does not preserve POSIX "
+                    "permissions; use a native Linux filesystem (for example "
+                    "/tmp under WSL)"
                 )
 
 
@@ -1093,12 +1120,13 @@ def customization_files() -> tuple[Path, ...]:
             if path.is_file()
         ),
         UbuntuBuildConstants.PACKAGE_LOCK,
-        workloads.LOCK,
-        workloads.REQUIREMENTS,
-        workloads.NODE_MANIFEST,
-        workloads.NODE_LOCK,
-        workloads.CHECK,
-        Path(workloads.__file__),
+        # The workload inputs, resolved against the repository root at each call
+        # as the paths above are, so that a relocated root, such as a release
+        # fixture's, names its own copies.
+        *(
+            BuildConstants.REPO_ROOT / path.relative_to(workloads.REPOSITORY_ROOT)
+            for path in workloads.input_files()
+        ),
         *guest_binary_source_files(),
     )
 
@@ -1121,8 +1149,8 @@ def converter_input_sha256(customization_files: Sequence[Path]) -> str:
             }
             # In the order of POSIX paths, whose names compare with case, as
             # on the Linux hosts that build the artifacts; Windows paths
-            # compare without it, which put nvx-rs/build.rs before
-            # nvx-rs/Cargo.toml and changed the digest.
+            # compare without it, which put nvx/build.rs before
+            # nvx/Cargo.toml and changed the digest.
             for path in sorted(
                 customization_files,
                 key=lambda path: (

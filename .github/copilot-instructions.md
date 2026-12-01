@@ -8,13 +8,19 @@
 - `openvmm/` is a Git submodule that tracks the `feature/microvm/dev` branch of
   `microsoft/openvmm`. For OpenVMM source changes, work in the nested repository
   and follow [its instructions](../openvmm/.github/copilot-instructions.md). For
-  an NVX pin promotion, use the `nvx-openvmm-promote` skill: keep the gitlink
+  an NVX pin promotion, use the `nvx-promote-openvmm-pin` skill: keep the gitlink
   commit gitlink-only unless the task explicitly requires coordinated NVX
   changes, and map the pinned commits in
   [the OpenVMM upstream roadmap](../doc/openvmm-upstream-roadmap.md) in a
-  separate commit.
+  separate commit. To rebase or reorganize the microVM chain onto a newer
+  upstream `main` as a new `feature/microvm/release/vX.Y` branch, use the
+  `nvx-rebase-openvmm-chain` skill, which fast-forwards the previous release
+  branch to `feature/microvm/dev` before it moves that branch to the new release.
 - Preserve dirty state in both repositories. Do not reset, clean, switch, update,
-  or synchronize the submodule over uncommitted work.
+  or synchronize the submodule over uncommitted work. Stage files by name, never
+  with `git add -A`, which also stages `openvmm/` and unrelated work.
+- When a rebase or merge conflicts on the `openvmm` gitlink, stop and ask; never
+  pick either side, since combining both usually needs a new OpenVMM revision.
 
 ## Validation
 
@@ -23,19 +29,38 @@
 - Treat [check-quality](./actions/check-quality/action.yml) and
   [validate-nvx](./actions/validate-nvx/action.yml) as the authoritative local
   quality and CLI test definitions. Start with the narrowest affected test, then
-  run the applicable commands from those actions.
-- For changes under `nvx-rs/`, run the commands in
-  [check-nvx-rs](./actions/check-nvx-rs/action.yml). It also checks the
-  runtime adapter in `tests/runtime-adapter/`, which builds on `nvx`; run its
-  steps for changes to either.
-  They need no hypervisor.
+  run the applicable commands from those actions:
+  `python3 scripts/local_gates.py --base origin/dev` lists the gates that a
+  change selects, with their commands read from the actions, and `--run` runs
+  them.
+- For changes under `nvx/`, run the commands in
+  [check-nvx](./actions/check-nvx/action.yml).
+  They need no hypervisor. Its public-API check compares the public API of
+  `nvx` with the snapshots in `nvx/public-api/`: a change to the public API
+  updates them with `python3 scripts/public_api.py --update` (see
+  [Rust crates](../doc/ci.md#rust-crates)).
 - OpenVMM source changes also require the package-scoped checks prescribed by the
   nested repository. Do not claim unavailable hardware or cross-platform gates
   passed; report the missing prerequisite and rely on CI when appropriate.
 
+## Tests
+
+- Put a Rust module's unit tests in its `tests` module, in files of their own
+  (`src/a/b.rs` declares `#[cfg(test)] mod tests;` and keeps them in
+  `src/a/b/tests.rs`), never inline or as test-only items in production files.
+  Python unit tests are the `test_*.py` modules of `scripts/`,
+  `.github/specula/tests/`, and `.github/skills/*/scripts/`. Run
+  `python3 scripts/check_test_layout.py`; a test hook that cannot move needs an
+  entry in `scripts/test-layout-allowlist.json`, and moving test code out needs
+  `--tighten`. See [Test layout](../doc/contribute.md#test-layout).
+- A change to an existing test, its data, or its CI wiring gets the
+  `tests-modified` label from the Test changes workflow; explain each such
+  change under **Changes to existing tests** in the pull request. Run
+  `python3 scripts/check_test_changes.py --base origin/dev` to list them first.
+
 ## Documentation
 
-- In [`nvx-rs/README.md`](../nvx-rs/README.md#layout), each row of the module
+- In [`nvx/README.md`](../nvx/README.md#layout), each row of the module
   table says in one line, of at most 200 characters, what a module is for, and
   links to the module's section after the table, which holds the module's
   details. Put a module's details in its section, wrapped like the rest of the
@@ -47,11 +72,15 @@
   explicitly for runtime operations.
 - A performance platform is `<os>-<backend>-<host-type>`. The Azure CI runners are
   `virtual-machine`; configured SSH profiles use the `host_type` returned by
-  `.github/skills/nvx-host-connect/scripts/hosts.py`. For local measurements, ask
-  for the host type when it is not explicit. Never default it to `baremetal`.
-- Use `nvx-host-connect` before remote work, then exactly one of `nvx-run`,
-  `nvx-debug`, or `nvx-benchmark`. Never expose `.nvx-hosts.json` or authentication
-  material.
+  `scripts/nvx_hosts.py`. For local measurements, ask for the host type when it
+  is not explicit. Never default it to `baremetal`.
+- Use `nvx-prepare-host` before host work, then `nvx-run-microvm` to run or
+  debug NVX, or `nvx-collect-benchmarks` to measure it. Never expose
+  `.nvx-hosts.json` or authentication material.
+- When the configured hosts are unreachable or absent,
+  `scripts/nvx_hosts.py select BACKEND` falls back to the local workstation,
+  natively or, for KVM on Windows, in WSL 2. Report such runs as local or WSL,
+  never as a configured host's, and never benchmark in them.
 
 ## Copilot Cloud Agent Sessions
 
@@ -77,15 +106,16 @@
   and `test-openvmm` to OpenVMM's own CI, whose results NVX CI checks for the
   pin, and `build-guest --guest all`, `verify-guest-determinism`, and
   `benchmark` to CI.
-- `nvx-rs/target/release/nvx-rs run` and `nvx-rs/target/release/nvx-rs sandbox`
-  run microVMs and sandboxes. Build `nvx-rs` there, in about a minute, with
-  `cargo build --release --locked --features cli --manifest-path nvx-rs/Cargo.toml`,
-  and again after changing `nvx-rs/`. The microVM scenarios run it too, and build
-  it there the first time that they need it, unless `NVX_RS` names another build
-  (see [Usage](../doc/usage.md#nvx-rs)). The `managed-lifecycle` scenario runs an
-  `nvx-rs` test with Cargo. In a checkout that holds no artifacts, `run` and
+- `nvx/target/release/nvx run` and `nvx/target/release/nvx sandbox`
+  run microVMs and sandboxes. Build `nvx` there, in about a minute, with
+  `cargo build --release --locked --features cli --manifest-path nvx/Cargo.toml`,
+  and again after changing `nvx/`. The microVM scenarios run it too, and build
+  it there the first time that they need it, unless `NVX` names another build
+  (see [Usage](../doc/usage.md#nvx)). The `managed-lifecycle` and
+  `vm-lifecycle` scenarios run `nvx` tests with Cargo. In a checkout that
+  holds no artifacts, `run` and
   `sandbox` first download those of the release of `HEAD` or of its nearest
-  released ancestor, as `nvx-rs download` does; build the artifacts that a change
+  released ancestor, as `nvx download` does; build the artifacts that a change
   affects instead of testing a release's.
 - Build trees are large. Check `df -h .` before a build, keep one OpenVMM build
   profile at a time, and delete trees you no longer need with `cargo clean` or
@@ -104,13 +134,13 @@
   the `--processors` counts the change needs.
   MSHV and WHP are never available there. The setup summary names the runner's
   CPU. Built-in CPU profiles serve the runner CPUs met so far, the AMD EPYC
-  7763, 9V74, and 9V45 and the Intel Xeon 8573C, among the generations that
-  `doc/usage.md` lists. On a CPU that no built-in profile serves, such as the
-  Xeon 6973P-C (Granite Rapids), `--cpu-profile auto` falls back to a host CPU
-  profile and OpenVMM warns with `NVX-CPU-PROFILE-FALLBACK:` at every cold
-  boot, so the microVM scenarios run there on that profile. `doctor` H2 and H3
-  still fail there, and `benchmark` refuses that CPU, so leave qualification
-  and benchmarks to CI.
+  7763, 9V74, and 9V45 and the Intel Xeon 8370C, 8573C, and 6973P-C, among the
+  generations that `doc/usage.md` lists. On a CPU that no built-in profile
+  serves, `--cpu-profile auto` falls back to a host CPU profile and OpenVMM
+  warns with `NVX-CPU-PROFILE-FALLBACK:` at every cold boot, so the microVM
+  scenarios run there on that profile. `doctor` H2 and H3 still fail there,
+  and `benchmark` refuses that CPU, so leave qualification and benchmarks to
+  CI.
 
 ## Pull Requests And CI
 
@@ -118,11 +148,30 @@
   pull requests skip CI jobs; opening or marking a pull request ready starts the
   matrix. Converting an active pull request to draft does not cancel its existing
   run. Prefer Draft for workload-affecting changes until local deterministic gates
-  pass.
+  pass. A pull request stacked on another's branch gets CI too, and keeps its
+  checks when GitHub retargets it to `dev`, which starts no run (see
+  [Stacked pull requests](../doc/ci.md#stacked-pull-requests)).
+- Write commit messages, pull-request titles and bodies, and issue references as
+  [Commits and pull requests](../doc/contribute.md#commits-and-pull-requests)
+  describes, and fill the [pull request template](./pull_request_template.md).
+- Reply to a review thread with `Fixed in <commit URL>. <what changed>` or
+  `No change needed here. <evidence>`, and resolve it only once the pull
+  request's head holds that outcome, never for a fix that exists only locally.
+  `python3 scripts/pr_threads.py` lists threads, reviews, and conversation
+  comments, and replies to and resolves threads with those checks.
+- A pull request that renames, moves, or splits a file, or edits the code that
+  a dismissed CodeQL alert's fingerprint covers, the first 100 characters
+  other than spaces and tabs from the start of the flagged line, raises a new,
+  open alert in its place, among those that its `CodeQL` check links to.
+  Before it merges, have each one whose original review still holds dismissed
+  again, with the original reason and issue, as
+  [Code scanning](../doc/ci.md#code-scanning) describes; a `codeql[...]`
+  comment suppresses nothing.
 - Pull-request concurrency cancels superseded runs, while `dev` pushes queue in
   order and never cancel one another. Before debugging a cancelled pull-request
   run, compare its head SHA with the current pull-request head and classify an
-  expected supersession separately from a failure. Use `nvx-ci-investigation` for
+  expected supersession separately from a failure;
+  `python3 scripts/ci_triage.py RUN` does both. Use `nvx-triage-ci-run` for
   failed or unexpectedly cancelled runs.
 - `dev` requires GitHub's merge queue. Merge a pull request by queueing it with
   `gh pr merge NUMBER`, which queues it once it can merge.
@@ -141,9 +190,9 @@
   not manually edit `data/*.csv` unless the task explicitly concerns baseline
   maintenance, and change an expected benchmark host, `data/*-host.json`, only
   to accept a new host together with a reset of its series' history.
-- Full runs of `dev`, scheduled or dispatched, publish the `nvx` crate to
-  crates.io when `nvx-rs/` changed; see
+- Full runs of `dev`, scheduled or dispatched, publish the `nvx` crate, the
+  only crate that NVX publishes, to crates.io when `nvx/` changed; see
   [crates.io releases](../doc/ci.md#cratesio-releases). Do not publish it by
-  hand, and change the version that `nvx-rs/Cargo.toml` declares only to start
+  hand, and change the version that `nvx/Cargo.toml` declares only to start
   another series, as [The nvx crate](../doc/distribution.md#the-nvx-crate)
   describes.

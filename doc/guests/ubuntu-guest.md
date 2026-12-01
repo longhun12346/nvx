@@ -1,9 +1,9 @@
 # Ubuntu guest support
 
 NVX runs Ubuntu userland on its own Linux kernel. It builds two artifacts from
-one pinned Ubuntu Base root filesystem: an initramfs that `nvx-rs run` boots
+one pinned Ubuntu Base root filesystem: an initramfs that `nvx run` boots
 for an interactive Ubuntu shell, and an EROFS `distro` layer that
-`nvx-rs sandbox` runs as a non-root workload. Neither artifact boots an Ubuntu
+`nvx sandbox` runs as a non-root workload. Neither artifact boots an Ubuntu
 kernel, firmware, or systemd, and neither changes the
 [machine and device ABI](../design/2-virtual-machine-architecture.md).
 
@@ -15,8 +15,8 @@ describes how the pieces fit together and why.
 
 | Artifact | Used by | Boot supervisor |
 | --- | --- | --- |
-| `initramfs-ubuntu.cpio.gz` | `nvx-rs run --guest ubuntu` | The common NVX `/init` inside the Ubuntu initramfs |
-| `ubuntu-distro.erofs` | `nvx-rs sandbox --layer distro,...` | The Alpine control initramfs and its init agent |
+| `initramfs-ubuntu.cpio.gz` | `nvx run --guest ubuntu` | The common NVX `/init` inside the Ubuntu initramfs |
+| `ubuntu-distro.erofs` | `nvx sandbox --layer distro,...` | `nvx-init`, which the common `/init` of the Alpine initramfs starts |
 
 Alpine remains the default guest of `run` and the only control environment of
 `sandbox`. The sandbox launcher always boots the Alpine initramfs, and the
@@ -38,15 +38,18 @@ what Ubuntu userland needs on this machine:
 - devtmpfs, procfs, sysfs, and tmpfs;
 - virtio-mmio block, network, console, and filesystem devices;
 - ext4, EROFS, and overlayfs; and
-- the cgroups and the PID, mount, UTS, IPC, and network namespaces that the
-  sandbox uses.
+- the memory and process-count cgroups, and the PID, mount, UTS, and network
+  namespaces, which programs in the guest may use.
 
 Its [patches](../../kernel/patches) add the xe9 early and interactive consoles
-and the shared virtio-mmio interrupt status, and keep the HVC console from
-losing input that its interrupt and its polling thread read concurrently. The
-[kernel configuration](../../kernel/config-microvm) omits PCI, user
-namespaces, fanotify, and SquashFS. It enables module support only so that
-strict module memory protection keeps runtime code read-only; NVX ships no
+and the shared virtio-mmio interrupt status, keep the HVC console from losing
+input that its interrupt and its polling thread read concurrently, and keep
+the scheduler from charging a running task a snapshot's downtime. The
+[kernel configuration](../../kernel/config-microvm) enables only what the
+[kernel feature inventory](../build.md#kernel-configuration) sets and what
+Kconfig derives from it: it omits PCI, user, IPC, and time namespaces,
+fanotify, SquashFS, swap, and the crypto API. It enables module support only so
+that strict module memory protection keeps runtime code read-only; NVX ships no
 modules, and `/init` disables module loading before it starts any other
 process. Ubuntu support therefore means Ubuntu userland under the NVX kernel
 policy, not compatibility with every Ubuntu workload.
@@ -64,34 +67,55 @@ hosts, and both paths run the same builder. Its inputs are pinned:
   [`ubuntu/packages.lock.json`](../../ubuntu/packages.lock.json), which adds
   `busybox-static`, `iputils-ping`, `net-tools`, and `netcat-openbsd` with
   their library dependencies so the common `/init` works unchanged. Each entry
-  records the package's exact URL, SHA-256, version, source package, and
-  dependencies. The builder never resolves packages from a live repository.
+  records the package's exact URL, SHA-256, version, architecture, `amd64` or
+  the architecture-independent `all`, source package, and dependencies. The
+  builder never resolves packages from a live repository.
 
 The builder then:
 
-1. verifies the base archive digest and extracts it with its own extractor,
+1. refuses a work directory whose file system does not keep POSIX
+   permissions, such as a Windows drive under WSL, on which the root would
+   silently lose its modes;
+2. verifies the base archive digest and extracts it with its own extractor,
    which rejects absolute or parent-relative member paths, links that escape
    the root, writes through a linked directory, device nodes, FIFOs, sockets,
    and duplicate paths of different types;
-2. checks that `/etc/os-release` names the pinned release;
-3. verifies each supplemental `.deb` against the lock, extracts it with the
+3. checks that `/etc/os-release` names the pinned release;
+4. verifies each supplemental `.deb` against the lock, extracts it with the
    same extractor, and records it in the package database. It never runs
    maintainer scripts, and it fails when a package carries maintainer actions
-   outside a reviewed per-package list;
-4. creates `/root`, `/tmp`, `/run`, and `/nonexistent` with fixed modes,
+   outside a reviewed per-package list, which also covers Ubuntu's `python3`
+   and the packages that it adds to Ubuntu Base;
+5. byte-compiles the Python standard library, if the packages installed one,
+   as their maintainer scripts would have, into unchecked-hash bytecode that
+   records each module's path in the guest, so that a workload that cannot
+   write to the root does not recompile the modules at every start;
+6. creates `/root`, `/tmp`, `/run`, and `/nonexistent` with fixed modes,
    leaves an empty `/etc/resolv.conf` for the network bootstrap, and adds the
-   `nc`, `netcat`, `wget`, and `mdev` links;
-5. removes package caches, logs, temporary files, machine IDs, random seeds,
+   `nc`, `netcat`, and `mdev` links, a BusyBox `wget` link when the root has
+   no `wget`, and a `python` link to `python3` when the root has `python3`;
+7. removes package caches, logs, temporary files, machine IDs, random seeds,
    and SSH host keys;
-6. requires one `root` account, a `nobody` account with UID 65534 and home
+8. requires one `root` account, a `nobody` account with UID 65534 and home
    `/nonexistent`, a `nogroup` group, and usr-merged `/bin`, `/sbin`, `/lib`,
    and `/lib64` links; and
-7. installs the NVX scripts from `guest/common` and `guest/ubuntu`, and the
-   nine Rust guest binaries from `nvx-rs`.
+9. installs the NVX scripts from `guest/common` and `guest/ubuntu`, and the
+   ten Rust guest binaries of the `nvx` package.
 
 The builder never executes a binary from the Ubuntu tree on the host. Both
 artifacts are packed with root ownership, fixed timestamps, and a stable file
 order, so a rebuild from the same inputs is byte-identical.
+
+The builder compiles Python with the interpreter that runs it, and bytecode
+fits only the Python minor version that wrote it. A root with Python therefore
+needs a final release of the root's minor version, Python 3.14 for Ubuntu
+26.04, and the builder refuses any other. It also refuses `-X no_debug_ranges`
+and `PYTHONNODEBUGRANGES`, which change the bytecode. The Docker build runs
+Debian 12's Python 3.11, so a root with Python builds natively, with
+[`build-guest --native`](../usage.md#build-guest),
+[`build-initramfs`](../usage.md#build-initramfs), or
+[`build-distro-layer`](../usage.md#build-distro-layer). The pinned lock has no
+Python, so its builds compile nothing.
 
 ## Ubuntu initramfs
 
@@ -101,8 +125,8 @@ loads the kernel and initramfs through the
 and the common [`/init`](../../guest/common/init) runs as PID 1. It disables
 module loading, runs the [time ABI](../design/3.2-clock-and-time.md) boot step, and then
 either runs an `nvx_exec` workload or mounts the HostFs share, configures
-static networking, and starts the managed agent or an interactive shell. For
-Ubuntu that shell is Bash, whose startup file prints
+static networking, and starts the managed agent, a one-shot workload, or an
+interactive shell. For Ubuntu that shell is Bash, whose startup file prints
 `NVX-GUEST-BOOT-OK: ubuntu` once it is ready for input.
 
 The guest defaults to 512 MiB because the kernel unpacks the initramfs into a
@@ -116,11 +140,11 @@ snapshots, including the guest obligations of the time ABI. The test harness
 rejects the `console-snapshot` scenario for Ubuntu instead of substituting
 Alpine.
 
-It installs the same nine Rust guest binaries as Alpine and Azure Linux under
-their `/sbin/nvx-*` names. Docker copies all nine from one digest-pinned Rust
+It installs the same ten Rust guest binaries as Alpine and Azure Linux under
+their `/sbin/nvx-*` names. Docker copies all ten from one digest-pinned Rust
 builder, while native and determinism builds use the shared fresh-target
-routine. The package manifest records one aggregate `nvx-rs` source digest
-and each installed binary's digest.
+routine. The package manifest records the digest of the `nvx` package's
+[guest inputs](../build.md#the-nvx-package) and each installed binary's digest.
 
 ## Ubuntu sandbox layer
 
@@ -144,17 +168,16 @@ proof.
 
 The layer runs under the Alpine control initramfs as the sandbox's read-only
 `distro` layer over a writable scratch disk, which is formatted separately
-with `mkfs.ext4`; see the
-[experimental sandbox](../run.md#experimental-single-workload-sandbox). For a
-one-shot workload, the Alpine
-[container entry helper](../../guest/alpine/nvx-container-enter) injects its
-musl loader, `setpriv`, and libraries into `/.nvx-agent`, so glibc Ubuntu
-binaries run while the trusted agent stays musl-based. A managed sandbox's
-agent, a static binary, enters each execution itself and runs the workload
-without them. The workload gets private mount, PID, and UTS namespaces and
-shares the guest's network namespace. It runs as a fixed non-root identity, by
-default `65534:65534`, the Ubuntu `nobody` account whose home the builder
-creates, with no supplementary groups, no capabilities, and `no_new_privs`.
+with `mkfs.ext4`, such as a copy of the sandbox scratch template,
+`ubuntu-smoke-scratch.ext4`, which the sandbox scenarios boot and
+[`build-scratch-template`](../usage.md#build-scratch-template) formats; see the
+[experimental sandbox](../run.md#experimental-single-workload-sandbox). The
+sandbox's init, nvx-init, a static binary, runs each execution itself, as a
+plain process in the VM's root. Its executions share nvx-init's mount, PID,
+and UTS namespaces, and the guest's network namespace. A workload runs as a
+fixed non-root identity, by default `65534:65534`, the Ubuntu `nobody`
+account whose home the builder creates, with no supplementary groups, no
+capabilities, and `no_new_privs`.
 
 The sandbox rejects systemd entrypoints, and it rejects a distro layer whose
 manifest lists the `systemd` package. Systemd needs a separate compatibility
@@ -173,7 +196,8 @@ Base or the lock.
 Release staging rejects an Ubuntu manifest that does not match its artifact
 and the current inputs. Platform releases carry all four Ubuntu files under
 `guest/`, with the sandbox scratch template, `ubuntu-smoke-scratch.ext4`,
-which has no manifest; `nvx-rs download` installs them all, and
+which has no manifest, as [Release packages](../build.md#release-packages)
+lists; `nvx download` installs them all, and
 `run --guest ubuntu` fails when the initramfs is missing instead of falling
 back to Alpine.
 [Package and source delivery](../distribution.md) describes how

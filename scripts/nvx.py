@@ -15,7 +15,7 @@ from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
-from nvx_tools import nvx_rs
+from nvx_tools import nvx_cli
 from nvx_tools.adversarial import configure_parser as configure_adversarial_parser
 from nvx_tools.benchmark import configure_parser as configure_benchmark_parser
 from nvx_tools.benchmark import run as run_benchmark
@@ -28,6 +28,8 @@ from nvx_tools.build import (
     build_kernel,
     build_openvmm,
     build_scratch_template,
+    generate_docker_kernel_config,
+    generate_kernel_config,
     materialize_kernel_provenance_inputs,
     record_openvmm_provenance,
     verify_guest_determinism,
@@ -89,6 +91,8 @@ from nvx_tools.guest_binaries import (
     test_guest_binaries,
 )
 from nvx_tools.guests import GUEST_NAMES, guest_descriptor
+from nvx_tools.kernel_config import configuration_problems
+from nvx_tools.kernel_config import summary as kernel_config_summary
 from nvx_tools.merge_queue import configure_parser as configure_merge_queue_parser
 from nvx_tools.microvm_tests import configure_parser as configure_microvm_test_parser
 from nvx_tools.microvm_tests import (
@@ -105,9 +109,6 @@ from nvx_tools.release import (
     create_release_archive,
     package_release,
     verify_source_tree,
-)
-from nvx_tools.runtime_adapter_tests import (
-    configure_parser as configure_runtime_adapter_test_parser,
 )
 from nvx_tools.time_abi import (
     benchmark_cpu_profile_refusal,
@@ -177,6 +178,30 @@ def command_build_kernel(args: argparse.Namespace) -> None:
     )
 
 
+def command_kernel_config(args: argparse.Namespace) -> None:
+    if args.native:
+        generate_kernel_config(KernelBuildConfig(), check=args.check)
+    else:
+        generate_docker_kernel_config(DockerBuildConfig(), check=args.check)
+
+
+def command_check_kernel_config(_: argparse.Namespace) -> None:
+    root = BuildConstants.REPO_ROOT
+    config_text = (root / KernelBuildConstants.INPUT_CONFIG).read_text(encoding="utf-8")
+    derived_text = (root / KernelBuildConstants.DERIVED_CONFIG).read_text(
+        encoding="utf-8"
+    )
+    problems = configuration_problems(config_text, derived_text)
+    if problems:
+        raise ScriptError(
+            "the kernel configuration does not match its feature inventory:\n  "
+            + "\n  ".join(problems)
+        )
+    print(
+        f">> kernel configuration: {kernel_config_summary(config_text, derived_text)}"
+    )
+
+
 def command_build_initramfs(args: argparse.Namespace) -> None:
     if not guest_descriptor(args.guest).native_build_supported:
         build_docker_initramfs(DockerBuildConfig(), args.guest)
@@ -218,9 +243,9 @@ def command_record_openvmm_provenance(_: argparse.Namespace) -> None:
     record_openvmm_provenance(OpenVmmBuildConfig())
 
 
-def command_record_nvx_rs_provenance(args: argparse.Namespace) -> None:
-    path = nvx_rs.record_provenance(args.target)
-    print(f">> recorded the provenance of nvx-rs in {path}")
+def command_record_nvx_provenance(args: argparse.Namespace) -> None:
+    path = nvx_cli.record_provenance(args.target)
+    print(f">> recorded the provenance of nvx in {path}")
 
 
 def command_materialize_kernel_provenance_inputs(_: argparse.Namespace) -> None:
@@ -449,6 +474,37 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     kernel.set_defaults(handler=command_build_kernel)
 
+    kernel_config = subparsers.add_parser(
+        "kernel-config",
+        help=(
+            "generate kernel/config-microvm and its derived record from the "
+            "kernel feature inventory"
+        ),
+    )
+    kernel_config.add_argument(
+        "--native",
+        action="store_true",
+        help=(
+            "generate with this Linux host's toolchain instead of the Docker "
+            "build's, which builds CI's kernels"
+        ),
+    )
+    kernel_config.add_argument(
+        "--check",
+        action="store_true",
+        help="fail if the checked-in files differ instead of writing them",
+    )
+    kernel_config.set_defaults(handler=command_kernel_config)
+
+    check_kernel_config = subparsers.add_parser(
+        "check-kernel-config",
+        help=(
+            "check kernel/config-microvm and its derived record against the "
+            "kernel feature inventory, without a kernel source"
+        ),
+    )
+    check_kernel_config.set_defaults(handler=command_check_kernel_config)
+
     initramfs = subparsers.add_parser(
         "build-initramfs",
         help=(
@@ -519,18 +575,17 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     provenance.set_defaults(handler=command_record_openvmm_provenance)
 
-    nvx_rs_provenance = subparsers.add_parser(
-        "record-nvx-rs-provenance",
-        help="bind an existing nvx-rs executable to the nvx-rs sources",
+    nvx_provenance = subparsers.add_parser(
+        "record-nvx-provenance",
+        help="bind an existing nvx executable to the nvx sources",
     )
-    nvx_rs_provenance.add_argument(
+    nvx_provenance.add_argument(
         "--target",
         help=(
-            "Rust target that built nvx-rs (default: the host target that "
-            "rustc reports)"
+            "Rust target that built nvx (default: the host target that rustc reports)"
         ),
     )
-    nvx_rs_provenance.set_defaults(handler=command_record_nvx_rs_provenance)
+    nvx_provenance.set_defaults(handler=command_record_nvx_provenance)
 
     kernel_provenance = subparsers.add_parser(
         "materialize-kernel-provenance-inputs",
@@ -780,12 +835,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="qualify this host for the NVX time ABI",
     )
     configure_doctor_parser(doctor)
-
-    runtime_adapter_tests = subparsers.add_parser(
-        "test-runtime-adapter",
-        help="run the runtime adapter's consolidated suite by name on a real hypervisor",
-    )
-    configure_runtime_adapter_test_parser(runtime_adapter_tests)
 
     adversarial_tests = subparsers.add_parser(
         "test-adversarial",

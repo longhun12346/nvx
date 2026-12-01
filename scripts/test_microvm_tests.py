@@ -6,7 +6,6 @@ import ast
 import errno
 import functools
 import hashlib
-import inspect
 import io
 import ipaddress
 import itertools
@@ -17,17 +16,20 @@ import re
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from collections.abc import Callable, Collection, Sequence
+import uuid
+import zlib
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -40,7 +42,7 @@ from nvx_tools import (  # noqa: E402
     microvm_durations,
     microvm_shards,
     microvm_tests,
-    nvx_rs,
+    nvx_cli,
     openvmm_process,
     sandbox_lifecycle_tests,
     sandbox_proxy_tests,
@@ -55,20 +57,20 @@ from nvx_tools.build_constants import (  # noqa: E402
 _LOADED = time.monotonic()
 
 
-def _compile(policy: dict[str, object]) -> nvx_rs.EgressRules:
-    """Compiles an egress policy with nvx-rs, as nvx-rs run compiles its
+def _compile(policy: dict[str, object]) -> nvx_cli.EgressRules:
+    """Compiles an egress policy with nvx, as nvx run compiles its
     --network-egress-policy-file."""
     with tempfile.TemporaryDirectory(prefix="nvx-egress-policy-") as temporary:
         path = Path(temporary) / "policy.json"
         path.write_text(json.dumps(policy), encoding="utf-8")
-        return nvx_rs.compile_egress_policy(path)
+        return nvx_cli.compile_egress_policy(path)
 
 
-# The nvx-rs that a scenario runs, in place of the one that nvx_rs finds or
+# The nvx that a scenario runs, in place of the one that nvx_cli finds or
 # builds, where the test compiles no egress policy, and the start of the
 # command line of the scenario's public runs.
-_FAKE_NVX_RS = Path("nvx-rs")
-_FAKE_PUBLIC_RUN = [os.fspath(_FAKE_NVX_RS), "--root", os.fspath(nvx_rs.ROOT), "run"]
+_FAKE_NVX = Path("nvx")
+_FAKE_PUBLIC_RUN = [os.fspath(_FAKE_NVX), "--root", os.fspath(nvx_cli.ROOT), "run"]
 
 
 def _posix_shell() -> str | None:
@@ -79,6 +81,21 @@ def _posix_shell() -> str | None:
         if git_shell is not None and git_shell.is_file():
             shell = str(git_shell)
     return shell
+
+
+class _ControlConsoleRun(NamedTuple):
+    """What the interrupt-map script's traffic did with a control console."""
+
+    returncode: int
+    output: str
+    attaches: int
+    rebinds: int
+    unbound: str | None
+    bound: str | None
+
+
+def _read_optional(path: Path) -> str | None:
+    return path.read_text(encoding="ascii") if path.exists() else None
 
 
 def _probe_environment(probe_dir: Path) -> dict[str, str]:
@@ -324,6 +341,42 @@ def _fresh_openvmm_command(*_args: object, **_kwargs: object) -> list[str]:
     return ["openvmm"]
 
 
+def _serve_boot_console(
+    endpoint: str,
+    serve: Callable[[Callable[[bytes], None], Callable[[], bytes]], None],
+    errors: list[BaseException],
+    *,
+    delay: float = 0.0,
+) -> threading.Thread:
+    """Start a thread that listens at a boot console's endpoint after
+    ``delay``, as OpenVMM does, on a named pipe on Windows and a Unix socket
+    elsewhere, and calls ``serve`` with the send and the receive of its one
+    client. It records what it raises in ``errors``."""
+
+    def run() -> None:
+        try:
+            time.sleep(delay)
+            if sys.platform == "win32":
+                from multiprocessing.connection import Listener
+
+                with Listener(endpoint.replace("/", "\\"), family="AF_PIPE") as pipe:
+                    with pipe.accept() as peer:
+                        serve(peer.send_bytes, peer.recv_bytes)
+            else:
+                with socket.socket(socket.AF_UNIX) as listener:
+                    listener.bind(endpoint)
+                    listener.listen(1)
+                    peer, _ = listener.accept()
+                    with peer:
+                        serve(peer.sendall, lambda: peer.recv(4096))
+        except BaseException as error:
+            errors.append(error)
+
+    server = threading.Thread(target=run, daemon=True)
+    server.start()
+    return server
+
+
 class HostLoopbackHttpFixtureTests(unittest.TestCase):
     def _exchange(self, pieces: list[bytes]) -> tuple[bytes, list[Exception]]:
         """Send the request in pieces with a gap, and return the reply and fixture errors."""
@@ -510,9 +563,9 @@ class PublicManagedExecAcceptanceTests(unittest.TestCase):
                     command,
                     2,
                     b"",
-                    b"usage: nvx-rs sandbox [{run,provision,start,exec,stop,"
+                    b"usage: nvx sandbox [{run,provision,start,exec,stop,"
                     b"deprovision}] [OPTIONS]\n"
-                    b"nvx-rs sandbox: error[argument-invalid]: argument "
+                    b"nvx sandbox: error[argument-invalid]: argument "
                     b"--exec-timeout-ms: expected an ASCII decimal integer between 0 "
                     b"and 4294967295, not " + f'"{timeout_ms}"'.encode() + b"\n",
                 )
@@ -569,8 +622,11 @@ class PublicManagedExecAcceptanceTests(unittest.TestCase):
                 returncode = 124
                 category = "timeout"
             elif cwd in ("/does-not-exist", "/etc/passwd", "/root"):
-                returncode = 125
-                stderr = b"cannot use working directory\n"
+                returncode = 1
+                stderr = (
+                    b"error[exec-refused]: managed guest rejected exec "
+                    b"(status=2, category=cwd-failed)\n"
+                )
             elif entrypoint == "/bin/sh":
                 stdout = b"public stdout"
                 stderr = b"public stderr"
@@ -613,7 +669,7 @@ class PublicManagedExecAcceptanceTests(unittest.TestCase):
             patch.object(managed_exec_tests.subprocess, "run", side_effect=run),
             patch.object(managed_exec_tests.shutil, "copyfile", side_effect=copyfile),
             patch.object(
-                managed_exec_tests.nvx_rs, "require_binary", return_value=Path("nvx-rs")
+                managed_exec_tests.nvx_cli, "require_binary", return_value=Path("nvx")
             ),
         ):
             managed_exec_tests.run_managed_exec_configuration(
@@ -644,7 +700,7 @@ class PublicManagedExecAcceptanceTests(unittest.TestCase):
         exec_commands = [command for command in commands if command[4] == "exec"]
         self.assertTrue(
             all(
-                command[:4] == ["nvx-rs", "--root", str(nvx_rs.ROOT), "sandbox"]
+                command[:4] == ["nvx", "--root", str(nvx_cli.ROOT), "sandbox"]
                 for command in commands
             )
         )
@@ -960,7 +1016,7 @@ class PublicManagedExecAcceptanceTests(unittest.TestCase):
 
 _LIFECYCLE_STATE_SCRIPT = 'printf \'%s\\n\' "$@" >"$0"'
 _CliResult = tuple[int, bytes, bytes]
-# Each part of a runtime identity, as nvx-rs names it, its key in the runtime
+# Each part of a runtime identity, as nvx names it, its key in the runtime
 # record, and the build provenance that names its digest, by its field.
 _RUNTIME_PROVENANCE = (
     ("OpenVMM", "openvmm", "openvmm.provenance.json", "executable_sha256"),
@@ -970,7 +1026,7 @@ _RUNTIME_PROVENANCE = (
 
 
 class _FakeSandboxCli:
-    """Emulates `nvx-rs sandbox` and the OpenVMM processes that it starts.
+    """Emulates `nvx sandbox` and the OpenVMM processes that it starts.
 
     Each fault names one regression of the public lifecycle that the
     acceptance must detect.
@@ -1001,7 +1057,7 @@ class _FakeSandboxCli:
             return self._dispatch(command)
 
     def _dispatch(self, command: list[str]) -> subprocess.CompletedProcess[bytes]:
-        # The acceptance runs `nvx-rs --root ROOT sandbox OPERATION`, under this
+        # The acceptance runs `nvx --root ROOT sandbox OPERATION`, under this
         # checkout, or under another artifact root, whose runtime identity may
         # differ from that of the sandbox's VM.
         position = command.index("sandbox")
@@ -1009,7 +1065,7 @@ class _FakeSandboxCli:
         self.operations.append(operation)
         root = command[command.index("--root") + 1]
         values: dict[str, str] = (
-            {} if root == os.fspath(nvx_rs.ROOT) else {"--root": root}
+            {} if root == os.fspath(nvx_cli.ROOT) else {"--root": root}
         )
         arguments: list[str] = []
         index = position + 2
@@ -1021,6 +1077,14 @@ class _FakeSandboxCli:
                 values[command[index]] = command[index + 1]
                 index += 2
         state = Path(values["--state-dir"]) if "--state-dir" in values else None
+        if (
+            operation == "exec"
+            and state is not None
+            and (state / "config.json").is_file()
+            and "exec-skips-lock" not in self.faults
+        ):
+            # Admission creates the exec lock before the exec finds the VM.
+            (state / "exec.lock").touch()
         handlers: dict[
             str,
             Callable[[Path | None, dict[str, str], list[str]], _CliResult],
@@ -1074,7 +1138,7 @@ class _FakeSandboxCli:
         self, values: dict[str, str], runtime: dict[str, object]
     ) -> list[str]:
         """Returns the parts in which the runtime identity of the VM differs
-        from that of the artifacts of the command's root, which nvx-rs reads
+        from that of the artifacts of the command's root, which nvx reads
         from their build provenance."""
         if "--root" not in values or "other-runtime-driven" in self.faults:
             return []
@@ -1099,16 +1163,22 @@ class _FakeSandboxCli:
         )
 
     def _run(
-        self, state: Path | None, values: dict[str, str], _: list[str]
+        self, state: Path | None, values: dict[str, str], arguments: list[str]
     ) -> _CliResult:
         assert state is None
         assert values["--workload-user"] == sandbox_lifecycle_tests.UNAVAILABLE_IDENTITY
+        assert arguments == ["init"]
         if "run-starts-workload" in self.faults:
-            return 0, b"NVX-UBUNTU-SANDBOX-PROFILE-OK uid=65534 gid=65534\n", b""
+            return (
+                0,
+                b">> openvmm\nNVX-UBUNTU-SANDBOX-PROFILE-OK uid=65534 gid=65534\n",
+                b"",
+            )
+        # The guest refuses the identity before it is ready, as at a start.
         return (
-            125,
-            b">> openvmm\nNVX-SANDBOX-ERROR: configured workload UID is unavailable\n",
-            b"",
+            1,
+            b">> openvmm\n",
+            b"error[exited]: OpenVMM exited during startup: guest-exit status 125\n",
         )
 
     def _provision(
@@ -1119,7 +1189,7 @@ class _FakeSandboxCli:
             return (
                 2,
                 b"",
-                b"nvx-rs sandbox: error[argument-invalid]: argument --workload-user: "
+                b"nvx sandbox: error[argument-invalid]: argument --workload-user: "
                 b"--workload-user UID must be between 1 and 4294967294\n",
             )
         if (state / "config.json").exists():
@@ -1218,17 +1288,15 @@ class _FakeSandboxCli:
         (state / "runtime.json").write_text(
             json.dumps(
                 {
-                    "format": 4,
-                    "launch": f"{pid:032x}",
+                    "capability": list(capability),
+                    "vmDir": str(state.resolve()),
                     "process": {"pid": pid, "startTime": pid * 7, "boot": "b" * 32},
                     "endpoint": endpoint,
                     "runtime": {
                         "openvmm": "sha256:" + "1" * 64,
                         "kernel": "sha256:" + "2" * 64,
                         "initramfs": "sha256:" + "3" * 64,
-                        "bootContract": 3,
-                        "controlContract": "nvx-microvm-v2-control-v2",
-                        "controlSession": 1,
+                        "compatibility": "nvx-boot-v5+nvxs-v1+nvx-microvm-v2-control-v2",
                     },
                 }
             ),
@@ -1284,22 +1352,22 @@ class _FakeSandboxCli:
                 returncode = 1
                 stderr = b"NVX-UBUNTU-SANDBOX-FAIL: the workload shares a namespace\n"
             else:
-                if arguments[:2] != ["entry", "limits"]:
+                if arguments != ["init", "entry"]:
                     raise AssertionError(f"unexpected probe arguments {arguments}")
                 stdout = (
                     b"NVX-UBUNTU-SANDBOX-PROFILE-OK uid=65534 gid=65534\n"
                     + b"NVX-UBUNTU-SANDBOX-ENTRY-OK\n"
-                    + f"NVX-UBUNTU-SANDBOX-LIMITS-OK memory_max={arguments[2]} "
-                    f"pids_max={arguments[3]}\n".encode()
                     + b"NVX-UBUNTU-SANDBOX-OK uid=65534 gid=65534\n"
                 )
         elif entrypoint == "/usr/bin/head":
-            size = sandbox_lifecycle_tests.OUTPUT_LIMIT_BYTES
-            if "unbounded-output" in self.faults:
-                size = int(arguments[1])
+            size = int(arguments[1])
+            if "capped-output" in self.faults:
+                # The guest killed the workload at version 1's bound.
+                returncode, category = 125, "output-limit"
+                size = 1024 * 1024
             elif "short-output" in self.faults:
-                size -= sandbox_lifecycle_tests.OUTPUT_CHUNK_BYTES
-            returncode, category, stdout = 125, "output-limit", bytes(size)
+                size -= 32 * 1024
+            stdout = bytes(size)
         elif entrypoint != "/bin/true":
             raise AssertionError(f"unexpected workload {entrypoint}")
         if report is not None:
@@ -1414,6 +1482,7 @@ class _FakeSandboxCli:
             "openvmm.log",
             "config.json",
             "sandbox.lock",
+            "exec.lock",
         ):
             (state / name).unlink(missing_ok=True)
         # The store owns the file in which OpenVMM stages its outcome report.
@@ -1443,6 +1512,40 @@ class _FakeSandboxCli:
 
 
 class PublicSandboxLifecycleTests(unittest.TestCase):
+    def test_runtime_reader_checks_the_exact_saved_vm_and_its_owned_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = root / "state"
+            state.mkdir()
+            (state / "config.json").write_text(
+                json.dumps({"user": "65534:65534", "hypervisor": "whp"}),
+                encoding="utf-8",
+            )
+            fake = _FakeSandboxCli()
+            fake._launch(state)
+            path = state / "runtime.json"
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(sandbox_lifecycle_tests.read_runtime(state), saved)
+            other = root / "other"
+            other.mkdir()
+            old = {
+                name: value
+                for name, value in saved.items()
+                if name not in ("capability", "vmDir")
+            } | {"format": 4, "launch": "1" * 32}
+            mismatched = saved["capability"].copy()
+            mismatched[0] ^= 1
+            for record, message in (
+                (old, "unexpected fields"),
+                (saved | {"vmDir": str(other)}, "another VM directory"),
+                (saved | {"capability": [0] * 31}, "invalid capability"),
+                (saved | {"capability": mismatched}, "differs from its owned file"),
+            ):
+                with self.subTest(message=message):
+                    path.write_text(json.dumps(record), encoding="utf-8")
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        sandbox_lifecycle_tests.read_runtime(state)
+
     EXPECTED_OPERATIONS = [
         # Identity admission.
         "provision",
@@ -1534,9 +1637,9 @@ class PublicSandboxLifecycleTests(unittest.TestCase):
                 return_value=self.PROVENANCE,
             ),
             patch.object(
-                sandbox_lifecycle_tests.nvx_rs,
+                sandbox_lifecycle_tests.nvx_cli,
                 "require_binary",
-                return_value=Path("nvx-rs"),
+                return_value=Path("nvx"),
             ),
             patch.object(
                 sandbox_lifecycle_tests,
@@ -1588,7 +1691,7 @@ class PublicSandboxLifecycleTests(unittest.TestCase):
                 "sandbox-lifecycle-identity-outcome.json",
                 "sandbox-lifecycle-runtime.json",
                 "sandbox-lifecycle-probe.log",
-                "sandbox-lifecycle-output-limit-outcome.json",
+                "sandbox-lifecycle-streamed-output-outcome.json",
                 "sandbox-lifecycle-outcome.json",
                 "sandbox-lifecycle-openvmm.log",
             },
@@ -1629,13 +1732,22 @@ class PublicSandboxLifecycleTests(unittest.TestCase):
             for content in evidence.values():
                 self.assertNotIn(capability, content)
                 self.assertNotIn(capability.hex().encode(), content)
+        saved_evidence = json.loads(evidence["sandbox-lifecycle-runtime.json"])
+        self.assertNotIn("capability", saved_evidence)
         self.assertIn(
-            b"NVX-UBUNTU-SANDBOX-LIMITS-OK", evidence["sandbox-lifecycle-probe.log"]
+            saved_evidence["capabilitySha256"],
+            [
+                hashlib.sha256(capability).hexdigest()
+                for capability in fake.capabilities
+            ],
+        )
+        self.assertIn(
+            b"NVX-UBUNTU-SANDBOX-ENTRY-OK", evidence["sandbox-lifecycle-probe.log"]
         )
 
     def test_acceptance_detects_lifecycle_regressions(self):
         regressions = {
-            "run-starts-workload": "run returned 0, expected 125",
+            "run-starts-workload": "run returned 0, expected 1",
             "failed-start-keeps-runtime": (
                 "after a refused managed start: the state directory holds "
                 "['config.json', 'openvmm.log', 'outcome.json', 'runtime.json', "
@@ -1652,8 +1764,8 @@ class PublicSandboxLifecycleTests(unittest.TestCase):
             "duplicate-start": "start returned 0, expected 1",
             "exec-loses-state": "the state-reading request returned status 1",
             "probe-fails": "exec returned 1, expected 0",
-            "unbounded-output": "the output limit forwarded 2097152 stdout",
-            "short-output": "the output limit forwarded 1015808 stdout",
+            "capped-output": "exec returned 125, expected 0",
+            "short-output": "the streamed output forwarded 2064384 stdout",
             "overwrite-report": "exec returned 0, expected 1",
             "stop-leaks-capability": "after stop: the state directory holds",
             "stop-leaks-process": "OpenVMM still runs after stop",
@@ -1682,6 +1794,11 @@ class PublicSandboxLifecycleTests(unittest.TestCase):
             ),
             "crash-keeps-runtime": (
                 "after exec of a crashed sandbox: the state directory holds"
+            ),
+            "exec-skips-lock": (
+                "after exec before start: the state directory holds "
+                "['config.json', 'sandbox.lock'], expected "
+                "['config.json', 'exec.lock', 'sandbox.lock']"
             ),
             "deprovision-removes-foreign": "deprovision returned 0, expected 1",
         }
@@ -1781,19 +1898,6 @@ class PublicSandboxLifecycleTests(unittest.TestCase):
                 else:
                     self.assertEqual(stderr.getvalue(), "")
 
-    def test_scratch_journal_check_reads_the_ext4_recovery_flag(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            image = Path(temporary) / "scratch.ext4"
-            superblock = bytearray(2048)
-            image.write_bytes(superblock)
-            self.assertTrue(sandbox_lifecycle_tests.scratch_journal_clean(image))
-            superblock[1024 + 0x60] = sandbox_lifecycle_tests.EXT4_INCOMPAT_RECOVER
-            image.write_bytes(superblock)
-            self.assertFalse(sandbox_lifecycle_tests.scratch_journal_clean(image))
-            image.write_bytes(bytes(1030))
-            with self.assertRaisesRegex(RuntimeError, "truncated"):
-                sandbox_lifecycle_tests.scratch_journal_clean(image)
-
     def test_kill_ends_the_recorded_process(self):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
 
@@ -1839,7 +1943,7 @@ class PublicSandboxLifecycleTests(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "win32", "Windows has no /proc")
     def test_a_killed_openvmm_runs_until_its_last_thread_exits(self):
-        # As nvx-rs tells, a process runs while a thread of it remains, even
+        # As nvx tells, a process runs while a thread of it remains, even
         # once its main thread is a zombie, whose command line is empty.
         runtime: dict[str, object] = {
             "process": {"pid": 4242, "startTime": 99, "boot": "b" * 32}
@@ -1924,7 +2028,7 @@ class PublicSandboxLifecycleTests(unittest.TestCase):
 
 
 class _FakeProxySandboxCli(_FakeSandboxCli):
-    """Emulates `nvx-rs sandbox` with the scenario's open and proxy-only
+    """Emulates `nvx sandbox` with the scenario's open and proxy-only
     networks, and the guest's probes, whose traffic reaches the host's
     listeners as OpenVMM would carry it: from the gateway to host loopback,
     and elsewhere unchanged.
@@ -2132,9 +2236,9 @@ class PublicSandboxProxyOnlyTests(unittest.TestCase):
             ),
             patch.object(sandbox_proxy_tests, "ipv6_loopback", return_value=ipv6),
             patch.object(
-                sandbox_lifecycle_tests.nvx_rs,
+                sandbox_lifecycle_tests.nvx_cli,
                 "require_binary",
-                return_value=Path("nvx-rs"),
+                return_value=Path("nvx"),
             ),
         ):
             sandbox_proxy_tests.run_sandbox_proxy_only(
@@ -2435,7 +2539,7 @@ class GuestConsoleEchoTests(unittest.TestCase):
         console = _EchoingGuestConsole(self.ECHOED_PIECE)
         with patch.object(benchmark, "InteractiveProcess", return_value=console):
             result = benchmark.run_guest_script(
-                ["nvx-rs", "run"],
+                ["nvx", "run"],
                 self.ECHOED_SCRIPT,
                 microvm_tests.IPV6_EGRESS_COMPLETION_MARKER,
                 timeout=5,
@@ -2450,7 +2554,7 @@ class GuestConsoleEchoTests(unittest.TestCase):
         console = _EchoingGuestConsole(self.ECHOED_PIECE)
         with patch.object(benchmark, "InteractiveProcess", return_value=console):
             result = microvm_tests.run_guest_script(
-                ["nvx-rs", "run"],
+                ["nvx", "run"],
                 self.ECHOED_SCRIPT,
                 microvm_tests.IPV6_EGRESS_COMPLETION_MARKER,
                 timeout=5,
@@ -2504,6 +2608,7 @@ class GuestConsoleEchoTests(unittest.TestCase):
             boot_marker=microvm_tests.BOOT_MARKER,
             contain_process_tree=True,
             time_abi_status=True,
+            on_stderr=None,
         )
         self.assertEqual(result["output"], "NVX-OUT none\r\nNVX-DONE\r\n")
         self.assertEqual(result["text"], transcript)
@@ -2606,11 +2711,6 @@ class GuestConsoleEchoTests(unittest.TestCase):
                 f"echo {microvm_tests.PLATFORM_NETWORK_LISTENING_MARKER.decode()}",
                 "read -r release exchange",
             ),
-            (
-                "untiered-network-policy.sh.in",
-                f"echo {microvm_tests.UNTIERED_NETWORK_LISTENING_MARKER.decode()}",
-                "read -r release exchanges",
-            ),
         ):
             with self.subTest(name=name):
                 script = microvm_tests._read_script(name)
@@ -2620,7 +2720,7 @@ class GuestConsoleEchoTests(unittest.TestCase):
 
 
 class _FakeRamUpperSandboxCli(_FakeSandboxCli):
-    """Emulates `nvx-rs sandbox --upper ram` and its guest: no scratch image,
+    """Emulates `nvx sandbox --upper ram` and its guest: no scratch image,
     a distro layer alone, the RAM upper's token, and an upper that each start
     begins empty.
 
@@ -2630,9 +2730,7 @@ class _FakeRamUpperSandboxCli(_FakeSandboxCli):
 
     SMOKE_RUN = (
         b"NVX-UBUNTU-SANDBOX-PROFILE-OK uid=65534 gid=65534\n"
-        + f"NVX-UBUNTU-SANDBOX-LIMITS-OK "
-        f"memory_max={sandbox_ram_upper_tests.MEMORY_MAX} "
-        f"pids_max={sandbox_ram_upper_tests.PIDS_MAX}\n".encode()
+        + b"NVX-UBUNTU-SANDBOX-ENTRY-OK\n"
         + b"NVX-UBUNTU-SANDBOX-OK uid=65534 gid=65534\n"
     )
 
@@ -2645,33 +2743,33 @@ class _FakeRamUpperSandboxCli(_FakeSandboxCli):
         return f"nvx_sandbox=1 nvx_layer=distro,0xd0003000,erofs {upper}"
 
     def _run(
-        self, state: Path | None, values: dict[str, str], _: list[str]
+        self, state: Path | None, values: dict[str, str], arguments: list[str]
     ) -> _CliResult:
         assert state is None
         assert values["--upper"] == "ram"
         assert values["--entrypoint"] == sandbox_lifecycle_tests.PROBE
-        assert _ == [
-            "limits",
-            str(sandbox_ram_upper_tests.MEMORY_MAX),
-            str(sandbox_ram_upper_tests.PIDS_MAX),
-        ]
+        assert arguments == ["init", "entry"]
         blocks = f"--microvm-sandbox-block distro:file:{values['--layer']},ro"
         if "attaches-scratch" in self.faults:
             blocks += " --microvm-sandbox-block scratch:file:scratch.ext4"
         command = f">> openvmm {blocks}"
+        if "uses-lifecycle" in self.faults:
+            command += " --microvm-lifecycle managed"
+        # OpenVMM writes its report in the run's own VM directory, and the run
+        # forwards it.
+        command += " --microvm-report /tmp/nvx-sandbox-run-0/outcome.json"
+        report = Path(values["--outcome-report"])
+        outcome = (
+            {"operation": "run", "category": "guest-exit", "status_code": 1}
+            if "run-reports-failure" in self.faults
+            else sandbox_ram_upper_tests.RUN_SUCCESS
+        )
+        teardown = dict.fromkeys(microvm_tests.OUTCOME_TEARDOWN_FIELDS, True)
+        if "partial-teardown" in self.faults:
+            del teardown["virtiofs_released"]
+        if "incomplete-teardown" in self.faults:
+            teardown["openvmm_process_terminated"] = False
         if "drops-report" not in self.faults:
-            report = Path(values["--outcome-report"])
-            command += f" --microvm-report {report}"
-            outcome = (
-                {"operation": "run", "category": "guest-exit", "status_code": 1}
-                if "run-reports-failure" in self.faults
-                else sandbox_ram_upper_tests.RUN_SUCCESS
-            )
-            teardown = dict.fromkeys(microvm_tests.OUTCOME_TEARDOWN_FIELDS, True)
-            if "partial-teardown" in self.faults:
-                del teardown["virtiofs_released"]
-            if "incomplete-teardown" in self.faults:
-                teardown["openvmm_process_terminated"] = False
             report.write_text(
                 json.dumps(
                     {
@@ -2682,7 +2780,12 @@ class _FakeRamUpperSandboxCli(_FakeSandboxCli):
                 ),
                 encoding="utf-8",
             )
-        command += f" --cmdline '{self._command_line()}'\n"
+        cap = 51 if "other-cap" in self.faults else 50
+        user = "" if "drops-fixture" in self.faults else f" {values['--cmdline']}"
+        command += (
+            f" --cmdline '{self._command_line()} nvx_ram_upper_percent={cap}"
+            f" nvx_sandbox=1 nvx_mode=managed nvx_identity=65534:65534{user}'\n"
+        )
         output = b"" if "probe-fails" in self.faults else self.SMOKE_RUN
         return 0, command.encode() + output, b""
 
@@ -2700,9 +2803,19 @@ class _FakeRamUpperSandboxCli(_FakeSandboxCli):
             assert state is not None
             path = state / "config.json"
             config = json.loads(path.read_text(encoding="utf-8"))
-            config.update(format=8, upper="ram", scratch=None, scratch_binding=None)
+            _role, image, identity = values["--layer"].split(",")
+            config.update(
+                format=10,
+                image={"format": "erofs", "path": image, "identity": identity},
+                upper={"kind": "ram", "max_memory_percent": 50},
+                scratch_binding=None,
+            )
             if "records-scratch" in self.faults:
-                config.update(upper="scratch", scratch="scratch.ext4")
+                config["upper"] = {"kind": "scratch", "path": "scratch.ext4"}
+            if "records-old-format" in self.faults:
+                config["format"] = 9
+            if "records-other-cap" in self.faults:
+                config["upper"]["max_memory_percent"] = 51
             path.write_text(json.dumps(config), encoding="utf-8")
         return result
 
@@ -2738,10 +2851,6 @@ class _FakeRamUpperSandboxCli(_FakeSandboxCli):
                 sandbox_ram_upper_tests.STATE_CONTENT
             )
             return 0, b"", b""
-        if script == sandbox_ram_upper_tests.CHARGE_SCRIPT:
-            if "uncharged" in self.faults:
-                return 11, b"", b""
-            return 0, sandbox_ram_upper_tests.CHARGE_MARKER + b"\n", b""
         raise AssertionError(f"unexpected script {script!r}")
 
 
@@ -2751,13 +2860,12 @@ class PublicSandboxRamUpperTests(unittest.TestCase):
         # outside run and provision.
         "provision",
         "start",
-        # A one-shot run.
+        # A run, which keeps no state.
         "run",
-        # A managed sandbox: the probe, the guest's view, a written and a read
-        # file, and the memory charge of a file in the upper.
+        # A managed sandbox: the probe, the guest's view, and a written and a
+        # read file.
         "provision",
         "start",
-        "exec",
         "exec",
         "exec",
         "exec",
@@ -2795,9 +2903,9 @@ class PublicSandboxRamUpperTests(unittest.TestCase):
             ),
             patch.object(sandbox_lifecycle_tests.subprocess, "run", side_effect=fake),
             patch.object(
-                sandbox_lifecycle_tests.nvx_rs,
+                sandbox_lifecycle_tests.nvx_cli,
                 "require_binary",
-                return_value=Path("nvx-rs"),
+                return_value=Path("nvx"),
             ),
             patch.object(
                 sandbox_lifecycle_tests,
@@ -2848,7 +2956,6 @@ class PublicSandboxRamUpperTests(unittest.TestCase):
                 "sandbox-ram-upper-run-outcome.json",
                 "sandbox-ram-upper-probe.log",
                 "sandbox-ram-upper-view.log",
-                "sandbox-ram-upper-charge.log",
                 "sandbox-ram-upper-first-stop-outcome.json",
                 "sandbox-ram-upper-second-stop-outcome.json",
             },
@@ -2875,14 +2982,18 @@ class PublicSandboxRamUpperTests(unittest.TestCase):
             "start-takes-upper": "with error 'unsupported'",
             "attaches-scratch": "did not attach its distro layer alone",
             "declares-scratch": "does not declare the RAM upper alone",
-            "probe-fails": "the one-shot RAM-upper probe did not report",
-            "drops-report": "the one-shot run's OpenVMM command does not name",
-            "run-reports-failure": "the one-shot run reported",
-            "partial-teardown": "the one-shot run's teardown is",
-            "incomplete-teardown": "the one-shot run's teardown is",
+            "drops-fixture": "the run's OpenVMM command does not name the fixture",
+            "uses-lifecycle": "is not one that nvx-init manages",
+            "other-cap": "is not one that nvx-init manages",
+            "probe-fails": "the run's RAM-upper probe did not report",
+            "drops-report": "the run forwarded no outcome report",
+            "run-reports-failure": "the run reported",
+            "partial-teardown": "the run's teardown is",
+            "incomplete-teardown": "the run's teardown is",
             "records-scratch": "provision recorded the RAM upper as",
+            "records-old-format": "provision recorded the RAM upper as",
+            "records-other-cap": "provision recorded the RAM upper as",
             "has-scratch-device": "has the virtio block devices ['vda', 'vdb']",
-            "uncharged": "the memory charge of the RAM upper returned status 11",
             "keeps-state": "the restarted sandbox's empty upper returned status 1",
         }
         for fault, message in regressions.items():
@@ -2901,37 +3012,1498 @@ class PublicSandboxRamUpperTests(unittest.TestCase):
                     (root / "results" / "sandbox-ram-upper-checks.json").is_file()
                 )
 
-    def test_charge_script_needs_a_kill_that_only_the_upper_file_causes(self):
-        shell = _posix_shell()
-        if shell is None:
-            self.skipTest("POSIX shell is unavailable")
-        # The stand-in dd is killed as the memory controller kills the real one:
-        # while the file holds the upper's pages, or always, or never.
-        for dd, expected in (
-            ('[ -e "$fill" ] && return 137; return 0', (0, "NVX-RAM-UPPER-CHARGED\n")),
-            ("return 0", (11, "")),
-            ("return 137", (12, "")),
+
+class _FakeGptLayerSandboxCli(_FakeSandboxCli):
+    """Emulates `nvx sandbox --layer-format gpt` and its guest, over a
+    scratch upper and a RAM upper: the disk's layer token and the upper's on
+    the kernel command line, the disk's layer partition as the lower
+    directory of the root's overlay, and a scratch block device for a scratch
+    upper alone.
+
+    Each fault names a regression of the planner, the guest, or the record
+    that the acceptance must detect.
+    """
+
+    @staticmethod
+    def _upper(values: dict[str, str]) -> str:
+        return "ram" if values.get("--upper") == "ram" else "scratch"
+
+    def _command_line(self, guid: str, upper: str) -> str:
+        image = "erofs" if "boots-erofs" in self.faults else "gpt"
+        tokens = [f"nvx_layer=distro,0xd0003000,{image}:{guid}"]
+        if "declares-both-uppers" in self.faults:
+            tokens += [microvm_tests.SCRATCH_UPPER_TOKEN, microvm_tests.RAM_UPPER_TOKEN]
+        elif upper == "ram":
+            tokens += [microvm_tests.RAM_UPPER_TOKEN, "nvx_ram_upper_percent=50"]
+        else:
+            tokens += [microvm_tests.SCRATCH_UPPER_TOKEN, "nvx_scratch_journal=allowed"]
+        return " ".join(
+            (*tokens, "nvx_sandbox=1", "nvx_mode=managed", "nvx_identity=65534:65534")
+        )
+
+    def _run(
+        self, state: Path | None, values: dict[str, str], arguments: list[str]
+    ) -> _CliResult:
+        assert state is None
+        assert values["--layer-format"] == "gpt"
+        assert values["--entrypoint"] == sandbox_lifecycle_tests.PROBE
+        assert arguments == ["init", "entry"]
+        _role, disk, guid = values["--layer"].split(",")
+        upper = self._upper(values)
+        blocks = f"--microvm-sandbox-block distro:file:{disk}"
+        if "attaches-disk-writable" not in self.faults:
+            blocks += ",ro"
+        if upper == "scratch" or "attaches-scratch" in self.faults:
+            scratch = values.get("--scratch", "scratch.ext4")
+            blocks += f" --microvm-sandbox-block scratch:file:{scratch}"
+        if "writes-disk" in self.faults:
+            with Path(disk).open("r+b") as image:
+                image.seek(microvm_tests.GPT_ALIGNMENT * microvm_tests.GPT_SECTOR)
+                image.write(b"written")
+        outcome = (
+            {"operation": "run", "category": "guest-exit", "status_code": 1}
+            if "run-reports-failure" in self.faults
+            else sandbox_ram_upper_tests.RUN_SUCCESS
+        )
+        Path(values["--outcome-report"]).write_text(
+            json.dumps(
+                {
+                    "backend": values["--hypervisor"],
+                    "outcome": outcome,
+                    "teardown": dict.fromkeys(
+                        microvm_tests.OUTCOME_TEARDOWN_FIELDS, True
+                    ),
+                }
+            ),
+            encoding="utf-8",
+        )
+        command = (
+            f">> openvmm {blocks} --cmdline '{self._command_line(guid, upper)}' "
+            "--microvm-report /tmp/nvx-sandbox-run-0/outcome.json\n"
+        )
+        output = (
+            b"" if "probe-fails" in self.faults else _FakeRamUpperSandboxCli.SMOKE_RUN
+        )
+        return 0, command.encode() + output, b""
+
+    def _provision(
+        self, state: Path | None, values: dict[str, str], _: list[str]
+    ) -> _CliResult:
+        result = super()._provision(state, values, _)
+        if result[0] == 0:
+            assert state is not None
+            path = state / "config.json"
+            config = json.loads(path.read_text(encoding="utf-8"))
+            _role, disk, guid = values["--layer"].split(",")
+            upper = self._upper(values)
+            if "records-other-upper" in self.faults:
+                upper = "ram" if upper == "scratch" else "scratch"
+            image = "erofs" if "records-erofs" in self.faults else "gpt"
+            config.update(
+                format=10,
+                image={"format": image, "path": disk, "identity": guid},
+                upper=(
+                    {"kind": "ram", "max_memory_percent": 50}
+                    if upper == "ram"
+                    else {"kind": "scratch", "path": values.get("--scratch", "")}
+                ),
+            )
+            path.write_text(json.dumps(config), encoding="utf-8")
+        return result
+
+    def _exec(
+        self, state: Path | None, values: dict[str, str], arguments: list[str]
+    ) -> _CliResult:
+        assert state is not None
+        if values["--entrypoint"] != "/bin/sh":
+            return super()._exec(state, values, arguments)
+        _, refusal = self._running(state)
+        if refusal is not None:
+            return refusal
+        assert arguments == ["-c", microvm_tests.GPT_VIEW_SCRIPT]
+        config = json.loads((state / "config.json").read_text(encoding="utf-8"))
+        upper = config["upper"]["kind"]
+        devices = (
+            "vda\nvdb\n"
+            if upper == "scratch" or "has-scratch-device" in self.faults
+            else "vda\n"
+        )
+        layer = "distro" if "lower-is-distro" in self.faults else "p2"
+        view = (
+            f"loop0\n{devices}lowerdir=/run/nvx/layers/{layer}\n"
+            f"{self._command_line(config['image']['identity'], upper)}\n"
+        )
+        return 0, view.encode(), b""
+
+
+class PublicSandboxGptLayerTests(unittest.TestCase):
+    # A run of each upper, then a managed sandbox: the probe and the guest's
+    # view.
+    EXPECTED_OPERATIONS = [
+        "run",
+        "provision",
+        "start",
+        "exec",
+        "exec",
+        "stop",
+        "deprovision",
+    ] * 2
+
+    def _run(self, root: Path, fake: _FakeGptLayerSandboxCli) -> tuple[Path, MagicMock]:
+        distro = root / "ubuntu-distro.erofs"
+        distro.write_bytes(b"distro")
+        template = root / "ubuntu-smoke-scratch.ext4"
+        template.write_bytes(bytes(4096))
+        artifacts = managed_exec_tests.WorkloadArtifacts(
+            distro, "12345678-1234-1234-1234-123456789abc", template
+        )
+        output_dir = root / "results"
+        mkdtemp = tempfile.mkdtemp
+
+        def fixture(prefix: str) -> str:
+            return mkdtemp(prefix=prefix, dir=root)
+
+        with (
+            patch.object(
+                microvm_tests, "load_workload_artifacts", return_value=artifacts
+            ),
+            patch.object(microvm_tests, "GPT_LAYER_MIN_BYTES", 1 << 20),
+            patch.object(microvm_tests, "run_guest_script") as guest,
+            patch.object(microvm_tests.tempfile, "mkdtemp", side_effect=fixture),
+            patch.object(sandbox_lifecycle_tests.subprocess, "run", side_effect=fake),
+            patch.object(
+                sandbox_lifecycle_tests.nvx_cli,
+                "require_binary",
+                return_value=Path("nvx"),
+            ),
+            patch.object(
+                sandbox_lifecycle_tests,
+                "openvmm_processes",
+                side_effect=fake.processes,
+            ),
+            patch.object(
+                sandbox_lifecycle_tests,
+                "control_endpoint_present",
+                side_effect=fake.endpoint_present,
+            ),
+            patch.object(
+                sandbox_lifecycle_tests,
+                "terminate_process",
+                side_effect=fake.terminate,
+            ),
+            patch.object(
+                sandbox_lifecycle_tests, "openvmm_threads_remain", return_value=False
+            ),
         ):
-            with self.subTest(dd=dd), tempfile.TemporaryDirectory() as temporary:
-                fill = f"{Path(temporary).as_posix()}/fill"
-                script = sandbox_ram_upper_tests.CHARGE_SCRIPT.replace(
-                    "/tmp/nvx-ram-upper-fill", fill
+            microvm_tests.run_sandbox_gpt_layer(
+                Path("openvmm"),
+                Path("vmlinux"),
+                Path("initramfs.cpio.gz"),
+                "kvm",
+                timeout=2,
+                output_dir=output_dir,
+            )
+        return output_dir, guest
+
+    def test_acceptance_runs_the_cold_cells_of_a_gpt_disk(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fake = _FakeGptLayerSandboxCli()
+            output_dir, guest = self._run(root, fake)
+            checks = json.loads(
+                (output_dir / "sandbox-gpt-layer-checks.json").read_text(
+                    encoding="utf-8"
                 )
-                result = subprocess.run(
-                    [
-                        shell,
-                        "-c",
-                        f"fill='{fill}'\nhead() {{ :; }}\ndd() {{ {dd}; }}\n{script}",
-                    ],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    check=False,
+            )
+            evidence = {path.name for path in output_dir.iterdir()}
+            fixtures = list(root.glob("nvx-public-gpt-layer-*"))
+
+        self.assertEqual(fake.operations, self.EXPECTED_OPERATIONS)
+        self.assertEqual(fixtures, [])
+        self.assertFalse(any(fake.running.values()))
+        self.assertEqual(
+            evidence,
+            {
+                f"sandbox-gpt-layer-{name}"
+                for upper in ("scratch", "ram")
+                for name in (
+                    f"run-{upper}.log",
+                    f"run-{upper}-outcome.json",
+                    f"{upper}-probe.log",
+                    f"{upper}-view.log",
+                    f"{upper}-outcome.json",
                 )
+            }
+            | {"sandbox-gpt-layer-checks.json", "sandbox-gpt-layer-runtime.json"},
+        )
+        # A guest of the control initramfs writes the layer, with the EROFS
+        # layer as its distro block device and the disk as its scratch.
+        guest.assert_called_once()
+        command = guest.call_args.args[0]
+        disk = next(
+            argument.removeprefix("scratch:file:")
+            for argument in command
+            if argument.startswith("scratch:file:")
+        )
+        self.assertEqual(Path(disk).name, "distro.gpt")
+        self.assertIn(f"distro:file:{root / 'ubuntu-distro.erofs'},ro", command)
+        self.assertEqual(
+            guest.call_args.args[1:],
+            (
+                microvm_tests.GPT_LAYER_SCRIPT,
+                microvm_tests.GPT_LAYER_READY_MARKER,
+            ),
+        )
+        # Each upper's run and provision name the disk's GUID in its format,
+        # and a scratch image for a scratch upper alone.
+        launches = [
+            record["argv"]
+            for record in checks
+            if record["operation"] in {"run", "provision"}
+        ]
+        guids: set[str] = set()
+        for argv, upper in zip(
+            launches, ("scratch", "scratch", "ram", "ram"), strict=True
+        ):
+            role, path, guid = argv[argv.index("--layer") + 1].split(",")
+            guids.add(guid)
+            self.assertEqual((role, path), ("distro", disk))
+            self.assertEqual(argv[argv.index("--layer-format") + 1], "gpt")
+            self.assertEqual("--scratch" in argv, upper == "scratch")
+            self.assertEqual("--upper" in argv, upper == "ram")
+        self.assertEqual(len(guids), 1)
+
+    def test_acceptance_detects_gpt_layer_regressions(self):
+        regressions = {
+            "boots-erofs": "the GPT/scratch run's OpenVMM command does not boot",
+            "attaches-disk-writable": "the GPT/scratch run did not attach its disk",
+            "declares-both-uppers": "does not boot the GPT disk over the scratch upper",
+            "probe-fails": "the GPT/scratch run's probe did not report",
+            "run-reports-failure": "the run reported",
+            "records-erofs": "provision recorded the GPT/scratch root as",
+            "records-other-upper": "provision recorded the GPT/scratch root as",
+            "lower-is-distro": "and the root's 'lowerdir=/run/nvx/layers/distro'",
+            "stop-reports-incomplete-teardown": "the managed report has incomplete",
+            "attaches-scratch": "the GPT/ram run did not attach its disk and upper",
+            "has-scratch-device": "of GPT/ram has the virtio block devices ['vda', 'vdb']",
+            "writes-disk": "the GPT sandboxes modified their disk",
+        }
+        for fault, message in regressions.items():
+            with (
+                self.subTest(fault=fault),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary)
+                fake = _FakeGptLayerSandboxCli(fault)
+                with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                    self._run(root, fake)
+                # Cleanup ends every OpenVMM process and removes the fixture.
+                self.assertFalse(any(fake.running.values()))
+                self.assertEqual(list(root.glob("nvx-public-gpt-layer-*")), [])
+                self.assertTrue(
+                    (root / "results" / "sandbox-gpt-layer-checks.json").is_file()
+                )
+
+    def test_the_disk_is_laid_out_as_uefi_lays_out_a_gpt_disk(self):
+        sector = microvm_tests.GPT_SECTOR
+        layer_bytes = 3 << 20
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "distro.gpt"
+            guid = uuid.UUID(microvm_tests.write_gpt_disk(path, layer_bytes))
+            disk = path.read_bytes()
+        sectors = len(disk) // sector
+        self.assertEqual(len(disk) % sector, 0)
+
+        def block(lba: int, count: int = 1) -> bytes:
+            return disk[lba * sector : (lba + count) * sector]
+
+        # The protective MBR: one record of type 0xEE from LBA 1.
+        mbr = block(0)
+        self.assertEqual(mbr[510:], b"\x55\xaa")
+        self.assertEqual(mbr[446 + 4], 0xEE)
+        self.assertEqual(struct.unpack_from("<II", mbr, 446 + 8), (1, sectors - 1))
+        self.assertEqual(mbr[446 + 16 : 510], bytes(48))
+
+        def header(lba: int) -> tuple[Any, ...]:
+            data = block(lba)
+            fields = struct.unpack_from("<8sIIIIQQQQ16sQIII", data)
+            checked = bytearray(data[:92])
+            checked[16:20] = bytes(4)
+            self.assertEqual(zlib.crc32(checked), fields[3])
+            self.assertEqual(data[92:], bytes(sector - 92))
+            return fields
+
+        primary, backup = header(1), header(sectors - 1)
+        self.assertEqual(primary[:3], (b"EFI PART", 0x0001_0000, 92))
+        self.assertEqual(primary[4:9], (0, 1, sectors - 1, 34, sectors - 34))
+        self.assertEqual(
+            (uuid.UUID(bytes_le=primary[9]), primary[10:13]), (guid, (2, 128, 128))
+        )
+        self.assertEqual(backup[4:7], (0, sectors - 1, 1))
+        self.assertEqual((backup[7:10], backup[10]), (primary[7:10], sectors - 33))
+        entries = block(2, 32)
+        self.assertEqual(block(sectors - 33, 32), entries)
+        self.assertEqual(zlib.crc32(entries), primary[13])
+        self.assertEqual(primary[13], backup[13])
+
+        # Two partitions of Linux's filesystem data, each of its own GUID, on
+        # 1 MiB boundaries in the usable blocks, and nothing after them.
+        partitions = [
+            struct.unpack_from("<16s16sQQQ", entries, index * 128) for index in range(2)
+        ]
+        self.assertEqual(entries[256:], bytes(126 * 128))
+        linux_data = uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4")
+        self.assertEqual(
+            [uuid.UUID(bytes_le=kind) for kind, *_ in partitions], [linux_data] * 2
+        )
+        unique = {uuid.UUID(bytes_le=partition[1]) for partition in partitions}
+        self.assertEqual(len(unique | {guid}), 3)
+        self.assertEqual(
+            [partition[2:] for partition in partitions],
+            [(2048, 2055, 0), (4096, 4096 + layer_bytes // sector - 1, 0)],
+        )
+        self.assertLessEqual(partitions[1][3], sectors - 34)
+        # The first partition holds its bytes, and the layer nothing yet.
+        self.assertEqual(
+            block(2048, 8).rstrip(b"\0"), microvm_tests.GPT_FIRST_PARTITION
+        )
+        self.assertEqual(block(4096, layer_bytes // sector), bytes(layer_bytes))
+
+    def test_a_layer_of_part_of_a_sector_is_refused_before_the_disk_is_written(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "distro.gpt"
+            for layer_bytes in (0, 1000):
+                with (
+                    self.subTest(layer_bytes=layer_bytes),
+                    self.assertRaisesRegex(common.ScriptError, "whole sectors"),
+                ):
+                    microvm_tests.write_gpt_disk(path, layer_bytes)
+                self.assertFalse(path.exists())
+
+
+class _FakeVmLifecycleTest:
+    """Emulates Cargo's run of the nvx test vm_lifecycle: it takes its
+    inputs, and leaves the log and the outcome report of its VM, which
+    reports `outcome`, and exits with `returncode`."""
+
+    def __init__(
+        self,
+        returncode: int = 0,
+        outcome: Mapping[str, object] = sandbox_lifecycle_tests.MANAGED_SUCCESS,
+        log: bytes = b"OpenVMM started\n",
+    ) -> None:
+        self.returncode = returncode
+        self.outcome = outcome
+        self.log = log
+        self.calls: list[tuple[list[str], dict[str, str]]] = []
+        self.scratch = b""
+
+    def __call__(self, command: list[str], *, cwd: Path, env: dict[str, str]) -> Any:
+        self.calls.append((command, env))
+        inputs = json.loads(env["NVX_VM_LIFECYCLE"])
+        self.scratch = Path(inputs["scratch"]).read_bytes()
+        vm_dir = Path(inputs["vm_dir"])
+        vm_dir.mkdir()
+        (vm_dir / "openvmm.log").write_bytes(self.log)
+        (vm_dir / "outcome.json").write_text(
+            json.dumps(
+                {
+                    "backend": inputs["backend"],
+                    "outcome": self.outcome,
+                    "network_policy": {"status": "not-requested"},
+                    "teardown": dict.fromkeys(
+                        microvm_tests.OUTCOME_TEARDOWN_FIELDS, True
+                    ),
+                }
+            ),
+            encoding="utf-8",
+        )
+        process = MagicMock()
+        process.wait.return_value = self.returncode
+        return process
+
+
+class PublicVmLifecycleTests(unittest.TestCase):
+    def _run(
+        self,
+        root: Path,
+        test: _FakeVmLifecycleTest,
+        processes: Sequence[tuple[int, ...]] = ((),),
+        cargo: str | None = "cargo",
+    ) -> tuple[Path, MagicMock]:
+        distro = root / "ubuntu-distro.erofs"
+        distro.write_bytes(b"distro")
+        template = root / "ubuntu-smoke-scratch.ext4"
+        template.write_bytes(b"scratch template")
+        for name in ("openvmm", "vmlinux", "initramfs.cpio.gz"):
+            (root / name).write_bytes(name.encode())
+        artifacts = managed_exec_tests.WorkloadArtifacts(
+            distro, "12345678-1234-1234-1234-123456789abc", template
+        )
+        output_dir = root / "results"
+        mkdtemp = tempfile.mkdtemp
+
+        def fixture(prefix: str) -> str:
+            return mkdtemp(prefix=prefix, dir=root)
+
+        listed = iter(processes)
+
+        def listing(_marker: str) -> tuple[int, ...]:
+            return next(listed, ())
+
+        with (
+            patch.object(microvm_tests.shutil, "which", return_value=cargo),
+            patch.object(
+                microvm_tests, "load_workload_artifacts", return_value=artifacts
+            ),
+            patch.object(microvm_tests.tempfile, "mkdtemp", side_effect=fixture),
+            patch.object(microvm_tests.subprocess, "Popen", side_effect=test),
+            patch.object(microvm_tests, "openvmm_processes", side_effect=listing),
+            patch.object(microvm_tests, "terminate_process") as terminate,
+            redirect_stdout(io.StringIO()),
+        ):
+            microvm_tests.run_vm_lifecycle(
+                root / "openvmm",
+                root / "vmlinux",
+                root / "initramfs.cpio.gz",
+                "mshv",
+                timeout=2,
+                output_dir=output_dir,
+            )
+        return output_dir, terminate
+
+    def test_the_test_takes_its_inputs_and_leaves_a_successful_stop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            test = _FakeVmLifecycleTest()
+            output_dir, terminate = self._run(root, test)
+            evidence = {path.name for path in output_dir.iterdir()}
+            fixtures = list(root.glob("nvx-vm-lifecycle-*"))
+
+        [(command, environment)] = test.calls
+        self.assertEqual(
+            command, microvm_tests.ignored_nvx_test_command("cargo", "vm_lifecycle")
+        )
+        inputs = json.loads(environment["NVX_VM_LIFECYCLE"])
+        self.assertEqual(test.scratch, b"scratch template")
+        self.assertEqual(inputs.pop("backend"), "mshv")
+        self.assertEqual(inputs.pop("timeout_seconds"), 2)
+        self.assertEqual(inputs.pop("image"), str(root / "ubuntu-distro.erofs"))
+        self.assertEqual(
+            inputs.pop("image_uuid"), "12345678-1234-1234-1234-123456789abc"
+        )
+        for name, path in (
+            ("openvmm", "openvmm"),
+            ("kernel", "vmlinux"),
+            ("initramfs", "initramfs.cpio.gz"),
+        ):
+            self.assertEqual(inputs.pop(name), str(root / path))
+            self.assertEqual(
+                inputs.pop(f"{name}_sha256"),
+                hashlib.sha256(path.encode()).hexdigest(),
+            )
+        scratch, vm_dir = Path(inputs.pop("scratch")), Path(inputs.pop("vm_dir"))
+        self.assertEqual(inputs, {})
+        self.assertEqual((scratch.name, vm_dir.name), ("scratch.ext4", "vm"))
+        self.assertEqual(scratch.parent, vm_dir.parent)
+        self.assertTrue(scratch.parent.name.startswith("nvx-vm-lifecycle-"))
+        # The test keeps the capability, which nothing gives it or records.
+        self.assertNotIn("capability", environment["NVX_VM_LIFECYCLE"])
+        self.assertEqual(
+            evidence, {"vm-lifecycle-openvmm.log", "vm-lifecycle-outcome.json"}
+        )
+        self.assertEqual(fixtures, [])
+        terminate.assert_not_called()
+
+    def test_a_failed_test_fails_the_scenario_and_keeps_the_evidence_of_its_vm(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(RuntimeError, "failed with exit status 101"):
+                self._run(root, _FakeVmLifecycleTest(returncode=101))
+            self.assertTrue((root / "results" / "vm-lifecycle-openvmm.log").is_file())
+            self.assertEqual(list(root.glob("nvx-vm-lifecycle-*")), [])
+
+    def test_the_evidence_keeps_the_end_of_a_long_log(self):
+        limit = sandbox_lifecycle_tests.EVIDENCE_LIMIT
+        log = b"early\n" + bytes(range(256)) * (limit // 256) + b"the failure\n"
+        with tempfile.TemporaryDirectory() as temporary:
+            output_dir, _ = self._run(Path(temporary), _FakeVmLifecycleTest(log=log))
+            evidence = (output_dir / "vm-lifecycle-openvmm.log").read_bytes()
+        omitted = len(log) - limit
+        self.assertEqual(
+            evidence,
+            f"... ({omitted} earlier bytes omitted)\n".encode() + log[omitted:],
+        )
+
+    def test_a_fixture_that_remains_fails_the_scenario(self):
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(microvm_tests.shutil, "rmtree"),
+            self.assertRaisesRegex(RuntimeError, "could not be removed"),
+        ):
+            self._run(Path(temporary), _FakeVmLifecycleTest())
+
+    def test_a_failed_stop_fails_the_scenario(self):
+        outcome = {"operation": "run", "category": "killed", "status_code": 137}
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(RuntimeError, "the managed outcome is"):
+                self._run(Path(temporary), _FakeVmLifecycleTest(outcome=outcome))
+
+    def test_a_vm_that_outlives_the_test_is_ended_and_fails_the_scenario(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(
+                RuntimeError, r"OpenVMM processes \[77\] outlived"
+            ):
+                self._run(root, _FakeVmLifecycleTest(), processes=((77,), ()))
+            self.assertEqual(list(root.glob("nvx-vm-lifecycle-*")), [])
+
+    def test_the_scenario_needs_cargo_before_it_starts_anything(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            test = _FakeVmLifecycleTest()
+            with self.assertRaisesRegex(common.ScriptError, "with Cargo"):
+                self._run(Path(temporary), test, cargo=None)
+        self.assertEqual(test.calls, [])
+
+
+# The length of the fake scratch template, and so of the dormant scratch of
+# the fake snapshots, in MiB.
+_SNAPSHOT_SCRATCH_MIB = 1
+
+
+def _probe_label(script: str) -> str:
+    """Returns the label of the snapshot probe ``script``."""
+    labelled = re.search(r"^report label (\S+)$", script, re.MULTILINE)
+    assert labelled is not None
+    return labelled[1]
+
+
+class _FakeSnapshotCli:
+    """Emulates the commands of `nvx` that the public snapshot scenarios
+    run: `snapshot capture` and `snapshot restore`, `run --restore-snapshot`,
+    and `sandbox exec`, `stop`, and `deprovision` of a restored sandbox, with
+    the snapshot's lock, and the guests of the restores, which run the
+    snapshot probe.
+
+    Each fault names a regression of the capture, of the restores, or of
+    their guests that the scenarios must detect.
+    """
+
+    def __init__(self, *faults: str) -> None:
+        self.faults = set(faults)
+        # The snapshot's lock, which the scenarios' one snapshot takes.
+        self.lock = threading.Lock()
+        self.records = threading.Lock()
+        self.booted = 0.0
+        self.running: dict[int, bool] = {}
+        self.guests: dict[Path, dict[str, str]] = {}
+        self.backends: dict[Path, str] = {}
+        # The files that execs wrote in each sandbox's upper, and its share,
+        # by its state, and the state of the newest managed restore.
+        self.uppers: dict[Path, set[str]] = {}
+        self.shares: dict[Path, Path] = {}
+        self.newest: Path | None = None
+        # The VMs that no termination ends, and those that cleanup ended
+        # through their records.
+        self.unkillable: set[int] = set()
+        self.killed: list[int] = []
+        self.next_pid = 7000
+        self.commands: list[list[str]] = []
+
+    def __call__(
+        self, command: list[str], **_: object
+    ) -> subprocess.CompletedProcess[bytes]:
+        arguments = command[command.index("--root") + 2 :]
+        with self.records:
+            self.commands.append(arguments)
+        returncode, stdout, stderr = self._dispatch(arguments)
+        return subprocess.CompletedProcess(command, returncode, stdout, stderr)
+
+    @staticmethod
+    def _options(words: list[str]) -> tuple[dict[str, str], list[str]]:
+        values: dict[str, str] = {}
+        arguments: list[str] = []
+        index = 0
+        while index < len(words):
+            if words[index].startswith("--arg="):
+                arguments.append(words[index].removeprefix("--arg="))
+                index += 1
+            else:
+                values[words[index]] = words[index + 1]
+                index += 2
+        return values, arguments
+
+    @staticmethod
+    def _error(code: str, message: str) -> _CliResult:
+        return 1, b"", f"error[{code}]: {message}\n".encode()
+
+    def _dispatch(self, arguments: list[str]) -> _CliResult:
+        if arguments[:2] == ["snapshot", "capture"]:
+            return self._capture(arguments[2], self._options(arguments[3:])[0])
+        if arguments[:2] in (["snapshot", "restore"], ["run", "--restore-snapshot"]):
+            values, workload = self._options(arguments[3:])
+            return self._restore(
+                arguments[2], values, workload, one_off=arguments[0] == "run"
+            )
+        assert arguments[0] == "sandbox"
+        values, workload = self._options(arguments[2:])
+        handlers: dict[str, Callable[[Path, dict[str, str], list[str]], _CliResult]]
+        handlers = {
+            "exec": self._exec,
+            "stop": self._stop,
+            "deprovision": self._deprovision,
+        }
+        return handlers[arguments[1]](Path(values["--state-dir"]), values, workload)
+
+    def _capture(self, name: str, values: dict[str, str]) -> _CliResult:
+        assert values["--scratch-mib"] == str(_SNAPSHOT_SCRATCH_MIB)
+        assert values["--timeout"].isdigit()
+        if {"capture-vm-runs", "capture-vm-survives"} & self.faults:
+            # The capture fails, and its launch journal keeps naming its VM,
+            # which still runs, and outlives every attempt to end it, too.
+            pid = self._spawn()
+            if "capture-vm-survives" in self.faults:
+                self.unkillable.add(pid)
+            journal = Path(values["--store-dir"]) / "capture"
+            journal.mkdir(parents=True)
+            (journal / microvm_tests.CAPTURE_JOURNAL).write_text(
+                json.dumps({"process": {"pid": pid, "startTime": pid * 7}}),
+                encoding="utf-8",
+            )
+            return self._error("timed-out", "the capture's VM did not exit in time")
+        store = Path(values["--store-dir"])
+        directory = microvm_tests.snapshot_directory(store, name)
+        (directory / "openvmm").mkdir(parents=True)
+        for entry in (
+            "key.bin",
+            "snapshot.json",
+            "openvmm/manifest.bin",
+            "openvmm/memory.bin",
+            "openvmm/state.bin",
+        ):
+            (directory / entry).write_bytes(entry.encode())
+        if "capture-leaves-its-vm" in self.faults:
+            (store / "capture").mkdir()
+        if "capture-publishes-more" in self.faults:
+            (directory / "scratch.img").write_bytes(b"scratch")
+        self.booted = time.time()
+        return 0, b"Snapshot captured\n", b""
+
+    def _restore(
+        self, name: str, values: dict[str, str], workload: list[str], *, one_off: bool
+    ) -> _CliResult:
+        state = Path(values["--state-dir"])
+        timeout = float(values["--timeout"])
+        busy = self._error(
+            "sandbox-busy",
+            f"another command still holds the lock of the snapshot {name}",
+        )
+        # A restore opens the snapshot under its lock before it provisions.
+        unlocked = "unserialized-restores" in self.faults or (
+            "waiters-skip-the-lock" in self.faults and state.name.startswith("wait-")
+        )
+        if not unlocked:
+            if not self.lock.acquire(timeout=timeout):
+                return busy
+            self.lock.release()
+        # It refuses a scratch image that the snapshot cannot restore before it
+        # provisions, and each start checks the image again.
+        refusal = self._scratch_refusal(values)
+        provisions_first = {"provisions-before-refusing", "launches-before-refusing"}
+        if refusal is not None and not provisions_first & self.faults:
+            return refusal
+        state.mkdir()
+        for entry in ("config.json", "sandbox.lock"):
+            (state / entry).write_text("{}", encoding="utf-8")
+        result = self._start(
+            name, state, values, workload, one_off=one_off, unlocked=unlocked
+        )
+        if one_off and "run-keeps-its-sandbox" not in self.faults:
+            shutil.rmtree(state)
+        return result
+
+    def _scratch_refusal(self, values: dict[str, str]) -> _CliResult | None:
+        """Returns the CLI's refusal of the scratch image of ``values`` that
+        is not as long as the dormant scratch, or ``None``."""
+        scratch = values.get("--scratch")
+        if scratch is None or "serves-any-scratch" in self.faults:
+            return None
+        length = Path(scratch).stat().st_size
+        dormant = _SNAPSHOT_SCRATCH_MIB << 20
+        if length == dormant:
+            return None
+        geometry = "BlockGeometry {{ length: {}, logical_block_size: 512 }}"
+        return self._error(
+            "unsupported",
+            f"snapshot scratch geometry {geometry.format(length)} differs "
+            f"from the dormant scratch's {geometry.format(dormant)}",
+        )
+
+    def _start(
+        self,
+        name: str,
+        state: Path,
+        values: dict[str, str],
+        workload: list[str],
+        *,
+        one_off: bool,
+        unlocked: bool,
+    ) -> _CliResult:
+        scratch = values.get("--scratch")
+        zeroed = False
+        if scratch is not None:
+            refusal = self._scratch_refusal(values)
+            if refusal is not None:
+                if "launches-before-refusing" in self.faults:
+                    # A VM starts and exits before the refusal, and leaves its
+                    # log and outcome report in the sandbox's state.
+                    self.terminate(self._spawn())
+                    for entry in ("openvmm.log", "outcome.json"):
+                        (state / entry).write_text("{}", encoding="utf-8")
+                return refusal
+            image = Path(scratch).read_bytes()
+            zeroed = not any(image) and "mounts-zeroed-scratch" not in self.faults
+        if not unlocked and not self.lock.acquire(timeout=float(values["--timeout"])):
+            return self._error(
+                "sandbox-busy",
+                f"another command still holds the lock of the snapshot {name}",
+            )
+        locked = not unlocked
+        if "waiters-share-the-lock" in self.faults and state.name.startswith("wait-"):
+            # The waiters wait for the first restore, but not for each other.
+            self.lock.release()
+            locked = False
+        try:
+            (state / "openvmm").mkdir()
+            directory = microvm_tests.snapshot_directory(
+                Path(values["--store-dir"]), name
+            )
+            if one_off and "restore-changes-snapshot" in self.faults:
+                with (directory / "openvmm" / "memory.bin").open("ab") as memory:
+                    memory.write(b"changed")
+            if one_off and "leaks-a-link" in self.faults:
+                leftover = state.parent.parent / "leftover.bin"
+                if not leftover.exists():
+                    os.link(directory / "openvmm" / "memory.bin", leftover)
+            if zeroed:
+                # The guest cannot mount the zeroed scratch as its upper, so its
+                # VM exits before the workload runs, and frees the lock, with
+                # nvx-init's status of a root that does not assemble, which the
+                # CLI reports with the restore's attribution.
+                self.terminate(self._spawn())
+                if "failure-keeps-the-lock" in self.faults:
+                    locked = False
+                if "unclassified-guest-failure" in self.faults:
+                    return self._error(
+                        "exited", "OpenVMM exited during startup: guest-exit status 125"
+                    )
+                attribution = (
+                    "Io, attributed to the host"
+                    if "misattributed-guest-failure" in self.faults
+                    else "UnusableRoot, attributed to the request"
+                )
+                return self._error(
+                    "exited",
+                    "OpenVMM exited during startup: guest-exit status 54; restore "
+                    f"failed during Connect: {attribution}",
+                )
+            guest = self._guest(values)
+            self.guests[state] = guest
+            self.backends[state] = values["--hypervisor"]
+            assert values["--entrypoint"] == "/bin/sh" and workload[0] == "-c"
+            script = workload[1]
+            stdout = self._probe(script, guest)
+            label = _probe_label(script)
+            held = script == microvm_tests.snapshot_probe_script(label, hold=True)
+            if not held:
+                assert script == microvm_tests.snapshot_probe_script(label)
+            # A held workload keeps the lock until its share releases it, but
+            # for the first one's that ends at once.
+            if held and not (label == "hold" and "holder-ends-early" in self.faults):
+                share = self._share_path(values)
+                assert share is not None
+                release = share / microvm_tests.SNAPSHOT_RELEASE
+                deadline = time.monotonic() + float(values["--timeout"])
+                while not release.exists():
+                    if time.monotonic() >= deadline:
+                        return self._error("exited", "the workload timed out")
+                    time.sleep(0.01)
+        finally:
+            if locked:
+                self.lock.release()
+        if not one_off:
+            share = self._share_path(values)
+            if share is not None:
+                self.shares[state] = share
+            self._launch(state)
+        return 0, stdout, b""
+
+    def _guest(self, values: dict[str, str]) -> dict[str, str]:
+        """Returns what the guest of a restore of ``values`` keeps."""
+        gpt = values.get("--layer-format") == "gpt"
+        ram = values.get("--upper") == "ram" or "upper-in-ram" in self.faults
+        return {
+            "machine": (
+                "0" * 32 if "shared-machine-id" in self.faults else uuid.uuid4().hex
+            ),
+            "host": (
+                "nvx-sandbox"
+                if "ignores-hostname" in self.faults
+                else values.get("--hostname", "nvx-sandbox")
+            ),
+            "id": values.get("--workload-user", "65534:65534"),
+            "lower": (
+                "/run/nvx/layers/p2"
+                if gpt and "gpt-root-is-distro" not in self.faults
+                else "/run/nvx/layers/distro"
+            ),
+            "upper": ("/run/nvx/tmpfs/upper" if ram else "/run/nvx/scratch/upper"),
+            "devices": "vda,vdb",
+            "net": "eth0,lo" if "has-nic" in self.faults else "lo",
+            "release": "ubuntu",
+            "share": self._share(values),
+        }
+
+    @staticmethod
+    def _share_path(values: dict[str, str]) -> Path | None:
+        """Returns the host directory of the share of a restore of
+        ``values``, if it has one."""
+        if "--mount" not in values:
+            return None
+        target, path, mode = values["--mount"].rsplit(",", 2)
+        assert (target, mode) == (microvm_tests.SNAPSHOT_SHARE_TARGET, "ro")
+        return Path(path)
+
+    def _share(self, values: dict[str, str]) -> str:
+        """Returns the marker of the share of a restore of ``values``, or
+        none."""
+        path = self._share_path(values)
+        if path is None:
+            return "none"
+        if "shares-one-export" in self.faults:
+            path = path.with_name("hold-share")
+        return (path / "marker").read_text(encoding="ascii")
+
+    def _probe(self, script: str, guest: dict[str, str]) -> bytes:
+        """Returns what the snapshot probe ``script`` prints in ``guest``."""
+        label = _probe_label(script)
+        wall = self.booted if "stale-clock" in self.faults else time.time()
+        reused = "reused-entropy" in self.faults
+        fields = {
+            "label": label,
+            "wall": f"{wall:.9f}",
+            "uptime": (
+                "0.01"
+                if "uptime-restarts" in self.faults
+                else f"{wall - self.booted:.2f}"
+            ),
+            "uuid": "1" * 8 + "-1111-1111-1111-" + "1" * 12
+            if reused
+            else str(uuid.uuid4()),
+            "rng": "ab" * 32 if reused else os.urandom(32).hex(),
+            "temp": f"tmp.{os.urandom(5).hex()}",
+            **guest,
+        }
+        output = " ".join(f"{key}={value}" for key, value in fields.items())
+        return f"NVX-SNAPSHOT-PROBE {output}\n".encode()
+
+    def _spawn(self) -> int:
+        """Returns the process ID of a new running VM."""
+        with self.records:
+            pid = self.next_pid
+            self.next_pid += 1
+            self.running[pid] = True
+            return pid
+
+    def _launch(self, state: Path) -> None:
+        pid = self._spawn()
+        with self.records:
+            self.newest = state
+        capability = os.urandom(32)
+        (state / "control.capability").write_bytes(capability)
+        (state / "runtime.json").write_text(
+            json.dumps(
+                {
+                    "capability": list(capability),
+                    "vmDir": str(state.resolve()),
+                    "process": {"pid": pid, "startTime": pid * 7, "boot": "b" * 32},
+                    "endpoint": str(state / "control.sock"),
+                    "runtime": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _pid(self, state: Path) -> int | None:
+        path = state / "runtime.json"
+        if not path.is_file():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))["process"]["pid"]
+
+    def _exec(
+        self, state: Path, values: dict[str, str], workload: list[str]
+    ) -> _CliResult:
+        pid = self._pid(state)
+        if pid is None or not self.running[pid]:
+            return self._error("sandbox-not-running", "sandbox is not running")
+        # Without uppers of their own, the sandboxes' /tmp is the first's.
+        upper = (
+            next(iter(self.uppers.values()))
+            if "shares-one-upper" in self.faults and self.uppers
+            else self.uppers.setdefault(state, set())
+        )
+        if values["--entrypoint"] == "/bin/touch":
+            upper.add(Path(workload[0]).name)
+            return 0, b"", b""
+        if workload == ["-c", microvm_tests.SNAPSHOT_VIEW_SCRIPT]:
+            # Rebound shares all show the newest restore's.
+            share = (
+                self.shares[self.newest]
+                if "rebinds-shares" in self.faults and self.newest is not None
+                else self.shares[state]
+            )
+            marker = (share / "marker").read_text(encoding="ascii")
+            files = sorted(upper) or ["nvx-upper-*"]
+            lines = [f"share={marker}", *(f"file={name}" for name in files)]
+            return 0, "".join(f"{line}\n" for line in lines).encode(), b""
+        guest = dict(self.guests[state])
+        if "exec-sees-another-root" in self.faults:
+            guest["upper"] = "/run/nvx/other/upper"
+        assert values["--entrypoint"] == "/bin/sh" and workload[0] == "-c"
+        return 0, self._probe(workload[1], guest), b""
+
+    def _stop(self, state: Path, _: dict[str, str], __: list[str]) -> _CliResult:
+        pid = self._pid(state)
+        if pid is None or not self.running[pid]:
+            return self._error("sandbox-not-running", "sandbox is not running")
+        self.terminate(pid)
+        for name in ("runtime.json", "control.capability"):
+            (state / name).unlink()
+        outcome = (
+            {"operation": "restore", "category": "guest-exit", "status_code": 1}
+            if "stop-reports-failure" in self.faults
+            else microvm_tests.RESTORED_SUCCESS
+        )
+        (state / "outcome.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "instance_id": "33" * 16,
+                    "backend": self.backends[state],
+                    "outcome": outcome,
+                    "network_policy": {
+                        "status": "not-requested",
+                        "status_code": 0,
+                        "mode": "none",
+                        "allow_rule_count": 0,
+                        "deny_rule_count": 0,
+                        "host_loopback": "none",
+                    },
+                    "teardown": dict.fromkeys(
+                        microvm_tests.OUTCOME_TEARDOWN_FIELDS, True
+                    ),
+                }
+            ),
+            encoding="utf-8",
+        )
+        return 0, b"", b""
+
+    def _deprovision(
+        self, state: Path, values: dict[str, str], _: list[str]
+    ) -> _CliResult:
+        pid = self._pid(state)
+        if pid is not None and self.running[pid]:
+            return self._error(
+                "sandbox-running", "sandbox must be stopped before deprovision"
+            )
+        # Deprovision removes a restore's view under the snapshot's lock.
+        if (state / "openvmm").is_dir():
+            if not self.lock.acquire(timeout=float(values["--timeout"])):
+                return self._error("sandbox-busy", "the snapshot's lock is busy")
+            self.lock.release()
+        shutil.rmtree(state)
+        return 0, b"", b""
+
+    def processes(self, _: str) -> tuple[int, ...]:
+        with self.records:
+            return tuple(sorted(pid for pid, up in self.running.items() if up))
+
+    def terminate(self, pid: int) -> None:
+        with self.records:
+            if pid not in self.unkillable:
+                self.running[pid] = False
+
+    def kill(self, runtime: dict[str, Any], _timeout: float, _marker: str) -> None:
+        pid = runtime["process"]["pid"]
+        self.killed.append(pid)
+        self.terminate(pid)
+        if self.running[pid]:
+            raise RuntimeError(f"OpenVMM process {pid} survived its kill")
+
+
+class PublicSnapshotTests(unittest.TestCase):
+    """The public snapshot scenarios, snapshot-core and snapshot-tiers, with
+    a fake of the CLI and of the guests of its restores."""
+
+    def _run(
+        self, root: Path, fake: _FakeSnapshotCli, scenario: str = "snapshot-core"
+    ) -> tuple[Path, MagicMock]:
+        distro = root / "ubuntu-distro.erofs"
+        distro.write_bytes(b"distro")
+        template = root / "ubuntu-smoke-scratch.ext4"
+        template.write_bytes(b"\x01" * (_SNAPSHOT_SCRATCH_MIB << 20))
+        artifacts = managed_exec_tests.WorkloadArtifacts(
+            distro, "12345678-1234-1234-1234-123456789abc", template
+        )
+        output_dir = root / "results"
+        mkdtemp = tempfile.mkdtemp
+
+        def fixture(prefix: str) -> str:
+            return mkdtemp(prefix=prefix, dir=root)
+
+        constants = {
+            "SNAPSHOT_CORE_BUSY_TIMEOUT_SECONDS": 0.05,
+            "SNAPSHOT_CORE_EXCLUSION_SECONDS": 0.2,
+            "SNAPSHOT_CORE_DOWNTIME_MARGIN_SECONDS": 0.1,
+            "SNAPSHOT_CLOCK_TOLERANCE_SECONDS": 0.1,
+            "GPT_LAYER_MIN_BYTES": 1 << 20,
+        }
+        with ExitStack() as stack:
+            for name, value in constants.items():
+                stack.enter_context(patch.object(microvm_tests, name, value))
+            stack.enter_context(
+                patch.object(
+                    microvm_tests, "load_workload_artifacts", return_value=artifacts
+                )
+            )
+            stack.enter_context(
+                patch.object(microvm_tests.tempfile, "mkdtemp", side_effect=fixture)
+            )
+            stack.enter_context(
+                patch.object(microvm_tests.subprocess, "run", side_effect=fake)
+            )
+            stack.enter_context(
+                patch.object(nvx_cli, "require_binary", return_value=_FAKE_NVX)
+            )
+            for module in (microvm_tests, sandbox_lifecycle_tests):
+                stack.enter_context(
+                    patch.object(
+                        module, "openvmm_processes", side_effect=fake.processes
+                    )
+                )
+                stack.enter_context(
+                    patch.object(
+                        module, "terminate_process", side_effect=fake.terminate
+                    )
+                )
+            stack.enter_context(
+                patch.object(microvm_tests, "kill_openvmm", side_effect=fake.kill)
+            )
+            guest = stack.enter_context(patch.object(microvm_tests, "run_guest_script"))
+            if scenario == "snapshot-core":
+                microvm_tests.run_snapshot_core("kvm", timeout=2, output_dir=output_dir)
+            else:
+                microvm_tests.run_snapshot_tiers(
+                    Path("openvmm"),
+                    Path("vmlinux"),
+                    Path("initramfs.cpio.gz"),
+                    "kvm",
+                    timeout=2,
+                    output_dir=output_dir,
+                )
+        return output_dir, guest
+
+    @staticmethod
+    def _option(arguments: list[str], name: str) -> str | None:
+        return arguments[arguments.index(name) + 1] if name in arguments else None
+
+    def test_snapshot_core_captures_and_restores_one_snapshot_again_and_again(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            journal = root / "pids.jsonl"
+            fake = _FakeSnapshotCli()
+            with patch.dict(
+                os.environ, {"NVX_ADVERSARIAL_OPENVMM_PID_JOURNAL": str(journal)}
+            ):
+                output_dir, guest = self._run(root, fake)
+            recorded = [
+                json.loads(line)["pid"]
+                for line in journal.read_text(encoding="utf-8").splitlines()
+            ]
+            evidence = {path.name for path in output_dir.iterdir()}
+            fixtures = list(root.glob("nvx-snapshot-core-*"))
+
+        self.assertEqual(fixtures, [])
+        self.assertFalse(any(fake.running.values()))
+        guest.assert_not_called()
+        # The capture, two one-off restores, the managed restore that refuses
+        # the short scratch before it provisions anything, the one-off restore
+        # over the zeroed scratch, then three managed restores at once and a
+        # one-off one that cannot wait for the lock, two execs in each managed
+        # one, and its stop and its deprovision.
+        labels = [arguments[1] for arguments in fake.commands]
+        self.assertEqual(
+            labels[:5],
+            [
+                "capture",
+                "--restore-snapshot",
+                "--restore-snapshot",
+                "restore",
+                "--restore-snapshot",
+            ],
+        )
+        self.assertEqual(
+            sorted(labels[5:9]),
+            ["--restore-snapshot", "restore", "restore", "restore"],
+        )
+        self.assertEqual(labels[9:], ["exec"] * 6 + ["stop", "deprovision"] * 3)
+        short = fake.commands[3]
+        self.assertEqual(
+            Path(str(self._option(short, "--state-dir"))).name, "short-scratch"
+        )
+        # The three managed restores at once each take a share of their own,
+        # and the last a scratch upper.
+        managed = [
+            arguments
+            for arguments in fake.commands
+            if arguments[:2] == ["snapshot", "restore"] and "--mount" in arguments
+        ]
+        self.assertEqual(
+            sorted(
+                (
+                    self._option(arguments, "--hostname"),
+                    Path(str(self._option(arguments, "--mount")).split(",")[1]).name,
+                    self._option(arguments, "--upper"),
+                )
+                for arguments in managed
+            ),
+            [
+                ("hold", "hold-share", "ram"),
+                ("wait-one", "wait-one-share", "ram"),
+                ("wait-two", "wait-two-share", None),
+            ],
+        )
+        runs = [arguments for arguments in fake.commands if arguments[0] == "run"]
+        repeat_ram, repeat_scratch, zeroed = runs[:3]
+        self.assertEqual(
+            [
+                self._option(repeat_ram, name)
+                for name in ("--upper", "--hostname", "--workload-user")
+            ],
+            ["ram", "core-one", "65534:65534"],
+        )
+        self.assertIsNone(self._option(repeat_ram, "--scratch"))
+        self.assertEqual(
+            [
+                self._option(repeat_scratch, name)
+                for name in ("--upper", "--hostname", "--workload-user")
+            ],
+            [None, "core-two", "1:1"],
+        )
+        # Each scratch upper's image is a new copy of the template.
+        scratches = [
+            self._option(arguments, "--scratch")
+            for arguments in (repeat_scratch, short, zeroed)
+        ]
+        self.assertEqual(len(set(scratches)), 3)
+        busy = next(arguments for arguments in runs[3:])
+        self.assertEqual(self._option(busy, "--timeout"), "0.05")
+        # The VM of the restore over the zeroed scratch image, 7000, exited
+        # by itself, and only the managed restores record theirs.
+        self.assertEqual(sorted(recorded), [7001, 7002, 7003])
+        names = {
+            "capture",
+            "repeat-ram",
+            "repeat-scratch",
+            "short-scratch",
+            "zeroed-scratch",
+            "busy",
+            "checks.json",
+        }
+        for label in ("hold", "wait-one", "wait-two"):
+            names |= {
+                label,
+                f"{label}-write",
+                f"{label}-view",
+                f"{label}-stop",
+                f"{label}-deprovision",
+                f"{label}-outcome.json",
+            }
+        self.assertEqual(
+            evidence,
+            {
+                f"snapshot-core-{name}"
+                if name.endswith(".json")
+                else f"snapshot-core-{name}.log"
+                for name in names
+            },
+        )
+
+    def test_snapshot_core_detects_regressions_of_snapshots_and_their_restores(self):
+        regressions = {
+            "capture-leaves-its-vm": "the capture left its VM's directory",
+            "capture-publishes-more": "the named snapshot holds ['key.bin', 'openvmm'",
+            "stale-clock": "the repeat-ram restore's guest clock reads",
+            "uptime-restarts": "the repeat-ram restore's guest booted at",
+            "ignores-hostname": "reports host=nvx-sandbox, expected core-one",
+            "has-nic": "reports net=eth0,lo, expected lo",
+            "run-keeps-its-sandbox": "the repeat-ram run left its sandbox's state",
+            "restore-changes-snapshot": "the repeat-ram restore changed the named",
+            "leaks-a-link": "or left links to its files",
+            "reused-entropy": "the repeated restores reused a kernel random UUID",
+            "shared-machine-id": "the repeated restores reused a machine ID",
+            # The guest then cannot mount the short scratch image either.
+            "serves-any-scratch": (
+                "short-scratch: nvx snapshot restore returned 1, expected 1 "
+                "with error[unsupported]; stdout=''; stderr='error[exited]"
+            ),
+            # A restore that records its sandbox before it refuses the scratch
+            # image leaves a sandbox that every start refuses.
+            "provisions-before-refusing": (
+                "the short-scratch restore left ['config.json', 'sandbox.lock'] in "
+                "its sandbox's state"
+            ),
+            "launches-before-refusing": (
+                "the short-scratch restore left ['config.json', 'openvmm.log', "
+                "'outcome.json', 'sandbox.lock'] in its sandbox's state"
+            ),
+            "mounts-zeroed-scratch": (
+                "zeroed-scratch: nvx run --restore-snapshot returned 0, expected 1 "
+                "with error[exited]"
+            ),
+            # A guest that ends its VM with the generic status, or a CLI that
+            # attributes the failure to another cause.
+            "unclassified-guest-failure": (
+                "zeroed-scratch: nvx run --restore-snapshot returned 1, expected 1 "
+                "with error[exited]; stdout=''; stderr='error[exited]: OpenVMM exited "
+                "during startup: guest-exit status 125"
+            ),
+            "misattributed-guest-failure": (
+                "the zeroed-scratch restore does not attribute its unusable root to the "
+                "request: 'OpenVMM exited during startup: guest-exit status 54; restore "
+                "failed during Connect: Io, attributed to the host'"
+            ),
+            "unserialized-restores": (
+                "busy: nvx run --restore-snapshot returned 0, expected 1 "
+                "with error[sandbox-busy]"
+            ),
+            "waiters-skip-the-lock": (
+                "restore linked its view of the snapshot while the hold restore "
+                "held the snapshot's lock"
+            ),
+            # The first restore's workload does not wait for the scenario.
+            "holder-ends-early": (
+                "the hold restore ended before the scenario released it"
+            ),
+            "waiters-share-the-lock": (
+                "restore linked its view of the snapshot while the wait-"
+            ),
+            # The next restore cannot have the lock.
+            "failure-keeps-the-lock": (
+                "hold: nvx snapshot restore returned 1, expected 0"
+            ),
+            "shares-one-export": "the wait-one restore's guest reports share=hold",
+            "rebinds-shares": "the hold sandbox reads the share markers ['wait-",
+            "shares-one-upper": (
+                "the hold sandbox finds ['nvx-upper-hold', 'nvx-upper-wait-one', "
+                "'nvx-upper-wait-two']"
+            ),
+            "stop-reports-failure": "the hold sandbox reported the outcome",
+        }
+        for fault, message in regressions.items():
+            with (
+                self.subTest(fault=fault),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary)
+                fake = _FakeSnapshotCli(fault)
+                with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                    self._run(root, fake)
+                # Cleanup stops and deprovisions every restored sandbox, and
+                # removes the fixture.
+                self.assertFalse(any(fake.running.values()))
+                self.assertEqual(list(root.glob("nvx-snapshot-core-*")), [])
+                self.assertTrue(
+                    (root / "results" / "snapshot-core-checks.json").is_file()
+                )
+
+    def test_snapshot_core_ends_the_vm_of_a_failed_capture_through_its_journal(
+        self,
+    ):
+        # Cleanup ends the VM that the capture's launch journal names, as it
+        # ends a sandbox's, and removes the fixture once that VM has exited.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fake = _FakeSnapshotCli("capture-vm-runs")
+            with self.assertRaisesRegex(RuntimeError, "capture: nvx snapshot"):
+                self._run(root, fake)
+            self.assertEqual(fake.killed, [7000])
+            self.assertFalse(any(fake.running.values()))
+            self.assertEqual(list(root.glob("nvx-snapshot-core-*")), [])
+
+    def test_snapshot_core_keeps_its_fixture_while_a_vm_may_survive(self):
+        # Cleanup cannot end the VM of a failed capture, so the fixture, whose
+        # store holds what recovers that VM, stays for recovery.
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fake = _FakeSnapshotCli("capture-vm-survives")
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"OpenVMM process 7000 survived its kill.*"
+                r"fixture preserved for recovery",
+            ):
+                self._run(root, fake)
+            fixtures = list(root.glob("nvx-snapshot-core-*"))
+            self.assertEqual(len(fixtures), 1)
+            self.assertTrue((fixtures[0] / "sandboxes").is_dir())
+            self.assertTrue((fixtures[0] / "store" / "capture").is_dir())
+
+    def test_snapshot_tiers_restores_each_image_format_over_each_upper(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            journal = root / "pids.jsonl"
+            fake = _FakeSnapshotCli()
+            with patch.dict(
+                os.environ, {"NVX_ADVERSARIAL_OPENVMM_PID_JOURNAL": str(journal)}
+            ):
+                output_dir, guest = self._run(root, fake, "snapshot-tiers")
+            recorded = journal.read_text(encoding="utf-8").splitlines()
+            fixtures = list(root.glob("nvx-snapshot-tiers-*"))
+            checks = json.loads(
+                (output_dir / "snapshot-tiers-checks.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(fixtures, [])
+        self.assertFalse(any(fake.running.values()))
+        self.assertEqual(len(recorded), 4)
+        # A guest of the control initramfs writes the GPT disk from the EROFS
+        # layer.
+        guest.assert_called_once()
+        self.assertEqual(
+            guest.call_args.args[1:],
+            (microvm_tests.GPT_LAYER_SCRIPT, microvm_tests.GPT_LAYER_READY_MARKER),
+        )
+        self.assertEqual(
+            [record["operation"] for record in checks],
+            [
+                "capture",
+                *(
+                    f"{image}-{upper}{step}"
+                    for image in ("erofs", "gpt")
+                    for upper in ("scratch", "ram")
+                    for step in ("", "-exec", "-stop", "-deprovision")
+                ),
+            ],
+        )
+        restores = [
+            arguments
+            for arguments in fake.commands
+            if arguments[:2] == ["snapshot", "restore"]
+        ]
+        self.assertEqual(
+            [
+                (
+                    self._option(arguments, "--layer-format"),
+                    self._option(arguments, "--upper"),
+                    self._option(arguments, "--scratch") is not None,
+                )
+                for arguments in restores
+            ],
+            [
+                (None, None, True),
+                (None, "ram", False),
+                ("gpt", None, True),
+                ("gpt", "ram", False),
+            ],
+        )
+
+    def test_snapshot_tiers_detects_regressions_of_the_restored_roots(self):
+        regressions = {
+            "gpt-root-is-distro": (
+                "the gpt-scratch restore's guest reports lower=/run/nvx/layers/"
+                "distro, expected /run/nvx/layers/p2"
+            ),
+            "upper-in-ram": (
+                "the erofs-scratch restore's guest reports upper=/run/nvx/tmpfs/"
+                "upper, expected /run/nvx/scratch/upper"
+            ),
+            "exec-sees-another-root": (
+                "an exec in the erofs-scratch sandbox reports "
+                "upper=/run/nvx/other/upper"
+            ),
+        }
+        for fault, message in regressions.items():
+            with (
+                self.subTest(fault=fault),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary)
+                fake = _FakeSnapshotCli(fault)
+                with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                    self._run(root, fake, "snapshot-tiers")
+                self.assertFalse(any(fake.running.values()))
+                self.assertEqual(list(root.glob("nvx-snapshot-tiers-*")), [])
+
+    def test_snapshot_probes_report_before_they_hold_and_take_plain_labels(self):
+        hold_loop = "while [ ! -e /data/release ]; do\n    sleep 0.1\ndone\n"
+        for hold in (False, True):
+            with self.subTest(hold=hold):
+                script = microvm_tests.snapshot_probe_script("hold", hold=hold)
+                self.assertTrue(script.startswith("set -eu\n"))
+                self.assertIn("report label hold\n", script)
+                self.assertIn("if [ -r /data/marker ]; then\n", script)
+                # A held probe waits for the host after its report.
                 self.assertEqual(
-                    (result.returncode, result.stdout), expected, result.stderr
+                    script.endswith(f"printf '%s\\n' \"$line\"\n{hold_loop}"), hold
                 )
-                self.assertFalse(Path(fill).exists())
+                self.assertEqual(hold_loop in script, hold)
+        for label in ("", "Hold", "wait one", "-hold", 'a"b'):
+            with (
+                self.subTest(label=label),
+                self.assertRaisesRegex(ValueError, "invalid snapshot probe label"),
+            ):
+                microvm_tests.snapshot_probe_script(label)
+
+    def test_snapshot_probe_reports_each_field_once_in_a_linux_shell(self):
+        if sys.platform != "linux":
+            self.skipTest("the probe reads Linux's /proc and /sys")
+        result = subprocess.run(
+            ["sh", "-c", microvm_tests.snapshot_probe_script("host")],
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        report = microvm_tests.snapshot_probe_report(result.stdout, "host")
+        self.assertEqual(report["id"], f"{os.getuid()}:{os.getgid()}")
+        self.assertEqual(report["host"], socket.gethostname())
+        self.assertIn("lo", report["net"].split(","))
+        self.assertRegex(report["rng"], r"^[0-9a-f]{64}$")
+        uuid.UUID(report["uuid"])
+        self.assertLessEqual(abs(float(report["wall"]) - time.time()), 30)
+
+    def test_snapshot_probe_reports_are_one_well_formed_line_by_label(self):
+        fields = " ".join(
+            f"{key}={'hold' if key == 'label' else 'x'}"
+            for key in sorted(microvm_tests.SNAPSHOT_PROBE_FIELDS)
+        )
+        report = f"NVX-SNAPSHOT-PROBE {fields}"
+        other = report.replace("label=hold", "label=wait-one")
+        output = f"noise\r\n{report}\r\n{other}\n".encode()
+        self.assertEqual(
+            microvm_tests.snapshot_probe_report(output, "hold")["label"], "hold"
+        )
+        for broken, message in (
+            (b"", "printed 0 reports, not 1"),
+            (f"{report}\n{report}\n".encode(), "printed 2 reports, not 1"),
+            (f"{report} uptime=1\n".encode(), "malformed report"),
+            (report.replace(" temp=x", "").encode(), "malformed report"),
+            (f"{report} extra\n".encode(), "malformed report"),
+        ):
+            with (
+                self.subTest(message=message),
+                self.assertRaisesRegex(RuntimeError, message),
+            ):
+                microvm_tests.snapshot_probe_report(broken, "hold")
 
 
 class GuestIdentityScriptTests(unittest.TestCase):
@@ -3890,7 +5462,7 @@ class FilesystemPolicyScenarioTests(unittest.TestCase):
 
 
 class FilesystemCommaPathsScenarioTests(unittest.TestCase):
-    """The filesystem-comma-paths scenario with `nvx-rs run` and the guest
+    """The filesystem-comma-paths scenario with `nvx run` and the guest
     simulated."""
 
     @staticmethod
@@ -3924,7 +5496,7 @@ class FilesystemCommaPathsScenarioTests(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as temporary,
             patch.object(microvm_tests, "run_guest_script", side_effect=guest),
-            patch.object(nvx_rs, "require_binary", return_value=_FAKE_NVX_RS),
+            patch.object(nvx_cli, "require_binary", return_value=_FAKE_NVX),
         ):
             microvm_tests.run_filesystem_comma_paths(
                 "kvm", memory_mib=128, timeout=1.0, output_dir=Path(temporary)
@@ -3956,7 +5528,11 @@ class FilesystemCommaPathsScenarioTests(unittest.TestCase):
                 self.assertEqual((host.parent.name, host.name), (parent, name))
                 self.assertEqual(Path(deny), host / "secret")
                 self.assertIn(f"{target}:{mode}:{seed}", script)
-            self.assertIn(f"\naggregate={int(len(shares) > 1)}\n", script)
+            export_mode = "rw" if any(share[3] == "rw" for share in shares) else "ro"
+            self.assertIn("\naggregate=/run/nvx/hostfs/root\n", script)
+            self.assertIn(f"\nexport_mode={export_mode}\n", script)
+            self.assertIn('mount -o remount,rw "$aggregate"', script)
+            self.assertIn('mount -o remount,bind,rw "$target"', script)
             self.assertNotIn("@", script)
 
     def test_scenario_rejects_a_write_to_the_read_only_directory(self):
@@ -4056,6 +5632,96 @@ class _EphemeralPortSockets:
         return endpoint
 
 
+class _RecordedSockets:
+    """Create real sockets, through ``socket_type``, that record each bind."""
+
+    def __init__(self) -> None:
+        self.bound: list[tuple[socket.socket, Any]] = []
+        bound = self.bound
+
+        class Recorded(socket.socket):
+            def bind(self, address: Any, /) -> None:
+                super().bind(address)
+                bound.append((self, address))
+
+        self.socket_type = Recorded
+
+
+class _ByteChannelGuest:
+    """An OpenVMM whose guest ends lifecycle.sh: once it gets its script, it
+    writes the byte channel's bytes, which OpenVMM relays to its stderr, and
+    prints the marker on the boot console, but stderr delivers only the first
+    ``split`` bytes before the marker. In CI run 41973357177, it delivered 5
+    (#1290).
+
+    Its stderr shares the console stream, as InteractiveProcess's does by
+    default, unless ``separate_stderr`` gives it a pipe of its own.
+    """
+
+    containment = None
+
+    def __init__(
+        self,
+        split: int,
+        *_args: object,
+        separate_stderr: bool = False,
+        **_kwargs: object,
+    ) -> None:
+        self.process = _ExitingProcess()
+        self._split = split
+        self._separate_stderr = separate_stderr
+        self._stderr: benchmark.ChunkSink | None = None
+        self._stderr_ready = threading.Event()
+        self._typed = threading.Event()
+
+    def read_stderr(self, chunks: benchmark.ChunkSink) -> None:
+        self._stderr = chunks
+        self._stderr_ready.set()
+
+    def read_output(self, chunks: benchmark.ChunkSink) -> None:
+        stderr = chunks
+        if self._separate_stderr:
+            self._stderr_ready.wait(5)
+            assert self._stderr is not None
+            stderr = self._stderr
+        chunks.put(b"NVX-GUEST-BOOT-OK: alpine\r\n")
+        self._typed.wait(5)
+        written = microvm_tests.LIFECYCLE_BYTE_CHANNEL_OUTPUT
+        for sink, chunk in (
+            (chunks, b"NVX-GUEST-SCRIPT-START\r\n"),
+            (stderr, written[: self._split]),
+            (chunks, microvm_tests.LIFECYCLE_COMPLETION_MARKER + b"\r\n"),
+            (stderr, written[self._split :]),
+        ):
+            if chunk:
+                sink.put(chunk)
+        self.process.exited = True
+        if stderr is not chunks:
+            stderr.put(None)
+        chunks.put(None)
+
+    def write_input(self, _data: bytes) -> None:
+        self._typed.set()
+
+    def close(self) -> None:
+        pass
+
+
+def _lifecycle_run(
+    text: str, stderr: bytes = microvm_tests.LIFECYCLE_BYTE_CHANNEL_OUTPUT
+) -> Callable[..., dict[str, str]]:
+    """Return a fake of run_guest_script for lifecycle.sh, whose console
+    printed ``text`` while OpenVMM wrote ``stderr``."""
+
+    def run(
+        *_args: object, on_stderr: Callable[[bytes], None], **_kwargs: object
+    ) -> dict[str, str]:
+        on_stderr(stderr)
+        return {"text": text, "output": "NVX-LIFECYCLE-OK\n"}
+
+    return run
+
+
 class MicrovmTests(unittest.TestCase):
     @staticmethod
     def _managed_report(backend: str = "kvm") -> dict[str, object]:
@@ -4088,7 +5754,7 @@ class MicrovmTests(unittest.TestCase):
         report: dict[str, object] | None = None,
         rejected: int = 1,
     ) -> list[tuple[list[str], dict[str, str], object]]:
-        """Runs the scenario with a stand-in for the nvx-rs test, which leaves
+        """Runs the scenario with a stand-in for the nvx test, which leaves
         `console`, `report`, and `returncode` as the real one would."""
         runs: list[tuple[list[str], dict[str, str], object]] = []
 
@@ -4128,8 +5794,9 @@ class MicrovmTests(unittest.TestCase):
             )
         return runs
 
-    def test_managed_lifecycle_runs_the_nvx_rs_test_and_checks_what_it_leaves(self):
-        # nvx-rs/tests/managed_lifecycle.rs drives the control session; the
+    def test_managed_lifecycle_runs_the_nvx_test_and_checks_what_it_leaves(self):
+        # The unit test of nvx's host control session in
+        # src/host/session/tests/managed_lifecycle.rs drives the session; the
         # scenario hands it OpenVMM's command, then checks the outcome report
         # and the guest console.
         with tempfile.TemporaryDirectory() as temporary:
@@ -4158,13 +5825,17 @@ class MicrovmTests(unittest.TestCase):
                 "cargo",
                 "test",
                 "--manifest-path",
-                os.fspath(BuildConstants.REPO_ROOT / "nvx-rs" / "Cargo.toml"),
+                os.fspath(BuildConstants.REPO_ROOT / "nvx" / "Cargo.toml"),
                 "--locked",
-                "--test",
-                "managed_lifecycle",
+                "--features",
+                "cli",
+                "--lib",
                 "--",
                 "--ignored",
                 "--nocapture",
+                "--exact",
+                "host::session::tests::managed_lifecycle::"
+                "a_managed_guest_runs_request_scoped_workloads_until_it_stops",
             ],
         )
         # The repository root selects the pinned Rust release.
@@ -4176,19 +5847,24 @@ class MicrovmTests(unittest.TestCase):
             os.fspath(output_dir.resolve()),
         )
         openvmm = json.loads(environment["NVX_MANAGED_LIFECYCLE_COMMAND"])
-        # Cargo runs the test in the nvx-rs directory, so every path is absolute.
+        # Cargo runs the test in the nvx directory, so every path is absolute.
         for option in ("--kernel", "--initrd", "--microvm-report"):
             self.assertTrue(Path(openvmm[openvmm.index(option) + 1]).is_absolute())
         self.assertTrue(Path(openvmm[0]).is_absolute())
-        # The microVM console listens on TCP, at the address that the test
-        # copies it from.
+        # The microVM console listens on a Unix socket beside the control
+        # endpoint, or a named pipe of its own, never on TCP, which guests
+        # could reach through host loopback (#551), at the endpoint that the
+        # test copies it from.
+        console = environment["NVX_MANAGED_LIFECYCLE_CONSOLE"]
         self.assertEqual(
-            openvmm[openvmm.index("--virtio-console") + 1],
-            f"listen=tcp:{environment['NVX_MANAGED_LIFECYCLE_CONSOLE']}",
+            openvmm[openvmm.index("--virtio-console") + 1], f"listen={console}"
         )
-        self.assertRegex(
-            environment["NVX_MANAGED_LIFECYCLE_CONSOLE"], r"\A127\.0\.0\.1:[0-9]+\Z"
-        )
+        if os.name == "nt":
+            self.assertRegex(console, r"\A//\./pipe/openvmm-microvm-[0-9a-f]{32}\Z")
+        else:
+            report = Path(openvmm[openvmm.index("--microvm-report") + 1])
+            self.assertEqual(Path(console), report.parent / "console.sock")
+        self.assertNotEqual(console, environment["NVX_MANAGED_LIFECYCLE_ENDPOINT"])
         self.assertEqual(
             openvmm[openvmm.index("--microvm-control-console") + 1],
             f"listen={environment['NVX_MANAGED_LIFECYCLE_ENDPOINT']}",
@@ -4198,12 +5874,18 @@ class MicrovmTests(unittest.TestCase):
             ("--microvm-lifecycle", "managed"),
         ):
             self.assertEqual(openvmm[openvmm.index(option) + 1], value)
+        # The guest's init takes the lifecycle and the identity from the CLI's
+        # tokens, not from those that OpenVMM's options append.
+        self.assertEqual(
+            openvmm[openvmm.index("--cmdline") + 1].split()[-2:],
+            ["nvx_mode=managed", "nvx_identity=65534:65534"],
+        )
         self.assertIn("--microvm-control-auth-stdin", openvmm)
         self.assertEqual(preserved, self._managed_report())
 
     def test_managed_lifecycle_hands_the_test_an_absolute_pid_journal(self):
-        # The nvx-rs test records OpenVMM in an adversarial campaign's journal
-        # from the nvx-rs directory, so a relative journal resolves here.
+        # The nvx test records OpenVMM in an adversarial campaign's journal
+        # from the nvx directory, so a relative journal resolves here.
         variable = "NVX_ADVERSARIAL_OPENVMM_PID_JOURNAL"
         relative = os.path.join("journal", "openvmm-pids.jsonl")
         for value, expected in (
@@ -4229,8 +5911,9 @@ class MicrovmTests(unittest.TestCase):
             patch.object(microvm_tests.subprocess, "Popen") as popen,
             self.assertRaisesRegex(
                 common.ScriptError,
-                "runs the nvx-rs test managed_lifecycle with Cargo, which is not "
-                "on PATH",
+                "runs the nvx test host::session::tests::managed_lifecycle::"
+                "a_managed_guest_runs_request_scoped_workloads_until_it_stops with "
+                "Cargo, which is not on PATH",
             ),
         ):
             microvm_tests.run_managed_lifecycle(
@@ -4292,8 +5975,9 @@ class MicrovmTests(unittest.TestCase):
             (
                 {"returncode": 101},
                 RuntimeError,
-                "the managed lifecycle test managed_lifecycle failed with exit "
-                "status 101",
+                "the managed lifecycle test host::session::tests::managed_lifecycle::"
+                "a_managed_guest_runs_request_scoped_workloads_until_it_stops failed "
+                "with exit status 101",
             ),
             # The guest's own explanation comes before the test's failure.
             (
@@ -4366,7 +6050,7 @@ class MicrovmTests(unittest.TestCase):
         )
         self.assertEqual(
             [endpoint.bind.call_args.args[0] for endpoint in tcp_sockets],
-            [("0.0.0.0", port) for port in candidates],
+            [("127.0.0.1", port) for port in candidates],
         )
         self.assertIs(tcp_listener, tcp_sockets[-1])
         self.assertIs(udp_listener, udp_sockets[-1])
@@ -4777,6 +6461,11 @@ class MicrovmTests(unittest.TestCase):
                 patch.object(microvm_tests, "OpenvmmProcess") as process,
                 patch.object(
                     microvm_tests,
+                    "_host_loopback_publication_port",
+                    return_value=50001,
+                ),
+                patch.object(
+                    microvm_tests,
                     "workload_boot_command",
                     side_effect=_fresh_openvmm_command,
                 ),
@@ -4837,6 +6526,11 @@ class MicrovmTests(unittest.TestCase):
                 patch.object(microvm_tests, "OpenvmmProcess") as process,
                 patch.object(
                     microvm_tests,
+                    "_host_loopback_publication_port",
+                    return_value=50001,
+                ),
+                patch.object(
+                    microvm_tests,
                     "workload_boot_command",
                     side_effect=_fresh_openvmm_command,
                 ),
@@ -4865,6 +6559,111 @@ class MicrovmTests(unittest.TestCase):
         port = microvm_tests._private_ingress_port()
         self.assertFalse(microvm_tests._publishes(port, socket.SOCK_STREAM))
         self.assertFalse(microvm_tests._publishes(port, socket.SOCK_DGRAM))
+
+    def test_publication_probe_detects_a_held_ipv6_port(self):
+        holder = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        try:
+            holder.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            holder.bind(("::", 0))
+        except OSError:
+            holder.close()
+            self.skipTest("IPv6 is unavailable")
+        try:
+            port = int(holder.getsockname()[1])
+            self.assertTrue(
+                microvm_tests._publishes(port, socket.SOCK_STREAM, socket.AF_INET6)
+            )
+        finally:
+            holder.close()
+        self.assertFalse(
+            microvm_tests._publishes(port, socket.SOCK_STREAM, socket.AF_INET6)
+        )
+
+    def _serve_connections(
+        self, listener: socket.socket, behaviors: Sequence[tuple[float, bytes]]
+    ) -> None:
+        """Serve the connections to `listener`, one behavior each, in order:
+        hold the connection for the delay, send the bytes, and close it. Each
+        connection waits on its own, so a long delay does not hold up the ones
+        behind it."""
+
+        def hold(connection: socket.socket, delay: float, data: bytes) -> None:
+            with connection:
+                try:
+                    time.sleep(delay)
+                    if data:
+                        connection.sendall(data)
+                except OSError:
+                    pass  # the probe gave up and closed its end
+
+        def serve() -> None:
+            try:
+                for delay, data in behaviors:
+                    connection, _ = listener.accept()
+                    threading.Thread(
+                        target=hold, args=(connection, delay, data), daemon=True
+                    ).start()
+            except OSError:
+                pass  # the test closed the listener
+
+        threading.Thread(target=serve, daemon=True).start()
+
+    def test_refused_connection_probe_accepts_prompt_resets(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            port = int(listener.getsockname()[1])
+            self._serve_connections(listener, [(0, b"")] * 4)
+            microvm_tests._verify_refused_connections(
+                "127.0.0.1", port, 5, attempts=4, reset_seconds=5, late_resets=0
+            )
+
+    def test_refused_connection_probe_tolerates_late_resets_up_to_its_limit(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            port = int(listener.getsockname()[1])
+            # One reset outlasts the bound, as on a runner that stalled.
+            self._serve_connections(listener, [(3, b""), (0, b""), (0, b""), (0, b"")])
+            microvm_tests._verify_refused_connections(
+                "127.0.0.1", port, 5, attempts=4, reset_seconds=1, late_resets=1
+            )
+
+    def test_refused_connection_probe_rejects_resets_that_wait_for_a_wakeup(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            port = int(listener.getsockname()[1])
+            # The first connection resets at once, and those behind it wait.
+            self._serve_connections(listener, [(0, b"")] + [(3, b"")] * 2)
+            with self.assertRaisesRegex(
+                RuntimeError, "did not reset 2 of 3 refused connections"
+            ):
+                microvm_tests._verify_refused_connections(
+                    "127.0.0.1", port, 5, attempts=3, reset_seconds=1, late_resets=1
+                )
+
+    def test_refused_connection_probe_counts_a_reset_during_connect(self):
+        with patch.object(
+            socket, "create_connection", side_effect=ConnectionResetError
+        ) as connect:
+            microvm_tests._verify_refused_connections(
+                "127.0.0.1", 1, 5, attempts=3, late_resets=0
+            )
+        self.assertEqual(connect.call_count, 3)
+
+    def test_refused_connection_probe_rejects_a_refused_connect(self):
+        # The published port is gone, which a reset is not.
+        with patch.object(
+            socket, "create_connection", side_effect=ConnectionRefusedError
+        ):
+            with self.assertRaises(ConnectionRefusedError):
+                microvm_tests._verify_refused_connections("127.0.0.1", 1, 5)
+
+    def test_refused_connection_probe_rejects_a_connection_that_reaches_the_guest(
+        self,
+    ):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            port = int(listener.getsockname()[1])
+            self._serve_connections(listener, [(0, b"NVX-REPLY\n")])
+            with self.assertRaisesRegex(RuntimeError, "reached the guest"):
+                microvm_tests._verify_refused_connections(
+                    "127.0.0.1", port, 5, attempts=1, reset_seconds=5
+                )
 
     def test_host_loopback_udp_probes_reject_failed_sender(self):
         shell = _posix_shell()
@@ -5052,6 +6851,9 @@ class MicrovmTests(unittest.TestCase):
                 .replace(
                     "/tmp/nvx-host-loopback-", f"{root.as_posix()}/nvx-host-loopback-"
                 )
+                # Fixture inputs never change, so repeated polling only adds
+                # process-launch overhead, especially with Git's Windows shell.
+                .replace('[ "$tries" -lt 100 ]', '[ "$tries" -lt 1 ]')
                 # The stubbed servers finish at once; wait for their output
                 # before releasing the guest.
                 .replace("read -r release", "wait; read -r release")
@@ -5109,6 +6911,59 @@ class MicrovmTests(unittest.TestCase):
         self.assertFalse(
             microvm_tests._holds_loopback(socket.AF_INET, socket.SOCK_STREAM, port)
         )
+
+    def test_host_loopback_publication_port_skips_ports_held_on_loopback(self):
+        # Windows lets the probes of every address bind a port that a socket
+        # holds on loopback alone, which _holds_loopback then reports held.
+        # The draw probes ::1 at every candidate, so it needs IPv6 loopback.
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+                probe.bind(("::1", 0))
+        except OSError:
+            self.skipTest("IPv6 loopback is unavailable")
+        for family, address in (
+            (socket.AF_INET, "127.0.0.1"),
+            (socket.AF_INET6, "::1"),
+        ):
+            for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                with (
+                    self.subTest(address=address, kind=kind.name),
+                    socket.socket(family, kind) as held,
+                ):
+                    held.bind((address, 0))
+                    port = int(held.getsockname()[1])
+                    candidates = [port, *microvm_tests._host_loopback_port_candidates()]
+                    with patch.object(
+                        microvm_tests,
+                        "_host_loopback_port_candidates",
+                        return_value=candidates,
+                    ):
+                        drawn = microvm_tests._host_loopback_publication_port()
+                    self.assertNotEqual(drawn, port)
+                    self.assertFalse(
+                        microvm_tests._holds_loopback(
+                            socket.AF_INET, socket.SOCK_STREAM, drawn
+                        )
+                    )
+
+    def test_private_ingress_port_skips_ports_held_on_ipv4_loopback(self):
+        # The scenario reaches the published port at 127.0.0.1, where a socket
+        # on loopback alone would answer instead of OpenVMM's listener.
+        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+            with (
+                self.subTest(kind=kind.name),
+                socket.socket(socket.AF_INET, kind) as held,
+            ):
+                held.bind(("127.0.0.1", 0))
+                port = int(held.getsockname()[1])
+                candidates = [port, *microvm_tests._host_loopback_port_candidates()]
+                with patch.object(
+                    microvm_tests,
+                    "_host_loopback_port_candidates",
+                    return_value=candidates,
+                ):
+                    drawn = microvm_tests._private_ingress_port()
+                self.assertNotEqual(drawn, port)
 
     def test_host_loopback_tcp_exchange_retries_until_the_guest_answers(self):
         listener = socket.create_server(("127.0.0.1", 0))
@@ -5399,6 +7254,80 @@ class MicrovmTests(unittest.TestCase):
             ],
         )
 
+    def test_host_loopback_scenario_serves_on_host_loopback_alone(self):
+        # The guest reaches the host services at its gateway, which maps to
+        # host loopback, so no other host address may reach them (#1663).
+        sockets = _RecordedSockets()
+        general_ports: list[int] = []
+        drawn = iter(range(50001, 50101))
+
+        def publication_port() -> int:
+            # Windows lets the probe bind every address at a port that a
+            # loopback listener holds, such as the general service's.
+            if not general_ports:
+                general = sockets.bound[-1][0]
+                self.assertEqual(general.type, socket.SOCK_STREAM)
+                general_ports.append(int(general.getsockname()[1]))
+                return general_ports[0]
+            return next(drawn)
+
+        def answer_udp_control(
+            command: list[str], script: str, *_args: object, **_kwargs: object
+        ) -> None:
+            if "--host-loopback" in command:
+                return
+            ports = {
+                int(line.split()[5])
+                for line in script.splitlines()
+                if line.strip().startswith("nc -u -w 1")
+            }
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                for port in ports:
+                    sender.sendto(b"NVX-HOST-LOOPBACK-UDP-CONTROL", ("127.0.0.1", port))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with (
+                patch.object(microvm_tests.socket, "socket", sockets.socket_type),
+                patch.object(microvm_tests, "_http_server"),
+                patch.object(microvm_tests, "_udp_echo_server"),
+                patch.object(
+                    microvm_tests, "run_guest_script", side_effect=answer_udp_control
+                ),
+                patch.object(
+                    microvm_tests,
+                    "_host_loopback_publication_port",
+                    side_effect=publication_port,
+                ),
+                patch.object(
+                    microvm_tests, "_bind_host_loopback_udp_echo"
+                ) as bind_udp_echo,
+                patch.object(microvm_tests, "OpenvmmProcess") as process,
+                patch.object(
+                    microvm_tests, "_verify_host_loopback_publication"
+                ) as verify,
+                patch.object(microvm_tests, "run_host_loopback_rejections"),
+            ):
+                bind_udp_echo.return_value.getsockname.return_value = (
+                    "127.0.0.1",
+                    40000,
+                )
+                process.return_value.__enter__.return_value.wait.return_value = (
+                    openvmm_process.OpenvmmProcessResult(0, b"")
+                )
+                microvm_tests.run_host_loopback_policy(
+                    Path("openvmm"),
+                    Path("kernel"),
+                    Path("initrd"),
+                    "whp",
+                    memory_mib=128,
+                    timeout=5,
+                    output_dir=Path(temporary),
+                )
+
+        self.assertEqual({address[0] for _, address in sockets.bound}, {"127.0.0.1"})
+        # OpenVMM cannot publish a guest port that the general service holds.
+        self.assertNotIn(general_ports[0], verify.call_args.args[:2])
+
     def test_host_loopback_allow_script_checks_publication_and_traffic(self):
         run = self._run_host_loopback_allow_script
         for label, check, expected in (
@@ -5472,20 +7401,30 @@ class MicrovmTests(unittest.TestCase):
             "teardown": {name: True for name in microvm_tests.OUTCOME_TEARDOWN_FIELDS},
         }
 
-    def test_workload_identity_scenario_checks_enforcement_and_rejection(self):
+    # The results of the scenario's first three boots, which run the probe as
+    # its identity, refuse an identity that the guest lacks, and reject root.
+    WORKLOAD_IDENTITY_CHECKS = (
+        openvmm_process.OpenvmmProcessResult(
+            0, microvm_tests.WORKLOAD_IDENTITY_MARKER + b"\n"
+        ),
+        openvmm_process.OpenvmmProcessResult(
+            125, b"configured workload UID is unavailable\n"
+        ),
+        openvmm_process.OpenvmmProcessResult(
+            2, b"microVM workload UID must be nonzero\n"
+        ),
+    )
+    WORKLOAD_IDENTITY_REFUSED = openvmm_process.OpenvmmProcessResult(
+        125,
+        b"NVX-WORKLOAD-ERROR: " + microvm_tests.OPENVMM_IDENTITY_REFUSAL + b"\n",
+    )
+
+    def _run_workload_identity(
+        self, results: list[openvmm_process.OpenvmmProcessResult]
+    ) -> MagicMock:
         with tempfile.TemporaryDirectory() as temporary:
             with patch.object(microvm_tests, "OpenvmmProcess") as process:
-                process.return_value.__enter__.return_value.wait.side_effect = [
-                    openvmm_process.OpenvmmProcessResult(
-                        0, microvm_tests.WORKLOAD_IDENTITY_MARKER + b"\n"
-                    ),
-                    openvmm_process.OpenvmmProcessResult(
-                        125, b"configured workload UID is unavailable\n"
-                    ),
-                    openvmm_process.OpenvmmProcessResult(
-                        2, b"microVM workload UID must be nonzero\n"
-                    ),
-                ]
+                process.return_value.__enter__.return_value.wait.side_effect = results
                 microvm_tests.run_workload_identity(
                     Path("openvmm"),
                     Path("kernel"),
@@ -5495,15 +7434,21 @@ class MicrovmTests(unittest.TestCase):
                     timeout=40,
                     output_dir=Path(temporary),
                 )
+        return process
 
-        self.assertEqual(process.call_count, 3)
+    def test_workload_identity_scenario_checks_enforcement_and_rejection(self):
+        process = self._run_workload_identity(
+            [*self.WORKLOAD_IDENTITY_CHECKS, *[self.WORKLOAD_IDENTITY_REFUSED] * 2]
+        )
+
+        self.assertEqual(process.call_count, 5)
         commands = [call.args[0] for call in process.call_args_list]
         self.assertEqual(
             [
                 command[command.index("--microvm-workload-identity") + 1]
                 for command in commands
             ],
-            ["65534:65534", "12345:12345", "0:0"],
+            ["65534:65534", "12345:12345", "0:0", "65534:65534", "12345:12345"],
         )
         self.assertTrue(
             all(
@@ -5512,6 +7457,43 @@ class MicrovmTests(unittest.TestCase):
                 for command in commands
             )
         )
+        # The guest's init takes the identity from the CLI's token, which
+        # names the identity of OpenVMM's option, but for the last two boots,
+        # which must fail closed: one without the CLI's token, and one with
+        # another identity.
+        self.assertEqual(
+            [
+                command[command.index("--cmdline") + 1].split()[-1]
+                for command in commands
+            ],
+            [
+                "nvx_identity=65534:65534",
+                "nvx_identity=12345:12345",
+                "nvx_identity=0:0",
+                "nvx_exec=/sbin/nvx-identity-probe",
+                "nvx_identity=65534:65534",
+            ],
+        )
+
+    def test_workload_identity_scenario_fails_a_guest_that_does_not_fail_closed(self):
+        ran = openvmm_process.OpenvmmProcessResult(
+            0, microvm_tests.WORKLOAD_IDENTITY_MARKER + b"\n"
+        )
+        for results, message in (
+            (
+                [openvmm_process.OpenvmmProcessResult(80, b"")],
+                "a boot with no CLI workload identity did not fail closed",
+            ),
+            (
+                [self.WORKLOAD_IDENTITY_REFUSED, ran],
+                "a boot with another CLI workload identity did not fail closed",
+            ),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self._run_workload_identity(
+                        [*self.WORKLOAD_IDENTITY_CHECKS, *results]
+                    )
 
     def test_structured_outcome_scenario_covers_exit_policy_and_rejection(self):
         applied = self._outcome_report(
@@ -5770,8 +7752,15 @@ class MicrovmTests(unittest.TestCase):
 
         self.assertEqual(capture.call_count, 2)
         self.assertEqual(process.call_count, 2)
-        for call, code in zip(capture.call_args_list, (0, 37), strict=True):
+        # The boot console carries the first run's output, and the byte channel
+        # the second's.
+        for call, (code, console) in zip(
+            capture.call_args_list, ((0, "hvc1"), (37, "hvc0")), strict=True
+        ):
             self.assertEqual(call.kwargs["processors"], 2)
+            self.assertIn(
+                f"\nexec >/dev/{console}\n", call.kwargs["post_restore_script"]
+            )
             self.assertIn("head -c 65536", call.kwargs["post_restore_script"])
             self.assertIn(
                 f"/sbin/nvx-exit {code}\n", call.kwargs["post_restore_script"]
@@ -5780,6 +7769,10 @@ class MicrovmTests(unittest.TestCase):
             self.assertEqual(call.kwargs["output_read_delay"], 2.0)
             self.assertIn("--restore-snapshot", call.args[0])
             self.assertEqual(call.args[0][call.args[0].index("--processors") + 1], "2")
+        for call in (*capture.call_args_list, *process.call_args_list):
+            command = call.args[0]
+            self.assertEqual(command.count("--virtio-console"), 1)
+            self.assertEqual(command[command.index("--virtio-console") + 1], "console")
 
     def test_console_exit_rejects_truncation_even_if_marker_survives(self):
         marker = b"\n" + microvm_tests.CONSOLE_EXIT_COMPLETION_MARKER + b"\n"
@@ -6615,7 +8608,7 @@ class MicrovmTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             connection, peer = socket.socketpair()
-            console = openvmm_process.TcpConsole(connection)
+            console = openvmm_process.BootConsole(connection)
             peer.sendall(b"failure diagnostic\n")
             peer.close()
 
@@ -6928,9 +8921,9 @@ class MicrovmTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0)
             self.assertEqual(log_path.read_bytes(), b"FIRST\nSECOND\n")
 
-    def test_tcp_console_line_marker_ignores_echoed_command(self):
+    def test_boot_console_line_marker_ignores_echoed_command(self):
         connection, peer = socket.socketpair()
-        console = openvmm_process.TcpConsole(connection)
+        console = openvmm_process.BootConsole(connection)
         marker = b"NVX-CONSOLE-RX-READY"
         output = b"> echo " + marker + b"\r\n" + marker + b"\r\n"
         peer.sendall(output)
@@ -6941,20 +8934,302 @@ class MicrovmTests(unittest.TestCase):
         console.close()
         peer.close()
 
-    def test_tcp_console_connect_closes_failed_connection(self):
+    def test_console_endpoints_are_unix_sockets_or_named_pipes(self):
+        # A boot console never listens on TCP, which guests could reach
+        # through the host-loopback mapping of their gateways (#551). A
+        # listener's socket is beside the snapshot that records it, and a
+        # Windows pipe is in the namespace that OpenVMM requires of a microVM
+        # console.
+        directory = Path("snapshot-parent")
+        first = microvm_tests._console_endpoint(directory)
+        second = microvm_tests._console_endpoint(directory)
+        if os.name == "nt":
+            pattern = r"\A//\./pipe/openvmm-microvm-[0-9a-f]{32}\Z"
+            self.assertRegex(first, pattern)
+            self.assertRegex(second, pattern)
+            self.assertNotEqual(first, second)
+        else:
+            self.assertEqual(Path(first).parent, directory)
+            self.assertEqual(first, second)
+
+    def test_boot_console_connects_once_the_endpoint_listens(self):
+        # The console waits for OpenVMM to listen, reads what the guest
+        # prints, sends what the scenario types, and ends with the endpoint.
+        with tempfile.TemporaryDirectory() as temporary:
+            endpoint = microvm_tests._console_endpoint(Path(temporary))
+            received: list[bytes] = []
+            errors: list[BaseException] = []
+
+            def serve(
+                send: Callable[[bytes], None], receive: Callable[[], bytes]
+            ) -> None:
+                send(b"/ # ")
+                received.append(receive())
+
+            server = _serve_boot_console(endpoint, serve, errors, delay=0.3)
+            try:
+                console = openvmm_process.BootConsole.connect(endpoint, 10.0)
+                console.wait_for(b"/ # ", 10.0)
+                console.send_bytes(b"echo ready\n")
+                server.join(10.0)
+                self.assertEqual(console.finish(), b"/ # ")
+            finally:
+                server.join(10.0)
+            self.assertEqual(errors, [])
+            self.assertEqual(received, [b"echo ready\n"])
+
+    def test_boot_console_connect_times_out_without_a_listener(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            endpoint = microvm_tests._console_endpoint(Path(temporary))
+            with self.assertRaisesRegex(TimeoutError, "boot console at"):
+                openvmm_process.BootConsole.connect(endpoint, 0.2)
+
+    @unittest.skipIf(sys.platform == "win32", "Windows boot consoles are named pipes")
+    def test_boot_console_connect_closes_a_socket_that_failed_to_connect(self):
         failed = MagicMock()
-        failed.setsockopt.side_effect = OSError("configuration failed")
+        failed.connect.side_effect = ConnectionRefusedError("not listening yet")
         connected = MagicMock()
+        connected.recv.return_value = b""
         with patch.object(
-            openvmm_process.socket,
-            "create_connection",
-            side_effect=(failed, connected),
+            openvmm_process.socket, "socket", side_effect=(failed, connected)
         ):
-            console = openvmm_process.TcpConsole.connect(("127.0.0.1", 1), 1.0)
+            console = openvmm_process.BootConsole.connect("console.sock", 1.0)
 
         failed.close.assert_called_once_with()
         console.close()
         connected.close.assert_called_once_with()
+
+    def test_boot_console_connect_gives_up_on_a_listener_whose_backlog_is_full(self):
+        # A blocking connection to a Unix listener whose backlog is full waits
+        # until the listener accepts, so only attempts that do not block keep
+        # the wait within its timeout.
+        if sys.platform == "win32":
+            self.skipTest("Windows boot consoles are named pipes")
+        with tempfile.TemporaryDirectory() as temporary:
+            endpoint = microvm_tests._console_endpoint(Path(temporary))
+            errors: list[BaseException] = []
+
+            def attempt() -> None:
+                try:
+                    openvmm_process.BootConsole.connect(endpoint, 0.2)
+                except BaseException as error:
+                    errors.append(error)
+
+            with (
+                socket.socket(socket.AF_UNIX) as listener,
+                socket.socket(socket.AF_UNIX) as queued,
+            ):
+                listener.bind(endpoint)
+                listener.listen(0)
+                queued.connect(endpoint)
+                connecting = threading.Thread(target=attempt, daemon=True)
+                connecting.start()
+                connecting.join(10.0)
+                self.assertFalse(connecting.is_alive(), "the connection blocked")
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], TimeoutError)
+
+    def test_boot_console_write_gives_up_when_the_guest_takes_no_input(self):
+        # A guest that stops taking input fails a write within its timeout,
+        # on a socket and on a pipe alike, instead of holding the scenario.
+        with tempfile.TemporaryDirectory() as temporary:
+            endpoint = microvm_tests._console_endpoint(Path(temporary))
+            errors: list[BaseException] = []
+            outcome: list[BaseException] = []
+            release = threading.Event()
+
+            def serve(_send: Callable[[bytes], None], _: Callable[[], bytes]) -> None:
+                release.wait(30.0)
+
+            server = _serve_boot_console(endpoint, serve, errors)
+            try:
+                with patch.object(
+                    openvmm_process, "_CONSOLE_WRITE_TIMEOUT_SECONDS", 0.2
+                ):
+                    console = openvmm_process.BootConsole.connect(endpoint, 10.0)
+
+                    def write() -> None:
+                        try:
+                            console.send_bytes(bytes(8 * 1024 * 1024))
+                        except BaseException as error:
+                            outcome.append(error)
+
+                    writing = threading.Thread(target=write, daemon=True)
+                    writing.start()
+                    writing.join(10.0)
+                    blocked = writing.is_alive()
+                console.close()
+            finally:
+                release.set()
+                server.join(10.0)
+            self.assertFalse(blocked, "the write blocked")
+            self.assertEqual(len(outcome), 1)
+            self.assertIsInstance(outcome[0], TimeoutError)
+            self.assertRegex(str(outcome[0]), "took no input")
+            self.assertEqual(errors, [])
+
+    def test_boot_console_pipe_lets_its_server_only_identify_the_harness(self):
+        # A process that took a console pipe's name could otherwise act as
+        # the harness's account: the harness lets a pipe's server identify it
+        # and no more.
+        if sys.platform != "win32":
+            self.skipTest("named pipes exist only on Windows")
+        import _winapi
+        import ctypes
+        from ctypes import wintypes
+
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+        advapi32.ImpersonateNamedPipeClient.argtypes = [wintypes.HANDLE]
+        advapi32.ImpersonateNamedPipeClient.restype = wintypes.BOOL
+        advapi32.OpenThreadToken.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.BOOL,
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        advapi32.OpenThreadToken.restype = wintypes.BOOL
+        advapi32.GetTokenInformation.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        advapi32.GetTokenInformation.restype = wintypes.BOOL
+        advapi32.RevertToSelf.restype = wintypes.BOOL
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentThread.restype = wintypes.HANDLE
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        token_query = 0x0008
+        token_impersonation_level = 9
+        security_identification = 1
+        level = ctypes.c_int(-1)
+        with tempfile.TemporaryDirectory() as temporary:
+            endpoint = microvm_tests._console_endpoint(Path(temporary))
+            # A byte pipe, as OpenVMM's are: PIPE_TYPE_BYTE and
+            # PIPE_READMODE_BYTE are zero.
+            server = _winapi.CreateNamedPipe(
+                endpoint.replace("/", "\\"),
+                _winapi.PIPE_ACCESS_DUPLEX,
+                _winapi.PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                _winapi.NULL,
+            )
+            try:
+                connection = openvmm_process.NamedPipeConnection(endpoint)
+                try:
+                    # A server impersonates its client only once it has read.
+                    connection.sendall(b"x")
+                    _winapi.ReadFile(server, 1)
+                    if not advapi32.ImpersonateNamedPipeClient(server):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    try:
+                        token = wintypes.HANDLE()
+                        if not advapi32.OpenThreadToken(
+                            kernel32.GetCurrentThread(),
+                            token_query,
+                            True,
+                            ctypes.byref(token),
+                        ):
+                            raise ctypes.WinError(ctypes.get_last_error())
+                        try:
+                            returned = wintypes.DWORD()
+                            if not advapi32.GetTokenInformation(
+                                token,
+                                token_impersonation_level,
+                                ctypes.byref(level),
+                                ctypes.sizeof(level),
+                                ctypes.byref(returned),
+                            ):
+                                raise ctypes.WinError(ctypes.get_last_error())
+                        finally:
+                            kernel32.CloseHandle(token)
+                    finally:
+                        advapi32.RevertToSelf()
+                finally:
+                    connection.close()
+            finally:
+                _winapi.CloseHandle(server)
+        self.assertEqual(level.value, security_identification)
+
+    def test_boot_console_reads_what_the_guest_prints_while_the_scenario_waits(
+        self,
+    ):
+        # A socket or a pipe holds much less unread output than TCP did, and a
+        # guest stops at its next write until it is read, so the console reads
+        # while the scenario waits for OpenVMM rather than for a marker.
+        with tempfile.TemporaryDirectory() as temporary:
+            endpoint = microvm_tests._console_endpoint(Path(temporary))
+            output = bytes(range(256)) * (32 * 1024)
+            errors: list[BaseException] = []
+            written = threading.Event()
+
+            def serve(send: Callable[[bytes], None], _: Callable[[], bytes]) -> None:
+                send(output)
+                written.set()
+
+            server = _serve_boot_console(endpoint, serve, errors)
+            try:
+                console = openvmm_process.BootConsole.connect(endpoint, 10.0)
+                self.assertTrue(written.wait(10.0))
+                server.join(10.0)
+                self.assertEqual(console.finish(), output)
+            finally:
+                server.join(10.0)
+            self.assertEqual(errors, [])
+
+    def test_tcp_boot_consoles_must_be_refused_before_boot(self):
+        # A guest reaches host loopback through its gateway, so OpenVMM must
+        # refuse a boot console on TCP, as a listener or a client, with a
+        # network and without one (#551).
+        commands: list[list[str]] = []
+
+        def check(result: openvmm_process.OpenvmmProcessResult) -> None:
+            def start(command: list[str], log_path: Path) -> MagicMock:
+                commands.append(command)
+                process = MagicMock()
+                process.__enter__.return_value.wait.return_value = result
+                return process
+
+            with (
+                tempfile.TemporaryDirectory() as temporary,
+                patch.object(microvm_tests, "OpenvmmProcess", side_effect=start),
+            ):
+                microvm_tests.check_tcp_boot_console_refused(
+                    Path("openvmm"),
+                    Path("vmlinux"),
+                    Path("initramfs.cpio.gz"),
+                    "kvm",
+                    memory_mib=256,
+                    timeout=5,
+                    output_dir=Path(temporary),
+                )
+
+        check(
+            openvmm_process.OpenvmmProcessResult(
+                1, b"error: " + microvm_tests.CONSOLE_TCP_REFUSED + b"\n"
+            )
+        )
+        consoles = [
+            command[command.index("--virtio-console") + 1] for command in commands
+        ]
+        self.assertEqual(len(consoles), 3)
+        self.assertRegex(consoles[0], r"\Alisten=tcp:127\.0\.0\.1:[0-9]+\Z")
+        self.assertEqual(consoles[1], consoles[0])
+        self.assertEqual(consoles[2], consoles[0].replace("listen=", "connect=", 1))
+        self.assertEqual([command.count("--net") for command in commands], [0, 1, 1])
+        # Neither a launch nor a failure for another reason passes.
+        for accepted in (
+            openvmm_process.OpenvmmProcessResult(0, b""),
+            openvmm_process.OpenvmmProcessResult(1, b"failed to connect\n"),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "did not refuse the boot console"
+            ):
+                check(accepted)
 
     def test_every_openvmm_process_success_path_waits(self):
         # close() never raises, so a late violation or a 193-195 power-off is
@@ -7002,23 +9277,22 @@ class MicrovmTests(unittest.TestCase):
                     )
         self.assertGreater(blocks, 30)
 
-    def test_every_tcp_console_is_monitored_and_cold_boot_shells_are_queried(self):
+    def test_every_boot_console_is_monitored_and_cold_boot_shells_are_queried(self):
         tree = ast.parse(Path(microvm_tests.__file__).read_text(encoding="utf-8"))
         connects = [
             {keyword.arg: ast.unparse(keyword.value) for keyword in node.keywords}
             for node in ast.walk(tree)
             if isinstance(node, ast.Call)
-            and ast.unparse(node.func) == "TcpConsole.connect"
+            and ast.unparse(node.func) == "BootConsole.connect"
         ]
-        # The console-snapshot capture and restore, and the snapshot-tier
-        # capture, restore, and gate-timeout restore.
-        self.assertEqual(len(connects), 5)
+        # The console-snapshot capture and restore.
+        self.assertEqual(len(connects), 2)
         for keywords in connects:
             self.assertRegex(
                 keywords.get("monitor", ""), r"^TimeAbiMonitor\(\w*command\)$"
             )
         # The managed lifecycle's console is a file, which the same monitor
-        # scans once the nvx-rs test that drives the guest has ended.
+        # scans once the nvx test that drives the guest has ended.
         managed = next(
             node
             for node in ast.walk(tree)
@@ -7038,79 +9312,8 @@ class MicrovmTests(unittest.TestCase):
         # init starts the managed agent instead of a shell.
         self.assertEqual(
             [k["monitor"] for k in connects if k.get("time_abi_status") == "True"],
-            ["TimeAbiMonitor(capture_command)"] * 2,
+            ["TimeAbiMonitor(capture_command)"],
         )
-
-    def test_snapshot_core_script_handles_no_clocksource(self):
-        # The time ABI fixes the clocksource on every backend, so snapshot-core
-        # neither selects nor waits for one.
-        script = microvm_tests._read_script("snapshot-core.sh")
-
-        for text in ("clocksource", "kvm-clock", "tsc-early", "@SELECT", "@VALIDATE"):
-            self.assertNotIn(text, script)
-        self.assertIn("/sbin/nvx-reseed", script)
-        self.assertIn("/sbin/nvx-reseed --sample", script)
-        self.assertIn("NVX-SNAPSHOT-GENERATION-ID-", script)
-        self.assertIn("NVX-SNAPSHOT-UUID-", script)
-        self.assertIn("NVX-SNAPSHOT-TEMP-ID-", script)
-
-    def test_snapshot_core_checks_that_restored_processes_cannot_reach_the_ports(self):
-        # nvx-time holds the port permission only for each port transaction, so
-        # the processes that it starts on a restored VM cannot reach the ports.
-        script = microvm_tests._read_script("snapshot-core.sh")
-
-        self.assertIn(
-            'port_access="$(/sbin/nvx-time test port-access)" || fail 55', script
-        )
-        self.assertIn('echo "NVX-SNAPSHOT-PORT-ACCESS-$port_access"', script)
-        self.assertEqual(script.count("|| fail 55"), 1)
-
-    def test_snapshot_core_reads_the_entropy_that_nvx_time_kept(self):
-        # The restore packet is consumed by nvx-time capture, which leaves the
-        # entropy of an untiered restore in /run/nvx/restore-entropy.
-        shell = _posix_shell()
-        if shell is None:
-            self.skipTest("POSIX shell is unavailable")
-        script = microvm_tests._read_script("snapshot-core.sh")
-        self.assertNotIn("OPENVMM_ENTROPY_V1", script)
-        self.assertNotIn("/dev/port", script)
-        section = (
-            "generation_id_after="
-            + script.split("generation_id_after=", 1)[1].split("rng=", 1)[0]
-        )
-        generation = bytes(range(16))
-        cases = (
-            (generation + bytes(48), "00" * 16, "reseeded", 0),
-            (generation + bytes(47), "00" * 16, "FAIL 44", 44),
-            (bytes(16) + bytes(48), "00" * 16, "FAIL 52", 52),
-            (generation + bytes(48), generation.hex(), "FAIL 51", 51),
-        )
-        for entropy, before, expected, status in cases:
-            with self.subTest(expected=expected):
-                with tempfile.TemporaryDirectory() as temporary:
-                    path = Path(temporary) / "restore-entropy"
-                    path.write_bytes(entropy)
-                    body = (
-                        section.replace("/run/nvx/restore-entropy", path.as_posix())
-                        .replace("/sbin/nvx-time", "nvx_time")
-                        .replace("/sbin/nvx-reseed", "nvx_reseed")
-                    )
-                    result = subprocess.run(
-                        [shell],
-                        input=(
-                            "set -eu\n"
-                            'fail() { echo "FAIL $1"; exit "$1"; }\n'
-                            f"nvx_time() {{ echo {generation.hex()}; }}\n"
-                            'nvx_reseed() { echo "reseeded"; }\n'
-                            f"generation_id_before={before}\n" + body
-                        ),
-                        text=True,
-                        capture_output=True,
-                        timeout=10,
-                        check=False,
-                    )
-                self.assertEqual(result.returncode, status, result.stderr)
-                self.assertIn(expected, result.stdout)
 
     def test_smp_worker_requires_bounded_local_timer_progress(self):
         shell = _posix_shell()
@@ -7173,83 +9376,6 @@ class MicrovmTests(unittest.TestCase):
                         (root / "result").read_text(encoding="ascii").split(),
                         ["1", "101", "1"],
                     )
-
-    def test_snapshot_core_waits_for_no_destination_marker_line_before_exit(self):
-        events: list[tuple[str, bytes | str | None]] = []
-        marker = b"NVX-SNAPSHOT-NO-DESTINATION-OK"
-        command = ["openvmm", "--hypervisor", "whp", "--kernel", "vmlinux"]
-
-        class StopAfterNoDestination(Exception):
-            pass
-
-        class FakeProcess:
-            def __init__(self) -> None:
-                self.console = bytearray(b"NVX-SNAPSHOT-NO-DESTINATION-OK\r\n")
-
-            def __enter__(self):
-                return self
-
-            def __exit__(
-                self,
-                _exception_type: type[BaseException] | None,
-                _exception: BaseException | None,
-                _traceback: object | None,
-            ) -> None:
-                return None
-
-            @property
-            def output(self) -> bytes:
-                return bytes(self.console)
-
-            def wait_for(self, expected: bytes, _timeout: float) -> None:
-                events.append(("wait_for", expected))
-
-            def wait_for_line(self, expected: bytes, _timeout: float) -> None:
-                events.append(("wait_for_line", expected))
-
-            def send_line(self, line: str) -> None:
-                events.append(("send_line", line))
-
-            def send_bytes(self, data: bytes) -> None:
-                events.append(("send_bytes", data.decode()))
-                self.console.extend(_canceled_capture_output("whp"))
-
-            def wait(self, _timeout: float) -> openvmm_process.OpenvmmProcessResult:
-                events.append(("wait", None))
-                return openvmm_process.OpenvmmProcessResult(0, marker + b"\n")
-
-        with (
-            patch.object(microvm_tests, "workload_boot_command", return_value=command),
-            patch.object(microvm_tests, "OpenvmmProcess", return_value=FakeProcess()),
-            patch.object(
-                microvm_tests.tempfile,
-                "TemporaryDirectory",
-                side_effect=StopAfterNoDestination,
-            ),
-            self.assertRaises(StopAfterNoDestination),
-        ):
-            microvm_tests.run_snapshot_core(
-                Path("openvmm"),
-                Path("vmlinux"),
-                Path("initramfs"),
-                "whp",
-                memory_mib=128,
-                timeout=1,
-                output_dir=Path("logs"),
-            )
-
-        self.assertEqual(
-            events,
-            [
-                ("wait_for", microvm_tests.BOOT_MARKER),
-                ("send_line", "nvx-snapshot; echo NVX-SNAPSHOT-NO-DESTINATION-OK"),
-                ("wait_for_line", marker),
-                ("send_bytes", microvm_tests.canceled_capture_checks()),
-                ("wait_for_line", microvm_tests.CANCELED_CAPTURE_DONE_MARKER),
-                ("send_line", "nvx-exit 0"),
-                ("wait", None),
-            ],
-        )
 
     def test_canceled_capture_checks_query_status_and_rcu_suppression(self):
         script = microvm_tests.canceled_capture_checks()
@@ -7318,6 +9444,272 @@ class MicrovmTests(unittest.TestCase):
                     )
                 )
 
+    def test_snapshot_request_line_prints_its_markers_whole(self):
+        status = microvm_tests.SNAPSHOT_ROLLBACK_STATUS_PREFIX
+        done = microvm_tests.SNAPSHOT_ROLLBACK_CONTINUED_MARKER
+        line = microvm_tests.snapshot_request_line(status, done)
+        self.assertTrue(line.startswith("nvx-snapshot; "))
+        self.assertNotIn("\n", line)
+        # The line never contains a whole marker, so the console's echo of
+        # it, wrapped or not, can't stand in for the guest's answers.
+        for marker in (status, done):
+            self.assertNotIn(marker.decode(), line)
+        shell = shutil.which("sh")
+        if shell is None:
+            self.skipTest("no POSIX shell")
+        for request, code in (("true", b"0"), ("false", b"1")):
+            with self.subTest(request=request):
+                answers = subprocess.run(
+                    [shell, "-c", line.replace("nvx-snapshot", request, 1)],
+                    capture_output=True,
+                    check=True,
+                ).stdout
+                self.assertEqual(answers.splitlines(), [status + code, done])
+
+    def test_capture_profile_phases_find_records_that_share_a_line(self):
+        record = b"OPENVMM_SNAPSHOT_PROFILE_V1 operation=%s phase=%s exclusive=1 pid=7"
+        output = (
+            record % (b"capture", b"input_gate")
+            + b"\n~ # "
+            + record % (b"capture", b"quiesce")
+            + b"guest bytes\r\n"
+            + record % (b"restore", b"artifact_open")
+            + b"\n"
+            + record % (b"capture", b"save_state")
+            + b"\n"
+        )
+        self.assertEqual(
+            microvm_tests.capture_profile_phases(output),
+            ["input_gate", "quiesce", "save_state"],
+        )
+        self.assertEqual(microvm_tests.capture_profile_phases(b"~ # quiesce\n"), [])
+
+    def _run_snapshot_rollback(
+        self,
+        *,
+        status: int = 0,
+        failed_phases: Sequence[str] = (
+            "input_gate",
+            "quiesce",
+            "save_state",
+            "memory_handle_flush",
+        ),
+        source_continues: bool = False,
+    ) -> list[tuple[str, object]]:
+        """Run snapshot-rollback against fake OpenVMM processes and return
+        what the scenario did, in order.
+
+        The source's first request fails after `failed_phases` and returns
+        with `status`; its second publishes a snapshot, unless
+        `source_continues` makes it return in the source.
+        """
+        events: list[tuple[str, object]] = []
+        boot_command = [
+            "openvmm",
+            "--hypervisor",
+            "kvm",
+            "--memory",
+            "128M",
+            "--kernel",
+            "vmlinux",
+        ]
+
+        def profile(*phases: str) -> bytes:
+            return b"".join(
+                b"OPENVMM_SNAPSHOT_PROFILE_V1 operation=capture phase=%s "
+                b"exclusive=1 duration_ns=1 process_elapsed_ns=2 pid=3\n"
+                % phase.encode()
+                for phase in phases
+            )
+
+        class FakeProcess:
+            def __init__(
+                self,
+                command: Sequence[str],
+                log_path: Path,
+                *,
+                environment: Mapping[str, str] | None = None,
+            ) -> None:
+                self.command = list(command)
+                self.console = bytearray()
+                events.append(("start", log_path.name))
+                if "--snapshot-destination" in command:
+                    destination = command[command.index("--snapshot-destination") + 1]
+                    self.destination: Path | None = Path(destination)
+                    events.append(("environment", environment))
+                    events.append(("memory", command[command.index("--memory") + 1]))
+                else:
+                    self.destination = None
+                    restored = microvm_tests.SNAPSHOT_ROLLBACK_RESTORED_STATUS_PREFIX
+                    self.console.extend(
+                        restored
+                        + b"0\r\n"
+                        + microvm_tests.SNAPSHOT_ROLLBACK_RESTORED_MARKER
+                        + b"\r\n"
+                    )
+
+            def __enter__(self):
+                return self
+
+            def __exit__(
+                self,
+                _exception_type: type[BaseException] | None,
+                _exception: BaseException | None,
+                _traceback: object | None,
+            ) -> None:
+                return None
+
+            @property
+            def output(self) -> bytes:
+                return bytes(self.console)
+
+            def wait_for(self, expected: bytes, _timeout: float) -> None:
+                events.append(("wait_for", expected))
+
+            def wait_for_line(self, expected: bytes, _timeout: float) -> None:
+                events.append(("wait_for_line", expected))
+
+            def send_line(self, line: str) -> None:
+                assert self.destination is not None
+                parent = self.destination.parent
+                events.append(("send_line", line))
+                events.append(
+                    ("parent", sorted(parent.iterdir()) if parent.exists() else None)
+                )
+                if (
+                    microvm_tests.SNAPSHOT_ROLLBACK_CONTINUED_MARKER.decode()[4:]
+                    in line
+                ):
+                    self.console.extend(
+                        profile(*failed_phases)
+                        + microvm_tests.SNAPSHOT_ROLLBACK_STATUS_PREFIX
+                        + str(status).encode()
+                        + b"\r\n"
+                        + microvm_tests.SNAPSHOT_ROLLBACK_CONTINUED_MARKER
+                        + b"\r\n"
+                    )
+                elif source_continues:
+                    self.console.extend(
+                        profile("input_gate", "quiesce", "save_state")
+                        + microvm_tests.SNAPSHOT_ROLLBACK_RESTORED_STATUS_PREFIX
+                        + b"0\r\n"
+                        + microvm_tests.SNAPSHOT_ROLLBACK_RESTORED_MARKER
+                        + b"\r\n"
+                    )
+                else:
+                    self.destination.mkdir()
+                    self.console.extend(
+                        profile(
+                            "input_gate",
+                            "quiesce",
+                            "save_state",
+                            "publication_commit",
+                            "publication",
+                        )
+                    )
+
+            def send_bytes(self, data: bytes) -> None:
+                events.append(("send_bytes", data.decode()))
+                self.console.extend(_canceled_capture_output("kvm"))
+
+            def wait(self, _timeout: float) -> openvmm_process.OpenvmmProcessResult:
+                events.append(("wait", None))
+                return openvmm_process.OpenvmmProcessResult(0, bytes(self.console))
+
+        with (
+            patch.object(
+                microvm_tests, "workload_boot_command", return_value=boot_command
+            ),
+            patch.object(microvm_tests, "OpenvmmProcess", side_effect=FakeProcess),
+        ):
+            microvm_tests.run_snapshot_rollback(
+                Path("openvmm"),
+                Path("vmlinux"),
+                Path("initramfs"),
+                "kvm",
+                memory_mib=128,
+                timeout=1,
+                output_dir=Path("logs"),
+            )
+        return events
+
+    def test_snapshot_rollback_fails_a_capture_after_its_quiesce_and_captures_again(
+        self,
+    ):
+        events = self._run_snapshot_rollback()
+
+        memory = cast(str, dict(events)["memory"])
+        self.assertTrue(memory.startswith("size=128M,file="), memory)
+        # The RAM file lies outside the destination's parent.
+        self.assertEqual(
+            Path(memory.removeprefix("size=128M,file=")).name, "memory.bin"
+        )
+        first = microvm_tests.snapshot_request_line(
+            microvm_tests.SNAPSHOT_ROLLBACK_STATUS_PREFIX,
+            microvm_tests.SNAPSHOT_ROLLBACK_CONTINUED_MARKER,
+        )
+        second = (
+            microvm_tests.snapshot_request_line(
+                microvm_tests.SNAPSHOT_ROLLBACK_RESTORED_STATUS_PREFIX,
+                microvm_tests.SNAPSHOT_ROLLBACK_RESTORED_MARKER,
+            )
+            + "; nvx-exit 0"
+        )
+        self.assertEqual(
+            events,
+            [
+                ("start", "snapshot-rollback-capture.log"),
+                ("environment", {"OPENVMM_STARTUP_PROFILE": "1"}),
+                ("memory", memory),
+                ("wait_for", microvm_tests.BOOT_MARKER),
+                # The parent is gone when the guest requests the first capture.
+                ("send_line", first),
+                ("parent", None),
+                ("wait_for_line", microvm_tests.SNAPSHOT_ROLLBACK_CONTINUED_MARKER),
+                ("send_bytes", microvm_tests.canceled_capture_checks()),
+                ("wait_for_line", microvm_tests.CANCELED_CAPTURE_DONE_MARKER),
+                # It is back, and empty, for the second.
+                ("send_line", second),
+                ("parent", []),
+                ("wait", None),
+                ("start", "snapshot-rollback-restore.log"),
+                ("wait_for_line", microvm_tests.SNAPSHOT_ROLLBACK_RESTORED_MARKER),
+                ("wait", None),
+            ],
+        )
+
+    def test_snapshot_rollback_requires_a_rollback_after_a_complete_quiesce(self):
+        run = self._run_snapshot_rollback
+        cases: tuple[tuple[Callable[[], object], str], ...] = (
+            (
+                lambda: run(status=1),
+                "the snapshot request that OpenVMM rolled back exited with 1",
+            ),
+            (
+                lambda: run(failed_phases=("input_gate", "output_flush")),
+                "the failed capture did not quiesce and save the VM once",
+            ),
+            (
+                lambda: run(
+                    failed_phases=(
+                        "input_gate",
+                        "quiesce",
+                        "save_state",
+                        "publication_commit",
+                    )
+                ),
+                "the failed capture published a snapshot",
+            ),
+            (
+                lambda: run(source_continues=True),
+                "snapshot source crossed its terminal capture boundary",
+            ),
+        )
+        for case, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                    case()
+
     def test_snapshot_marker_parsers_require_single_well_formed_values(self):
         output = b"PREFIX-12\r\nPAIR-4-5\n"
         self.assertEqual(
@@ -7331,10 +9723,6 @@ class MicrovmTests(unittest.TestCase):
                 b"-END",
             ),
             b"17",
-        )
-        self.assertEqual(
-            microvm_tests._parse_marker_pair(output, b"PAIR-"),
-            (4, 5),
         )
         with self.assertRaisesRegex(RuntimeError, "exactly one"):
             microvm_tests._single_marker_value(b"X-1\nX-2\n", b"X-")
@@ -7350,8 +9738,6 @@ class MicrovmTests(unittest.TestCase):
                 b"FRAME-",
                 b"-END",
             )
-        with self.assertRaisesRegex(RuntimeError, "malformed"):
-            microvm_tests._parse_marker_pair(b"PAIR-4\n", b"PAIR-")
 
     def test_console_snapshot_script_preserves_backend_specific_rx_and_tx(self):
         kvm, kvm_count, kvm_rx = microvm_tests._console_snapshot_script("kvm")
@@ -7369,7 +9755,8 @@ class MicrovmTests(unittest.TestCase):
         self.assertIn("nvx-console-pending /dev/hvc1", whp)
         self.assertIn(f'[ "$pending" -lt {len(whp_rx)} ]', whp)
         self.assertIn(f'[ "$pending" -lt {len(mshv_rx)} ]', mshv)
-        self.assertIn('while [ "$snapshot_now" = 0 ]; do', whp)
+        self.assertIn(f'[ "$pending" -eq $(({len(whp_rx)} + 1)) ] || fail 54', whp)
+        self.assertNotIn("/dev/port", whp)
         self.assertNotIn("sleep 1", whp)
 
     def test_console_snapshot_waits_until_rx_is_queued_before_snapshot(self):
@@ -7382,9 +9769,9 @@ class MicrovmTests(unittest.TestCase):
             def wait_for_line(self, marker: bytes, timeout: float) -> None:
                 events.append(("wait", marker, timeout))
 
-        console = cast(openvmm_process.TcpConsole, RecordingConsole())
+        console = cast(openvmm_process.BootConsole, RecordingConsole())
         queued_rx = bytes((0, 1, 2, 127, 255))
-        microvm_tests._send_console_rx_and_wait_until_queued(
+        microvm_tests._queue_console_rx_and_request_snapshot(
             console,
             queued_rx,
             3.0,
@@ -7395,6 +9782,7 @@ class MicrovmTests(unittest.TestCase):
             [
                 ("send", queued_rx),
                 ("wait", microvm_tests.CONSOLE_RX_QUEUED_MARKER, 3.0),
+                ("send", microvm_tests.CONSOLE_SNAPSHOT_TRIGGER),
             ],
         )
 
@@ -7427,114 +9815,6 @@ class MicrovmTests(unittest.TestCase):
         self.assertNotIn("@HTTP_PORT@", script)
         self.assertNotIn("@UDP_PORT@", script)
 
-    def test_snapshot_tier_scripts_preserve_tier_specific_policy(self):
-        platform = microvm_tests._snapshot_tier_script("platform")
-        workload = microvm_tests._snapshot_tier_script("workload-start")
-        checkpoint = microvm_tests._snapshot_tier_script("instance-checkpoint")
-
-        self.assertIn("/sbin/nvx-snapshot --tier platform", platform)
-        self.assertIn("date -u -s 200001010000.00", platform)
-        self.assertNotIn("mkfs.ext4", platform)
-        self.assertIn("/sbin/nvx-snapshot --tier workload-start", workload)
-        self.assertIn("mkfs.ext4 -F /dev/vdb", workload)
-        self.assertIn("runtime-post-restore", workload)
-        self.assertIn(": >/run/nvx/workload-ran", workload)
-        self.assertIn("[ -e /run/nvx/workload-ran ]", workload)
-        self.assertIn("/sbin/nvx-snapshot\n", checkpoint)
-        self.assertIn("captured-workload-id", checkpoint)
-        self.assertIn(
-            "printf 'restored-direct-claimed\\n' "
-            ">/run/nvx/scratch/direct-claimed\nsync",
-            checkpoint,
-        )
-        self.assertNotIn("@CAPTURE_ACTION@", checkpoint)
-
-    def test_restored_tier_guests_report_their_restore_checks_before_exiting(self):
-        # The debug-kernel lane gates on snapshot-tiers, so every restored tier
-        # guest waits for its deferred restore checks before it exits.
-        status = microvm_tests.status_script().rstrip("\n")
-        for tier in ("platform", "workload-start", "instance-checkpoint"):
-            with self.subTest(tier=tier):
-                script = microvm_tests._snapshot_tier_script(tier)
-                self.assertNotIn("@STATUS_QUERY@", script)
-                self.assertLess(
-                    script.index(f"NVX-TIER-{tier.upper()}-LAYER-"),
-                    script.index(f"set +e\n{status}\n"),
-                )
-                # The guest waits for the host's byte, so the query's lines
-                # reach the console before nvx-exit stops the VM.
-                self.assertTrue(
-                    script.endswith(
-                        f"{status}\ndd if=/dev/hvc1 bs=1 count=1 >/dev/null 2>&1\n"
-                        "nvx-exit 0\n"
-                    )
-                )
-        runner = inspect.getsource(microvm_tests._run_snapshot_tier)
-        self.assertIn("_check_restore_status(\n            restore_console,", runner)
-        # The status baseline is taken before the milestone reads, so a query
-        # one of them consumes still counts for the wait.
-        self.assertLess(
-            runner.index("status_baseline = console.status_queries"),
-            runner.index("console.wait_for(released_marker, timeout)"),
-        )
-        self.assertLess(
-            runner.index("console.wait_for_time_abi_status("),
-            runner.index('console.send_bytes(b"Z")\n                restored = '),
-        )
-        self.assertIn("since=status_baseline", runner)
-
-    def test_snapshot_tier_entry_points_reject_unsupported_tiers(self):
-        with self.assertRaisesRegex(ValueError, "unsupported snapshot tier 'invalid'"):
-            microvm_tests._snapshot_tier_script("invalid")
-        with self.assertRaisesRegex(ValueError, "unsupported snapshot tier 'invalid'"):
-            microvm_tests._run_snapshot_tier(
-                "invalid",
-                Path("openvmm"),
-                Path("vmlinux"),
-                Path("initrd"),
-                "kvm",
-                memory_mib=128,
-                timeout=60,
-                output_dir=Path("logs"),
-            )
-
-    def test_snapshot_tier_runner_dispatches_all_tiers(self):
-        with patch.object(microvm_tests, "_run_snapshot_tier") as run_tier:
-            microvm_tests.run_snapshot_tiers(
-                Path("openvmm"),
-                Path("vmlinux"),
-                Path("initrd"),
-                "whp",
-                memory_mib=128,
-                timeout=60,
-                output_dir=Path("logs"),
-            )
-
-        self.assertEqual(
-            [entry.args[0] for entry in run_tier.call_args_list],
-            ["platform", "workload-start", "instance-checkpoint"],
-        )
-
-    def test_snapshot_storage_policy_selects_generation_and_materialization(self):
-        self.assertEqual(microvm_tests._snapshot_storage_policy("platform"), ())
-        workload = microvm_tests._snapshot_storage_policy("workload-start")
-        checkpoint = microvm_tests._snapshot_storage_policy("instance-checkpoint")
-
-        self.assertEqual(
-            workload,
-            (
-                "--snapshot-block-identity",
-                "generation",
-                "--snapshot-generation-id",
-                "00112233445566778899aabbccddee01",
-                "--snapshot-scratch-restore-mode",
-                "private-copy",
-            ),
-        )
-        self.assertEqual(checkpoint[-1], "direct-claimed")
-        with self.assertRaisesRegex(ValueError, "unsupported snapshot tier"):
-            microvm_tests._snapshot_storage_policy("other")
-
     def test_lifecycle_uses_one_vcpu_linux_guest(self):
         with (
             patch.object(
@@ -7542,7 +9822,13 @@ class MicrovmTests(unittest.TestCase):
                 "workload_boot_command",
                 return_value=["openvmm", "boot"],
             ) as boot_command,
-            patch.object(microvm_tests, "run_guest_script") as run_guest_script,
+            patch.object(
+                microvm_tests,
+                "run_guest_script",
+                side_effect=_lifecycle_run(
+                    "NVX-GUEST-BOOT-OK: alpine\nNVX-LIFECYCLE-OK\n"
+                ),
+            ) as run_guest_script,
         ):
             microvm_tests.run_lifecycle(
                 Path("openvmm"),
@@ -7554,6 +9840,8 @@ class MicrovmTests(unittest.TestCase):
                 log_path=Path("lifecycle.log"),
             )
 
+        # The builder's default attaches the boot console, whose kernel console
+        # must replace the early console.
         boot_command.assert_called_once_with(
             Path("openvmm"),
             "kvm",
@@ -7562,6 +9850,7 @@ class MicrovmTests(unittest.TestCase):
             128,
             "quiet loglevel=0",
         )
+        self.assertEqual(run_guest_script.call_args.args[0], ["openvmm", "boot"])
         script = run_guest_script.call_args.args[1]
         self.assertIn("NVX-LIFECYCLE-OK", script)
         self.assertIn("/^LOC:/", script)
@@ -7574,6 +9863,132 @@ class MicrovmTests(unittest.TestCase):
             run_guest_script.call_args.kwargs["log_path"],
             Path("lifecycle.log"),
         )
+
+    def test_lifecycle_requires_a_quiet_console(self):
+        # OpenVMM's log, the guest's markers, and the echo of the staged
+        # script, which names a kernel log message but is not one.
+        quiet = (
+            '   0.000632698s  INFO openvmm_entry:  version="0.4.0"\r\n'
+            "NVX-GUEST-BOOT-OK: alpine\r\n"
+            "> case \"$log\" in *'bootconsole [earlyxe90] enabled'*) ;; esac\r\n"
+            "NVX-LIFECYCLE-OK\r\n"
+        )
+        microvm_tests.check_quiet_console(quiet)
+        printed = "[    0.000000] Linux version 6.18.38 (root@buildkitsandbox)\r\n"
+        written = microvm_tests.LIFECYCLE_BYTE_CHANNEL_OUTPUT
+        for text, stderr in (
+            (printed + quiet, written),
+            (quiet.replace("NVX-GUEST", printed + "NVX-GUEST"), written),
+            # The early console prints on the byte channel, on OpenVMM's stderr.
+            (quiet, printed.encode() + written),
+        ):
+            with self.subTest(text=text, stderr=stderr):
+                with (
+                    patch.object(
+                        microvm_tests, "workload_boot_command", return_value=["vmm"]
+                    ),
+                    patch.object(
+                        microvm_tests,
+                        "run_guest_script",
+                        side_effect=_lifecycle_run(text, stderr),
+                    ),
+                    self.assertRaisesRegex(
+                        RuntimeError,
+                        r"quiet loglevel=0 printed the kernel log line "
+                        r"'\[    0\.000000\] Linux version 6\.18\.38 "
+                        r"\(root@buildkitsandbox\)'$",
+                    ),
+                ):
+                    microvm_tests.run_lifecycle(
+                        Path("openvmm"),
+                        Path("vmlinux"),
+                        Path("initrd"),
+                        "kvm",
+                        memory_mib=128,
+                        timeout=45,
+                        log_path=Path("lifecycle.log"),
+                    )
+
+    def test_lifecycle_finds_its_marker_whatever_order_its_streams_arrive_in(self):
+        # OpenVMM relays the byte channel and the boot console with no order
+        # between them, so the byte channel's bytes can reach the harness on
+        # either side of the marker, which in CI run 41973357177 split them
+        # after 5 of 6 (#1290).
+        written = microvm_tests.LIFECYCLE_BYTE_CHANNEL_OUTPUT
+        for split in range(len(written) + 1):
+            with (
+                self.subTest(split=split),
+                tempfile.TemporaryDirectory() as temporary,
+                patch.object(
+                    microvm_tests, "workload_boot_command", return_value=["vmm"]
+                ),
+                patch.object(
+                    benchmark,
+                    "InteractiveProcess",
+                    side_effect=functools.partial(_ByteChannelGuest, split),
+                ) as spawn,
+                patch.object(benchmark, "_try_peak_rss", return_value=1024),
+            ):
+                log_path = Path(temporary) / "lifecycle.log"
+                microvm_tests.run_lifecycle(
+                    Path("openvmm"),
+                    Path("vmlinux"),
+                    Path("initrd"),
+                    "whp",
+                    memory_mib=128,
+                    timeout=5,
+                    log_path=log_path,
+                )
+                self.assertIs(spawn.call_args.kwargs["separate_stderr"], True)
+                # The log holds the byte channel's lines whole, where each
+                # one ended.
+                before = written[: written.rfind(b"\n", 0, split) + 1]
+                self.assertEqual(
+                    log_path.read_bytes(),
+                    b"NVX-GUEST-BOOT-OK: alpine\r\nNVX-GUEST-SCRIPT-START\r\n"
+                    + before
+                    + b"NVX-LIFECYCLE-OK\r\n"
+                    + written[len(before) :],
+                )
+
+    def test_lifecycle_requires_the_byte_channels_bytes_in_order(self):
+        written = microvm_tests.LIFECYCLE_BYTE_CHANNEL_OUTPUT
+        console = "NVX-GUEST-BOOT-OK: alpine\r\nNVX-LIFECYCLE-OK\r\n"
+        for stderr, passes in (
+            # OpenVMM writes its own warnings to stderr too.
+            (FALLBACK_WARNING + written, True),
+            (b"", False),
+            # A terminal's output processing ends each line with CR LF.
+            (written.replace(b"\n", b"\r\n"), False),
+            (written[3:] + written[:3], False),
+        ):
+            with (
+                self.subTest(stderr=stderr),
+                patch.object(
+                    microvm_tests, "workload_boot_command", return_value=["vmm"]
+                ),
+                patch.object(
+                    microvm_tests,
+                    "run_guest_script",
+                    side_effect=_lifecycle_run(console, stderr),
+                ),
+                nullcontext()
+                if passes
+                else self.assertRaisesRegex(
+                    RuntimeError,
+                    "^OpenVMM's stderr lacks the byte channel's bytes "
+                    "00 0d 0a 7f ff 0a, in order; it ends with ",
+                ),
+            ):
+                microvm_tests.run_lifecycle(
+                    Path("openvmm"),
+                    Path("vmlinux"),
+                    Path("initrd"),
+                    "kvm",
+                    memory_mib=128,
+                    timeout=45,
+                    log_path=Path("lifecycle.log"),
+                )
 
     def test_lifecycle_script_exits_on_unexpected_command_failure(self):
         shell = _posix_shell()
@@ -7603,14 +10018,14 @@ class MicrovmTests(unittest.TestCase):
             ["NVX-LIFECYCLE-FAIL code=1", "NVX-EXIT 1"],
         )
 
-    def test_lifecycle_script_ends_its_debug_port_line(self):
+    def test_lifecycle_script_writes_the_bytes_that_the_scenario_checks(self):
         shell = _posix_shell()
         if shell is None:
             self.skipTest("POSIX shell is unavailable")
         script = microvm_tests._read_script("lifecycle.sh")
         tail = script[script.index("for octal in") : script.index("nvx-exit 0")]
-        # OpenVMM prints the debug port's bytes in the console stream, where
-        # the staged script prints its marker right after them.
+        # With dd as cat, the bytes that the script writes to the byte
+        # channel reach stdout, before its marker.
         result = subprocess.run(
             [shell],
             input=b"dd() { cat; }\n" + tail.encode(),
@@ -7619,12 +10034,67 @@ class MicrovmTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(
-            microvm_tests.contains_output_line(
-                result.stdout, microvm_tests.LIFECYCLE_COMPLETION_MARKER
-            ),
+        self.assertEqual(
             result.stdout,
+            microvm_tests.LIFECYCLE_BYTE_CHANNEL_OUTPUT
+            + microvm_tests.LIFECYCLE_COMPLETION_MARKER
+            + b"\n",
         )
+
+    def test_lifecycle_script_checks_the_early_console(self):
+        shell = _posix_shell()
+        if shell is None:
+            self.skipTest("POSIX shell is unavailable")
+        script = microvm_tests._read_script("lifecycle.sh")
+        # The scenario runs the function that this test runs.
+        self.assertIn("\ncheck_early_console\n", script)
+        start = script.index("check_early_console() {\n")
+        end = script.index("\n}\n", start) + len("\n}\n")
+        function = script[start:end]
+
+        def unknown(parameters: str) -> str:
+            return (
+                f'Unknown kernel command line parameters "{parameters}", '
+                "will be passed to user space."
+            )
+
+        enabled = "printk: legacy bootconsole [earlyxe90] enabled"
+        disabled = "printk: legacy bootconsole [earlyxe90] disabled"
+        others = unknown("nvx_lifecycle=oneshot")
+        passed_on = unknown("earlycon=xe9 nvx_lifecycle=oneshot")
+        for lines, code in (
+            ((enabled, others, disabled), None),
+            ((others, disabled), 44),
+            ((enabled, others), 45),
+            ((enabled, passed_on, disabled), 46),
+        ):
+            with self.subTest(code=code):
+                log = "".join(f"[    0.000000] {line}\n" for line in lines)
+                result = subprocess.run(
+                    [shell],
+                    input=(
+                        "set -eu\n"
+                        'fail() { echo "NVX-LIFECYCLE-FAIL code=$1"; exit "$1"; }\n'
+                        f"dmesg() {{ cat <<'NVX_LOG'\n{log}NVX_LOG\n}}\n"
+                        f"{function}check_early_console\n"
+                        "echo NVX-EARLY-CONSOLE-OK\n"
+                    ),
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                )
+                if code is None:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(
+                        result.stdout.splitlines(), ["NVX-EARLY-CONSOLE-OK"]
+                    )
+                else:
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertEqual(
+                        result.stdout.splitlines(),
+                        [f"NVX-LIFECYCLE-FAIL code={code}"],
+                    )
 
     def test_smp_uses_requested_processor_count(self):
         text = (
@@ -7912,7 +10382,7 @@ class MicrovmTests(unittest.TestCase):
         # network bootstrap.
         head = "earlycon=xe9 console=hvc0 reboot=t panic=-1 quiet loglevel=0"
         tail = (
-            "nr_cpus=1 virtio_mmio.device=0x1000@0xd0000000:5 virtnet_ip=10.0.0.2 "
+            "nr_cpus=1 virtio_mmio.device=0x1000@0xd0000000:16 virtnet_ip=10.0.0.2 "
             "virtnet_mask=255.255.255.0 virtnet_gw=10.0.0.1 "
             "virtnet_ip6=fd00::a00:2/120 virtnet_gw6=fd00::a00:1"
         )
@@ -8212,14 +10682,14 @@ class MicrovmTests(unittest.TestCase):
                     patch.object(
                         microvm_tests,
                         "compile_egress_policy",
-                        return_value=nvx_rs.EgressRules(allow=(), deny=()),
+                        return_value=nvx_cli.EgressRules(allow=(), deny=()),
                     ),
                     patch.object(
                         microvm_tests.threading,
                         "Thread",
                         side_effect=ImmediateThread,
                     ),
-                    patch.object(nvx_rs, "require_binary", return_value=_FAKE_NVX_RS),
+                    patch.object(nvx_cli, "require_binary", return_value=_FAKE_NVX),
                 ):
                     wait = openvmm_process.return_value.__enter__.return_value.wait
                     wait.side_effect = (
@@ -8282,7 +10752,7 @@ class MicrovmTests(unittest.TestCase):
                             encoding="utf-8"
                         )
                     )
-                    self.assertEqual(results["interface"], "nvx-rs run")
+                    self.assertEqual(results["interface"], "nvx run")
                     self.assertEqual(
                         results["observed"]["allowed"],
                         ["tcp:start", "tcp:end", "udp:start", "udp:end"],
@@ -8366,7 +10836,7 @@ class MicrovmTests(unittest.TestCase):
                         patch.object(
                             microvm_tests,
                             "compile_egress_policy",
-                            return_value=nvx_rs.EgressRules(allow=(), deny=()),
+                            return_value=nvx_cli.EgressRules(allow=(), deny=()),
                         ),
                         patch.object(
                             microvm_tests.threading,
@@ -8573,7 +11043,7 @@ class MicrovmTests(unittest.TestCase):
                 )
             ]
             self.assertEqual(run_guest_script.call_count, len(names))
-            public_run = nvx_rs.command_line(("run",))
+            public_run = nvx_cli.command_line(("run",))
             for call, name in zip(run_guest_script.call_args_list, names, strict=True):
                 policy_path = output_dir / f"l3-l4-egress-{name}-policy.json"
                 self.assertEqual(
@@ -8820,6 +11290,56 @@ class MicrovmTests(unittest.TestCase):
                 reserved.close.assert_called_once_with()
         self.assertEqual(len(created), 10)
 
+    def test_egress_scenario_ports_listen_on_host_loopback_alone(self):
+        # The guest reaches these ports at its gateway, which maps to host
+        # loopback, so no other host address may reach them (#1663).
+        reserved: list[socket.socket] = []
+        try:
+            for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                reserved += microvm_tests._bind_consecutive_ports(kind, 2)
+            for endpoints in microvm_tests._bind_dual_protocol_ports(2):
+                reserved += endpoints
+
+            self.assertEqual(len(reserved), 8)
+            self.assertEqual(
+                {endpoint.getsockname()[0] for endpoint in reserved}, {"127.0.0.1"}
+            )
+        finally:
+            for endpoint in reserved:
+                endpoint.close()
+
+    def test_network_scenario_listeners_listen_on_host_loopback_alone(self):
+        # The guest reaches these listeners at its gateway, which maps to host
+        # loopback, so no other host address may reach them (#1663).
+        for run in (
+            microvm_tests.run_directional_network_policy,
+            microvm_tests.run_network_snapshot,
+        ):
+            sockets = _RecordedSockets()
+            with (
+                self.subTest(scenario=run.__name__),
+                tempfile.TemporaryDirectory() as temporary,
+                patch.object(microvm_tests.socket, "socket", sockets.socket_type),
+                patch.object(
+                    microvm_tests,
+                    "OpenvmmProcess",
+                    side_effect=RuntimeError("stopped before boot"),
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "stopped before boot"):
+                    run(
+                        Path("openvmm"),
+                        Path("kernel"),
+                        Path("initrd"),
+                        "whp",
+                        memory_mib=128,
+                        timeout=0.5,
+                        output_dir=Path(temporary),
+                    )
+                self.assertEqual(
+                    {address[0] for _, address in sockets.bound}, {"127.0.0.1"}
+                )
+
     def test_runner_dispatches_l3_l4_egress_protocols(self):
         def require(path: Path, _description: str) -> Path:
             return path
@@ -9017,14 +11537,14 @@ class MicrovmTests(unittest.TestCase):
 
         def public_dry_run(command: list[str], **kwargs: Any) -> object:
             if "--dry-run" not in command:
-                # nvx-rs, which compiles each policy.
+                # nvx, which compiles each policy.
                 return cast(object, run_process(command, **kwargs))
             if nvx_accepts == policy_name(command):
                 return MagicMock(returncode=0, stderr=b"")
             path = Path(command[command.index("--network-egress-policy-file") + 1])
             try:
-                nvx_rs.compile_egress_policy(path)
-            except nvx_rs.NvxRsError as error:
+                nvx_cli.compile_egress_policy(path)
+            except nvx_cli.NvxError as error:
                 return MagicMock(
                     returncode=1, stderr=f"error[{error.code}]: {error}\n".encode()
                 )
@@ -9084,7 +11604,7 @@ class MicrovmTests(unittest.TestCase):
             ]
             self.assertEqual(run_guest_script.call_count, len(names))
             public_run = [
-                *nvx_rs.command_line(("run",)),
+                *nvx_cli.command_line(("run",)),
                 "--guest",
                 "alpine",
                 "--hypervisor",
@@ -9150,7 +11670,7 @@ class MicrovmTests(unittest.TestCase):
             self.assertEqual(
                 rejected, ["192.0.2.1:tcp:20003-20001", "192.0.2.1:udp:-20003"]
             )
-            # The other calls are nvx-rs, which compiles each case's policy.
+            # The other calls are nvx, which compiles each case's policy.
             dry_runs = [
                 call.args[0]
                 for call in nvx_run.call_args_list
@@ -9663,7 +12183,7 @@ class MicrovmTests(unittest.TestCase):
                 20001,
             )
             self.assertEqual(run_guest_script.call_count, len(cases))
-            public_run = nvx_rs.command_line(("run",))
+            public_run = nvx_cli.command_line(("run",))
             for call, case in zip(run_guest_script.call_args_list, cases, strict=True):
                 policy_path = output_dir / f"ipv6-egress-{case.name}-policy.json"
                 self.assertEqual(
@@ -9727,6 +12247,8 @@ class MicrovmTests(unittest.TestCase):
                     [
                         "--network-profile",
                         "portable",
+                        "--virtio-console",
+                        "console",
                         "--network-egress",
                         "deny",
                         "--network-egress-allow",
@@ -10183,6 +12705,680 @@ class MicrovmTests(unittest.TestCase):
             run_guest_script.call_args.args[2],
             microvm_tests.SANDBOX_BLOCKS_COMPLETION_MARKER,
         )
+
+    @staticmethod
+    def _virtio_report(
+        devices: dict[int, tuple[int, Collection[int]]],
+    ) -> str:
+        """Returns the guest's report of `devices`, by the base of their MMIO
+        windows, as the virtio-features scenario's script prints it, with
+        128-character feature strings and the console's carriage returns."""
+        lines = ["NVX-GUEST-SCRIPT-START echo is not a report"]
+        for base, (device_id, features) in devices.items():
+            bits = "".join("1" if bit in features else "0" for bit in range(128))
+            lines.append(
+                f"NVX-VIRTIO-FEATURES base={base:#x} device={device_id:#06x} "
+                f"features={bits}\r"
+            )
+        lines.append("NVX-VIRTIO-FEATURES-OK\r")
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _documented_devices() -> dict[int, tuple[int, Collection[int]]]:
+        return {
+            base: (device.device_id, device.features)
+            for base, device in microvm_tests.MICROVM_VIRTIO_DEVICES.items()
+        }
+
+    def test_virtio_features_attach_every_fixed_device(self):
+        report = self._virtio_report(self._documented_devices())
+        with (
+            patch.object(
+                microvm_tests,
+                "workload_boot_command",
+                return_value=["openvmm", "boot"],
+            ) as boot_command,
+            patch.object(
+                microvm_tests,
+                "run_guest_script",
+                return_value={"text": report, "output": report},
+            ) as run_guest_script,
+        ):
+            microvm_tests.run_virtio_features(
+                Path("openvmm"),
+                Path("vmlinux"),
+                Path("initrd"),
+                "kvm",
+                memory_mib=128,
+                timeout=60,
+                log_path=Path("virtio-features.log"),
+            )
+
+        self.assertEqual(
+            boot_command.call_args.kwargs["network"],
+            microvm_tests.VIRTIO_FEATURES_NETWORK,
+        )
+        command = run_guest_script.call_args.args[0]
+        self.assertNotIn("boot_console", boot_command.call_args.kwargs)
+        self.assertEqual(command[2:4], ["--microvm-control-console", "none"])
+        blocks = [
+            command[index + 1]
+            for index, value in enumerate(command)
+            if value == "--microvm-sandbox-block"
+        ]
+        self.assertEqual(len(blocks), 2)
+        self.assertTrue(blocks[0].startswith("distro:file:"))
+        self.assertTrue(blocks[0].endswith(",ro"))
+        self.assertTrue(blocks[1].startswith("scratch:file:"))
+        self.assertFalse(blocks[1].endswith(",ro"))
+        self.assertEqual(
+            run_guest_script.call_args.args[2],
+            microvm_tests.VIRTIO_FEATURES_COMPLETION_MARKER,
+        )
+
+    def test_virtio_features_fail_on_the_features_of_microvm_abi_2(self):
+        # ABI 2 offered access-platform on every device but the NIC, and the
+        # console size on both consoles.
+        devices = self._documented_devices()
+        for base, (device_id, features) in list(devices.items()):
+            if device_id != 1:
+                devices[base] = (device_id, {*features, 33})
+            if device_id == 3:
+                devices[base] = (device_id, {*devices[base][1], 0})
+        report = self._virtio_report(devices)
+        with (
+            patch.object(
+                microvm_tests,
+                "workload_boot_command",
+                return_value=["openvmm", "boot"],
+            ),
+            patch.object(
+                microvm_tests,
+                "run_guest_script",
+                return_value={"text": report, "output": report},
+            ),
+            self.assertRaises(RuntimeError) as raised,
+        ):
+            microvm_tests.run_virtio_features(
+                Path("openvmm"),
+                Path("vmlinux"),
+                Path("initrd"),
+                "whp",
+                memory_mib=128,
+                timeout=60,
+                log_path=Path("virtio-features.log"),
+            )
+        message = str(raised.exception)
+        self.assertIn(
+            "Host filesystem at 0xd0001000 negotiated feature bits 33 besides its "
+            "documented ones",
+            message,
+        )
+        self.assertIn(
+            "Boot console at 0xd0002000 negotiated feature bits 0, 33 besides",
+            message,
+        )
+        self.assertIn(
+            "Control console at 0xd0007000 negotiated feature bits 0, 33 besides",
+            message,
+        )
+        self.assertIn(
+            "`distro` block at 0xd0003000 negotiated feature bits 33", message
+        )
+        self.assertIn(
+            "`scratch` block at 0xd0006000 negotiated feature bits 33", message
+        )
+        self.assertNotIn("Network", message)
+
+    def test_virtio_features_name_each_departure_from_the_guide(self):
+        accepted = self._virtio_report(self._documented_devices())
+        microvm_tests.check_virtio_features(accepted)
+        cases: list[tuple[str, dict[int, tuple[int, Collection[int]]], str]] = []
+        missing = self._documented_devices()
+        del missing[0xD000_0000]
+        cases.append(("missing", missing, "no Network is reported at 0xd0000000"))
+        unknown = self._documented_devices()
+        unknown[0xD000_4000] = (2, {28, 29, 32})
+        cases.append(
+            ("unknown", unknown, "an unexpected virtio device 2 is at 0xd0004000")
+        )
+        kind = self._documented_devices()
+        kind[0xD000_2000] = (2, kind[0xD000_2000][1])
+        cases.append(
+            (
+                "kind",
+                kind,
+                "Boot console at 0xd0002000 is virtio device 2, not 3",
+            )
+        )
+        lacking = self._documented_devices()
+        lacking[0xD000_3000] = (2, {2, 6, 9, 10, 28, 29, 32})
+        cases.append(
+            (
+                "lacking",
+                lacking,
+                "`distro` block at 0xd0003000 lacks feature bits 5",
+            )
+        )
+        for name, devices, problem in cases:
+            with (
+                self.subTest(name=name),
+                self.assertRaisesRegex(RuntimeError, re.escape(problem)),
+            ):
+                microvm_tests.check_virtio_features(self._virtio_report(devices))
+        with self.assertRaisesRegex(RuntimeError, "is reported twice"):
+            microvm_tests.check_virtio_features(accepted + accepted)
+        for line in (
+            "NVX-VIRTIO-FEATURES base=0xd0000000 device=0x0001",
+            "NVX-VIRTIO-FEATURES base=0xd0000000 device=0x0001 features=01x",
+            "NVX-VIRTIO-FEATURES base=d0000000z device=0x0001 features=01",
+            "NVX-VIRTIO-FEATURES base",
+        ):
+            with (
+                self.subTest(line=line),
+                self.assertRaisesRegex(RuntimeError, "malformed virtio device report"),
+            ):
+                microvm_tests.check_virtio_features(accepted + line + "\n")
+
+    def test_virtio_devices_are_the_architecture_guides(self):
+        # Table 2.7 places each fixed device, and Table 2.8 lists its device ID
+        # and its feature bits, by number and by name.
+        guide = (
+            BuildConstants.REPO_ROOT
+            / "doc"
+            / "design"
+            / "2.5-device-topology-transport-and-discovery.md"
+        ).read_text(encoding="utf-8")
+
+        def table(number: str) -> list[list[str]]:
+            caption = f"**Table {number}.**"
+            lines = guide[guide.index(caption) :].splitlines()[2:]
+            rows: list[list[str]] = []
+            for line in lines[2:]:
+                if not line.startswith("|"):
+                    break
+                rows.append([cell.strip() for cell in line.strip("|").split("|")])
+            return rows
+
+        names = {
+            "VIRTIO_NET_F_MAC": 5,
+            "VIRTIO_BLK_F_SEG_MAX": 2,
+            "VIRTIO_BLK_F_RO": 5,
+            "VIRTIO_BLK_F_BLK_SIZE": 6,
+            "VIRTIO_BLK_F_FLUSH": 9,
+            "VIRTIO_BLK_F_TOPOLOGY": 10,
+            "VIRTIO_F_INDIRECT_DESC": 28,
+            "VIRTIO_F_EVENT_IDX": 29,
+            "VIRTIO_F_VERSION_1": 32,
+        }
+        bases = {
+            row[0]: int(row[2].strip("`").split("..")[0], 16) for row in table("2.7")
+        }
+        irqs = {row[0]: int(row[3]) for row in table("2.7")}
+        documented: dict[int, microvm_tests.MicrovmVirtioDevice] = {}
+        for device, device_id, bits, features in table("2.8"):
+            numbers = frozenset(int(bit) for bit in bits.split(", "))
+            self.assertEqual(
+                frozenset(names[name.strip("`")] for name in features.split(", ")),
+                numbers,
+                device,
+            )
+            documented[bases[device]] = microvm_tests.MicrovmVirtioDevice(
+                device, int(device_id), numbers, irqs[device]
+            )
+        self.assertEqual(documented, microvm_tests.MICROVM_VIRTIO_DEVICES)
+        # The device of window n, n windows of 4 KiB past 0xd0000000, has IOAPIC
+        # input 16 + n, past the ISA IRQs.
+        for base, device in documented.items():
+            self.assertEqual(device.irq, 16 + (base - 0xD000_0000) // 0x1000, device)
+
+    @staticmethod
+    def _interrupt_report(
+        steps: dict[str, dict[int, tuple[str, int, int]]],
+        *,
+        chip: str = "IO-APIC",
+        trigger: str = "edge",
+        shared: str = "",
+        unhandled: Mapping[int, int] | None = None,
+        errors: tuple[int, int, int] | None = (0, 0, 0),
+    ) -> str:
+        """Returns the interrupt-map scenario's report of `steps`: after each
+        step, each device by the base of its window, with its name, interrupt,
+        interrupt count, and count of interrupts that found no work, which
+        `unhandled` gives by base and is otherwise 0, as the scenario's script
+        prints it, with the console's carriage returns."""
+        lines = ["NVX-GUEST-SCRIPT-START echo is not a report"]
+        for step, devices in steps.items():
+            for base, (name, irq, count) in devices.items():
+                actions = name + (f",{shared}" if shared else "")
+                lines.append(
+                    f"NVX-INTERRUPT-MAP step={step} base={base:#x} device={name} "
+                    f"irq={irq} chip={chip} hwirq={irq} type={trigger} "
+                    f"actions={actions} count={count} "
+                    f"unhandled={(unhandled or {}).get(base, 0)}\r"
+                )
+        if errors is not None:
+            lines.append(
+                f"NVX-INTERRUPT-MAP-ERRORS err={errors[0]} mis={errors[1]} "
+                f"spu={errors[2]}\r"
+            )
+        lines.append("NVX-INTERRUPT-MAP-OK\r")
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _documented_interrupts(
+        bases: Collection[int], step: str, count: int
+    ) -> dict[str, dict[int, tuple[str, int, int]]]:
+        return {
+            step: {
+                base: (
+                    f"virtio{index}",
+                    microvm_tests.MICROVM_VIRTIO_DEVICES[base].irq,
+                    count,
+                )
+                for index, base in enumerate(sorted(bases))
+            }
+        }
+
+    def _check_interrupts(self, report: str) -> None:
+        steps, errors = microvm_tests.parse_interrupt_map(report)
+        microvm_tests.check_interrupt_map(
+            steps, errors, microvm_tests.MICROVM_VIRTIO_DEVICES, before="boot"
+        )
+
+    def test_interrupt_map_names_each_departure_from_the_guide(self):
+        bases = microvm_tests.MICROVM_VIRTIO_DEVICES
+        accepted = {
+            **self._documented_interrupts(bases, "boot", 1),
+            **self._documented_interrupts(bases, "traffic", 5),
+        }
+        self._check_interrupts(self._interrupt_report(accepted))
+        # Interrupts that found no work are reported, not checked: a console's
+        # driver polls for its output, so nearly all of its interrupts find
+        # none, and the NIC's polling can leave one too.
+        self._check_interrupts(
+            self._interrupt_report(
+                accepted,
+                unhandled={0xD000_0000: 1, 0xD000_2000: 4177, 0xD000_7000: 1},
+            )
+        )
+
+        # ABI 2 put each device on an ISA IRQ, and the NIC on 10 on KVM.
+        isa = {0xD000_0000: 10, 0xD000_1000: 6, 0xD000_2000: 7}
+        abi_2 = {
+            step: {
+                base: (name, isa.get(base, irq), count)
+                for base, (name, irq, count) in devices.items()
+            }
+            for step, devices in accepted.items()
+        }
+        with self.assertRaises(RuntimeError) as raised:
+            self._check_interrupts(self._interrupt_report(abi_2))
+        message = str(raised.exception)
+        self.assertIn("Network at 0xd0000000 interrupts on IRQ 10, not 16", message)
+        self.assertIn(
+            "Host filesystem at 0xd0001000 interrupts on IRQ 6, not 17", message
+        )
+        self.assertIn("Boot console at 0xd0002000 interrupts on IRQ 7, not 18", message)
+        self.assertNotIn("`distro` block", message)
+
+        quiet = {
+            **accepted,
+            "traffic": {
+                base: (name, irq, 1 if base == 0xD000_6000 else count)
+                for base, (name, irq, count) in accepted["traffic"].items()
+            },
+        }
+        missing = {
+            step: {
+                base: entry for base, entry in devices.items() if base != 0xD000_3000
+            }
+            for step, devices in accepted.items()
+        }
+        unknown = {
+            step: {**devices, 0xD000_4000: ("virtio9", 20, 1)}
+            for step, devices in accepted.items()
+        }
+        for name, report, problem in (
+            (
+                "level",
+                self._interrupt_report(accepted, trigger="level"),
+                "Network's IRQ 16 is level-triggered",
+            ),
+            (
+                "pic",
+                self._interrupt_report(accepted, chip="XT-PIC"),
+                "Network's IRQ 16 is input 16 of XT-PIC, not the IOAPIC input of "
+                "its number",
+            ),
+            (
+                "shared",
+                self._interrupt_report(accepted, shared="rtc0"),
+                "Control console shares IRQ 23, whose handlers are virtio5,rtc0",
+            ),
+            (
+                "quiet",
+                self._interrupt_report(quiet),
+                "`scratch` block's IRQ 22 fired 1 times after step boot and 1 "
+                "after step traffic",
+            ),
+            (
+                "missing",
+                self._interrupt_report(missing),
+                "no `distro` block is reported at 0xd0003000 after step boot",
+            ),
+            (
+                "unknown",
+                self._interrupt_report(unknown),
+                "an unexpected device virtio9 at 0xd0004000 is reported after step "
+                "boot",
+            ),
+            (
+                "errors",
+                self._interrupt_report(accepted, errors=(2, 1, 0)),
+                "/proc/interrupts counts 2 APIC errors or spurious PIC interrupts "
+                "(ERR), 1 misrouted IOAPIC interrupts (MIS), and 0 spurious APIC "
+                "interrupts (SPU)",
+            ),
+            (
+                "spurious",
+                self._interrupt_report(accepted, errors=(0, 0, 3)),
+                "and 3 spurious APIC interrupts (SPU)",
+            ),
+            (
+                "no errors",
+                self._interrupt_report(accepted, errors=None),
+                "the guest reported no ERR, MIS, and SPU counts",
+            ),
+            (
+                "no traffic",
+                self._interrupt_report({"boot": accepted["boot"]}),
+                "no device is reported after step traffic",
+            ),
+        ):
+            with (
+                self.subTest(name=name),
+                self.assertRaisesRegex(RuntimeError, re.escape(problem)),
+            ):
+                self._check_interrupts(report)
+        for line in (
+            "NVX-INTERRUPT-MAP step=boot base=0xd0000000 device=virtio0 irq=16",
+            "NVX-INTERRUPT-MAP step=boot base=0xd0000000 device=virtio0 irq=x "
+            "chip=IO-APIC hwirq=16 type=edge actions=virtio0 count=1 unhandled=0",
+            "NVX-INTERRUPT-MAP step=boot base=0xd0000000 device=virtio0 irq=16 "
+            "chip=IO-APIC hwirq=16 type=edge actions=virtio0 count=1",
+            "NVX-INTERRUPT-MAP-ERRORS err=0 mis=0",
+        ):
+            with (
+                self.subTest(line=line),
+                self.assertRaisesRegex(RuntimeError, "malformed interrupt-map report"),
+            ):
+                microvm_tests.parse_interrupt_map(line + "\n")
+        report = self._interrupt_report(accepted)
+        with self.assertRaisesRegex(RuntimeError, "is reported twice after step boot"):
+            microvm_tests.parse_interrupt_map(report + report)
+
+    def test_interrupt_map_boots_every_device_and_restores_the_nic_share_and_console(
+        self,
+    ):
+        bases = microvm_tests.MICROVM_VIRTIO_DEVICES
+        snapshot_bases = microvm_tests.INTERRUPT_MAP_SNAPSHOT_DEVICES
+        cold = self._interrupt_report(
+            {
+                **self._documented_interrupts(bases, "boot", 1),
+                **self._documented_interrupts(bases, "traffic", 5),
+            }
+        )
+        captured = self._interrupt_report(
+            self._documented_interrupts(snapshot_bases, "boot", 3), errors=None
+        ).replace("NVX-INTERRUPT-MAP-OK", "NVX-INTERRUPT-MAP-CAPTURE")
+        # The NIC's polling can leave an interrupt without work after a
+        # restore, which the comparison with the capture ignores.
+        restored = self._interrupt_report(
+            {
+                **self._documented_interrupts(snapshot_bases, "restore", 3),
+                **self._documented_interrupts(snapshot_bases, "traffic", 9),
+            },
+            unhandled={0xD000_0000: 1},
+        )
+        launched: list[list[str]] = []
+        staged: list[str] = []
+
+        class FakeProcess:
+            def __init__(self, command: list[str], _log_path: Path) -> None:
+                launched.append(command)
+                self.command = command
+
+            def __enter__(self) -> "FakeProcess":
+                return self
+
+            def __exit__(self, *_exception: object) -> None:
+                return None
+
+            def wait_for(self, _marker: bytes, _timeout: float) -> None:
+                return None
+
+            def send_bytes(self, data: bytes) -> None:
+                staged.append(data.decode())
+
+            def wait(self, _timeout: float) -> openvmm_process.OpenvmmProcessResult:
+                output = restored if "--restore-snapshot" in self.command else captured
+                return openvmm_process.OpenvmmProcessResult(0, output.encode())
+
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(
+                microvm_tests,
+                "run_guest_script",
+                return_value={"text": cold, "output": cold},
+            ) as run_guest_script,
+            patch.object(microvm_tests, "OpenvmmProcess", FakeProcess),
+        ):
+            microvm_tests.run_interrupt_map(
+                Path("openvmm"),
+                Path("vmlinux"),
+                Path("initrd"),
+                "whp",
+                memory_mib=128,
+                timeout=60,
+                output_dir=Path(temporary),
+            )
+
+        command, script, marker = run_guest_script.call_args.args
+        self.assertEqual(marker, microvm_tests.INTERRUPT_MAP_COMPLETION_MARKER)
+        self.assertIn("--net", command)
+        self.assertTrue(command[command.index("--mount") + 1].startswith("/mnt/share,"))
+        self.assertEqual(
+            command[command.index("--virtio-console") + 1 :][:3],
+            ["console", "--microvm-control-console", "none"],
+        )
+        self.assertEqual(command.count("--microvm-sandbox-block"), 2)
+        self.assertIn('[ "$(bound_devices)" -eq 6 ]', script)
+        self.assertNotIn("nvx-snapshot", script)
+        capture, restore = launched
+        self.assertIn("--snapshot-destination", capture)
+        self.assertNotIn("--microvm-sandbox-block", capture)
+        self.assertEqual(capture[capture.index("--virtio-console") + 1], "console")
+        self.assertEqual(restore[restore.index("--virtio-console") + 1], "console")
+        self.assertEqual(
+            restore[restore.index("--mount") + 1], capture[capture.index("--mount") + 1]
+        )
+        self.assertEqual(restore[restore.index("--network-profile") + 1], "portable")
+        self.assertIn('[ "$(bound_devices)" -eq 3 ]', staged[0])
+        self.assertIn(
+            "echo NVX-INTERRUPT-MAP-CAPTURE\nnvx-snapshot\nreport restore\n", staged[0]
+        )
+
+        # A restore whose interrupts differ from those before the capture fails.
+        restored = restored.replace("irq=17 ", "irq=21 ").replace(
+            "hwirq=17", "hwirq=21"
+        )
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(
+                microvm_tests,
+                "run_guest_script",
+                return_value={"text": cold, "output": cold},
+            ),
+            patch.object(microvm_tests, "OpenvmmProcess", FakeProcess),
+            self.assertRaisesRegex(
+                RuntimeError, "Host filesystem at 0xd0001000 interrupts on IRQ 21"
+            ),
+        ):
+            microvm_tests.run_interrupt_map(
+                Path("openvmm"),
+                Path("vmlinux"),
+                Path("initrd"),
+                "kvm",
+                memory_mib=128,
+                timeout=60,
+                output_dir=Path(temporary),
+            )
+
+    def test_interrupt_map_attaches_the_control_console_to_its_broker(self):
+        # The control console's driver can take back every buffer of its
+        # output before the device reads its used event, which skips the
+        # interrupt of every write (#1400). The guest therefore makes the
+        # console interrupt with input: the broker's answer to the bootstrap
+        # GuestAttach record, whose bytes are OpenVMM's vector.
+        vectors = (
+            BuildConstants.REPO_ROOT
+            / "nvx"
+            / "tests"
+            / "vectors"
+            / "openvmm"
+            / "control_session_protocol_vectors.txt"
+        )
+        (guest_attach,) = (
+            bytes.fromhex(line.split("|")[1])
+            for line in vectors.read_text(encoding="utf-8").splitlines()
+            if line.startswith("GUEST_ATTACH|")
+        )
+        self.assertEqual(microvm_tests.INTERRUPT_MAP_GUEST_ATTACH, guest_attach)
+
+        for devices in (
+            len(microvm_tests.MICROVM_VIRTIO_DEVICES),
+            len(microvm_tests.INTERRUPT_MAP_SNAPSHOT_DEVICES),
+        ):
+            script = microvm_tests._interrupt_map_script(devices, capture="")
+            self.assertNotIn("@", script)
+            # Each attach of the control console's step writes the record to
+            # the console held open, raw, and silent until its interrupt.
+            steps = re.findall(
+                r"\{ stty raw -echo <&3 && printf '([^']*)' >&3 &&\n"
+                r' +await_irq "\$irq" "\$fired" &&\n',
+                script,
+            )
+            self.assertEqual(len(steps), 1)
+            self.assertRegex(steps[0], r"^(\\[0-7]{3})+$")
+            written = bytes(
+                int(escape, 8) for escape in re.findall(r"\\([0-7]{3})", steps[0])
+            )
+            self.assertEqual(written, guest_attach)
+            self.assertEqual(script.count("/dev/hvc2"), 1)
+
+    def _run_control_console_traffic(
+        self, interrupting_attach: int | None
+    ) -> _ControlConsoleRun:
+        """Run the interrupt-map script's traffic through a control console
+        whose attach `interrupting_attach` is the first to interrupt, or none
+        if None, and return what the guest printed, how many times it
+        attached and rebound the console's driver, and its exit status."""
+        shell = _posix_shell()
+        if shell is None:
+            self.skipTest("POSIX shell is unavailable")
+        script = microvm_tests._interrupt_map_script(
+            len(microvm_tests.MICROVM_VIRTIO_DEVICES), capture=""
+        )
+        functions = script[: script.index("\ntries=0\n")]
+        functions = functions.replace(
+            "/sys/bus/virtio/devices/virtio*", '"$root"/devices/virtio*'
+        )
+        functions = functions.replace("/dev/hvc2", '"$root/hvc2"')
+        functions = functions.replace("nvx-exit", "nvx_exit")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            driver = root / "devices" / "virtio5" / "driver"
+            driver.mkdir(parents=True)
+            for name in ("count", "attaches", "rebinds"):
+                (root / name).write_text("0\n", encoding="ascii")
+            result = subprocess.run(
+                [shell, "-s", "--", temporary, str(interrupting_attach or 0)],
+                input=(
+                    "root=$1\nfire_at=$2\n"
+                    f"{functions}\n"
+                    "nvx_exit() { :; }\n"
+                    "device_base() { echo d0007000; }\n"
+                    "device_irq() { echo 23; }\n"
+                    'irq_count() { cat "$root/count"; }\n'
+                    # The attach `fire_at` interrupts; await_irq returns at
+                    # once.
+                    "await_irq() {\n"
+                    '    if [ "$fire_at" -gt 0 ] &&\n'
+                    '        [ "$(cat "$root/attaches")" -ge "$fire_at" ]; then\n'
+                    '        echo 1 >"$root/count"\n'
+                    "    fi\n"
+                    "}\n"
+                    "stty() {\n"
+                    '    [ "$*" = "raw -echo" ] || return 0\n'
+                    '    echo $(($(cat "$root/attaches") + 1)) >"$root/attaches"\n'
+                    "}\n"
+                    # Each rebind resets the console, which the bind records.
+                    'rebound() { echo $(($(cat "$root/rebinds") + 1)) >"$root/rebinds"; }\n'
+                    "traffic\n"
+                ).replace(
+                    'echo "$name" >"$driver/bind"',
+                    'echo "$name" >"$driver/bind" && rebound',
+                ),
+                text=True,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            return _ControlConsoleRun(
+                returncode=result.returncode,
+                output=result.stdout + result.stderr,
+                attaches=int((root / "attaches").read_text(encoding="ascii")),
+                rebinds=int((root / "rebinds").read_text(encoding="ascii")),
+                unbound=_read_optional(driver / "unbind"),
+                bound=_read_optional(driver / "bind"),
+            )
+
+    def test_interrupt_map_reattaches_a_control_console_that_did_not_interrupt(self):
+        # The driver can take the broker's answer by polling before the
+        # device reads the used event, and the device then rightly skips the
+        # interrupt (#1825). The broker answers once per device reset, so the
+        # guest rebinds the console's driver and attaches again until an
+        # attach interrupts.
+        run = self._run_control_console_traffic(3)
+        self.assertEqual(run.returncode, 0, run.output)
+        self.assertEqual((run.attaches, run.rebinds), (3, 2), run.output)
+        self.assertEqual((run.unbound, run.bound), ("virtio5\n", "virtio5\n"))
+        quiet = re.findall(
+            r"^NVX-INTERRUPT-MAP-CONTROL-QUIET attach=(\d+) status=0x\S+ "
+            r"answer=\S+$",
+            run.output,
+            re.MULTILINE,
+        )
+        self.assertEqual(quiet, ["1", "2"], run.output)
+        self.assertNotIn("NVX-INTERRUPT-MAP-FAIL", run.output)
+
+        run = self._run_control_console_traffic(1)
+        self.assertEqual(run.returncode, 0, run.output)
+        self.assertEqual((run.attaches, run.rebinds), (1, 0), run.output)
+        self.assertNotIn("NVX-INTERRUPT-MAP-CONTROL-QUIET", run.output)
+
+    def test_interrupt_map_fails_a_control_console_that_never_interrupts(self):
+        # A control console whose interrupt reaches no handler of its own
+        # never interrupts, however many times the guest attaches.
+        run = self._run_control_console_traffic(None)
+        self.assertEqual(run.returncode, 37, run.output)
+        self.assertEqual((run.attaches, run.rebinds), (8, 7), run.output)
+        self.assertIn(
+            "NVX-INTERRUPT-MAP-QUIET base=0xd0007000 device=virtio5 irq=23 count=0\n",
+            run.output,
+        )
+        self.assertIn("NVX-INTERRUPT-MAP-FAIL code=37\n", run.output)
 
     def test_smp_snapshot_runs_the_warp_probe_after_each_restore(self):
         def measure(command: list[str], **kwargs: object) -> None:
@@ -11815,7 +15011,10 @@ class MicrovmTests(unittest.TestCase):
     def test_platform_network_refusal_rejects_an_expected_error_after_guest_entry(
         self,
     ):
-        error = b"fatal error: " + microvm_tests.PLATFORM_NETWORK_BUSY_FORWARD_REJECTION
+        error = (
+            microvm_tests.PLATFORM_NETWORK_BUSY_FORWARD_REJECTION
+            + b"failed to launch vm worker"
+        )
 
         def refuse(output: bytes) -> None:
             process = MagicMock()
@@ -11887,19 +15086,20 @@ class MicrovmTests(unittest.TestCase):
                         Path(temporary), fingerprints=fingerprints
                     )
 
-    def test_untiered_network_policy_script_reports_the_repair_and_serves_the_host(
+    def test_untiered_network_policy_script_reports_the_policy_and_serves_the_host(
         self,
     ):
         script = microvm_tests.untiered_network_policy_script(
-            allowed_port=40001, other_port=40002, guest_port=50001
+            allowed_port=40001, other_port=40002, guest_port=50001, timeout=59.5
         )
         self.assertNotRegex(script, r"@[A-Z0-9_]+@")
-        # The guest reports the resolver and the announcer that its repair set
-        # up, and probes both host services.
+        # The workload takes the number of the host's exchanges.
+        self.assertIn("\nexchanges=$1\n", script)
+        # The workload reports the resolver and the announcer that its
+        # activation set up, and probes both host services.
         self.assertIn("' /etc/resolv.conf 2>/dev/null) ||\n    resolver=none", script)
-        self.assertIn("if pidof nvx-ingress >/dev/null; then", script)
-        self.assertIn('"http://192.0.2.1:$2/$1"', script)
-        self.assertIn("wget -T 2 -qO /tmp/nvx-untiered-network-probe", script)
+        self.assertIn("if busybox pidof nvx-ingress >/dev/null; then", script)
+        self.assertIn('wget -T 2 -qO- "http://192.0.2.1:$2/$1"', script)
         self.assertIn("\nprobe allowed 40001\n", script)
         self.assertIn("\nprobe other 40002\n", script)
         self.assertIn(
@@ -11908,28 +15108,31 @@ class MicrovmTests(unittest.TestCase):
             + 'resolver=$resolver announcer=$announcer allowed=$allowed other=$other"',
             script,
         )
-        # The guest's server answers the host, one client at a time, as many
-        # as a restore's host reaches it through.
+        # The workload's server answers each client that the host exchanges a
+        # line with, which it waits for up to the scenario's timeout, or
+        # without one, holds its port while the host checks that nothing
+        # publishes it.
         ack = microvm_tests.HOST_LOOPBACK_TCP_ACK.decode().removesuffix("\n")
-        self.assertIn('while [ "$client" -lt 2 ]; do', script)
-        self.assertIn(f"printf '{ack}\\n' |\n            nc -l -p 50001 -w 20", script)
-        self.assertIn("printf '%04X' 50001", script)
-        # Once released, the guest waits for each line that the host sent,
-        # which the release may overtake, before it stops its server.
-        request = microvm_tests.HOST_LOOPBACK_TCP_REQUEST.decode().strip()
-        self.assertIn("read -r release exchanges ||", script)
+        self.assertIn('while [ "$client" -lt "$exchanges" ]; do', script)
         self.assertIn(
-            f'grep -qx {request} \\\n        "/tmp/nvx-untiered-network-inbound-$client"',
+            f"printf '{ack}\\n' |\n                busybox nc -l -p 50001 -w 60 ",
             script,
         )
-        self.assertLess(
-            script.index("read -r release exchanges"), script.index('kill "$server"')
+        self.assertIn("busybox nc -l -p 50001 </dev/null >/dev/null 2>&1 &", script)
+        self.assertIn("printf '%04X' 50001", script)
+        self.assertIn(
+            f"\n    sleep {microvm_tests.UNTIERED_NETWORK_HOLD_SECONDS}\n", script
         )
-        for marker in (
-            microvm_tests.UNTIERED_NETWORK_LISTENING_MARKER,
-            microvm_tests.UNTIERED_NETWORK_CHECKED,
-        ):
-            self.assertIn(marker.decode(), script)
+        # It checks each client's line once its server has served them all.
+        request = microvm_tests.HOST_LOOPBACK_TCP_REQUEST.decode().strip()
+        listening = microvm_tests.UNTIERED_NETWORK_LISTENING_MARKER.decode()
+        self.assertLess(
+            script.index(f"echo {listening}"), script.index('wait "$server"')
+        )
+        self.assertLess(
+            script.index('wait "$server"'),
+            script.index(f'grep -qx {request} "$inbound/$client"'),
+        )
         self.assertTrue(
             script.endswith(
                 'echo "'
@@ -11941,6 +15144,17 @@ class MicrovmTests(unittest.TestCase):
             'echo "' + microvm_tests.UNTIERED_NETWORK_FAILURE_MARKER.decode() + ' $1"',
             script,
         )
+
+    def test_untiered_network_policy_script_fits_one_argument_of_an_exec_request(
+        self,
+    ):
+        # A restore sends its workload as an exec request, whose arguments
+        # hold at most 4096 bytes each, so the longest script that the
+        # scenario renders must fit one.
+        script = microvm_tests.untiered_network_policy_script(
+            allowed_port=65535, other_port=65535, guest_port=65535, timeout=3600
+        )
+        self.assertLessEqual(len(script.encode()), 4096)
 
     def test_untiered_network_restores_name_what_their_policies_give_the_guest(self):
         restores = microvm_tests.untiered_network_restores(
@@ -11957,7 +15171,7 @@ class MicrovmTests(unittest.TestCase):
                     restore.forward,
                     restore.publication,
                     restore.exchanges,
-                    restore.network_settings,
+                    restore.one_off,
                 )
                 for restore in restores
             ],
@@ -11984,7 +15198,7 @@ class MicrovmTests(unittest.TestCase):
                     False,
                     "private-networks",
                     1,
-                    True,
+                    False,
                 ),
             ],
         )
@@ -12193,10 +15407,13 @@ class MicrovmTests(unittest.TestCase):
     def _simulate_untiered_network_guest(
         self, command: list[str], ports: dict[str, int]
     ) -> list[bytes]:
-        """Return the lines of the guest that ``command`` restores before its
-        release, after it requests each host service in ``ports`` that its
-        policy admits."""
-        policy = command[command.index("--restore-network-policy") + 1 :]
+        """Return the lines that the workload of the restore that ``command``
+        runs prints before it listens, after it requests each host service in
+        ``ports`` that its policy, the network options between
+        `--network-profile portable` and its `--entrypoint`, admits."""
+        policy = command[
+            command.index("--network-profile") + 2 : command.index("--entrypoint")
+        ]
         dns_server, announces, allowed, other = self._untiered_network_settings(
             policy, ports["allowed"]
         )
@@ -12215,10 +15432,7 @@ class MicrovmTests(unittest.TestCase):
             self.assertTrue(
                 answer.endswith(f"\r\n\r\nNVX-PLATFORM-NETWORK-{name}".encode())
             )
-        lines: list[bytes] = []
-        if dns_server is not None or announces:
-            lines.append(microvm_tests.UNTIERED_POST_RESTORE_MARKER)
-        lines.append(
+        return [
             microvm_tests.UNTIERED_NETWORK_REPORT_PREFIX
             + (
                 f"resolver={dns_server or 'none'} "
@@ -12226,50 +15440,81 @@ class MicrovmTests(unittest.TestCase):
                 f"allowed={'reached' if allowed else 'denied'} "
                 f"other={'reached' if other else 'denied'}"
             ).encode()
-        )
-        return lines
+        ]
 
     def _run_untiered_network_policy(
         self,
-        output_dir: Path,
+        root: Path,
         *,
         guest: Callable[[list[str], dict[str, int]], list[bytes]] | None = None,
+        cli: Callable[[tuple[str, ...]], subprocess.CompletedProcess[bytes] | None]
+        | None = None,
         fingerprints: Sequence[tuple[str, str, str]] | None = None,
+        processes: Sequence[tuple[int, ...]] | None = None,
         host_addresses: Sequence[str] = ("192.0.2.10",),
         accepts_tcp: bool = False,
         exchange: Callable[[str, int, float], None] | None = None,
+        hold: Callable[..., None] | None = None,
+        record: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Run the scenario with a simulated OpenVMM, whose restores request
-        the scenario's real host services as their policies admit, on a host
-        whose addresses other than loopback are ``host_addresses``, through
-        which a TCP connection completes if ``accepts_tcp``, and with
-        ``exchange`` standing for each exchange with the guest's server, and
-        return its calls."""
-        captures: list[tuple[list[str], dict[str, Any]]] = []
+        """Run the scenario in ``root``, with a simulated nvx, whose
+        restores' workloads request the scenario's real host services as their
+        policies admit, and which ``cli`` may answer first, on a host whose
+        OpenVMM processes are ``processes``, whose addresses other than
+        loopback are ``host_addresses``, through which a TCP connection
+        completes if ``accepts_tcp``, with ``exchange`` standing for each
+        exchange with the workload's server, and ``hold`` for the check that
+        the host checked a port within the guest's hold of it, which passes
+        unless given; return its calls, which ``record`` also receives, even
+        when the scenario fails.
+
+        The scenario's sandboxes and logs go to ``root``'s `fixture` and
+        `logs`."""
+        calls: list[tuple[str, ...]] = []
         restores: list[list[str]] = []
-        releases: list[str] = []
+        awaited: list[tuple[str, bytes]] = []
         ports: dict[str, int] = {}
-
-        def capture(command: list[str], *_args: object, **kwargs: Any) -> None:
-            captures.append((command, kwargs))
-            script = kwargs["post_restore_script"]
-            for name in ("allowed", "other"):
-                match = re.search(rf"\nprobe {name} (\d+)\n", script)
-                assert match is not None
-                ports[name] = int(match[1])
-            match = re.search(r"nc -l -p (\d+) ", script)
-            assert match is not None
-            ports["guest"] = int(match[1])
-
+        fixture = root / "fixture"
+        output_dir = root / "logs"
         simulated_guest = guest or self._simulate_untiered_network_guest
+
+        def run_cli(
+            arguments: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[bytes]:
+            del timeout
+            call = tuple(arguments)
+            calls.append(call)
+            if cli is not None and (result := cli(call)) is not None:
+                return result
+            if call[:2] == ("snapshot", "capture"):
+                return subprocess.CompletedProcess(call, 0, b"Snapshot captured\n", b"")
+            if call[:2] == ("sandbox", "deprovision"):
+                shutil.rmtree(call[call.index("--state-dir") + 1])
+            if call[0] == "sandbox":
+                return subprocess.CompletedProcess(call, 0, b"", b"")
+            refusal = next(
+                message
+                for name, _, _, message in microvm_tests.UNTIERED_NETWORK_REJECTED
+                if os.fspath(fixture / name) in call
+            )
+            return subprocess.CompletedProcess(
+                call, 1, b"", f"error[unsupported]: {refusal}\n".encode()
+            )
 
         class FakeProcess:
             def __init__(self, command: list[str], log_path: Path) -> None:
                 restores.append(command)
+                script = command[command.index("--arg=-c") + 1].removeprefix("--arg=")
+                for name in ("allowed", "other"):
+                    match = re.search(rf"\nprobe {name} (\d+)\n", script)
+                    assert match is not None
+                    ports[name] = int(match[1])
+                match = re.search(r"nc -l -p (\d+) ", script)
+                assert match is not None
+                ports["guest"] = int(match[1])
                 self.command = command
                 self.log_path = log_path
                 self.lines: list[bytes] = []
-                self.exchanges: bytes | None = None
 
             def __enter__(self) -> "FakeProcess":
                 return self
@@ -12278,33 +15523,58 @@ class MicrovmTests(unittest.TestCase):
                 return None
 
             def wait_for_line(self, marker: bytes, _timeout: float) -> None:
-                assert marker == microvm_tests.UNTIERED_NETWORK_LISTENING_MARKER
-                self.lines = simulated_guest(self.command, ports)
-
-            def send_line(self, line: str) -> None:
-                releases.append(line)
-                self.exchanges = line.split()[1].encode()
+                state = Path(self.command[self.command.index("--state-dir") + 1])
+                awaited.append((state.name, marker))
+                if marker != microvm_tests.UNTIERED_NETWORK_LISTENING_MARKER:
+                    # Without a client, the guest holds its port until it
+                    # reports that it received no line.
+                    assert self.lines, marker
+                    assert (
+                        marker == microvm_tests.UNTIERED_NETWORK_INBOUND_PREFIX + b"0"
+                    )
+                    return
+                # The restore provisions its sandbox in its state directory.
+                state.mkdir()
+                self.lines = [*simulated_guest(self.command, ports), marker]
 
             def wait(self, _timeout: float) -> openvmm_process.OpenvmmProcessResult:
-                assert self.exchanges is not None
+                exchanges = self.command[-1].removeprefix("--arg=").encode()
                 lines = [
                     *self.lines,
-                    microvm_tests.UNTIERED_NETWORK_INBOUND_PREFIX + self.exchanges,
-                    benchmark.RESTORE_MARKER,
+                    microvm_tests.UNTIERED_NETWORK_INBOUND_PREFIX + exchanges,
                 ]
                 output = b"".join(line + b"\r\n" for line in lines)
                 self.log_path.write_bytes(output)
+                # `run --restore-snapshot` removes its sandbox once its workload
+                # has exited.
+                if "--restore-snapshot" in self.command:
+                    shutil.rmtree(self.command[self.command.index("--state-dir") + 1])
                 return openvmm_process.OpenvmmProcessResult(0, output)
 
         fingerprint = ("manifest", "state", "memory")
-        output_dir.mkdir(parents=True, exist_ok=True)
+        root.mkdir(parents=True, exist_ok=True)
+        observed: dict[str, Any] = {} if record is None else record
+        observed.update(
+            calls=calls,
+            restores=restores,
+            awaited=awaited,
+            ports=ports,
+            fixture=fixture,
+            output_dir=output_dir,
+        )
         with (
             patch.object(
                 microvm_tests,
-                "workload_boot_command",
-                return_value=["openvmm", "boot"],
-            ) as workload_boot_command,
-            patch.object(microvm_tests, "capture_snapshot", side_effect=capture),
+                "load_workload_artifacts",
+                return_value=managed_exec_tests.WorkloadArtifacts(
+                    Path("distro.erofs"),
+                    "11111111-1111-1111-1111-111111111111",
+                    Path("scratch.ext4"),
+                ),
+            ),
+            patch.object(microvm_tests.tempfile, "mkdtemp", return_value=str(fixture)),
+            patch.object(nvx_cli, "require_binary", return_value=_FAKE_NVX),
+            patch.object(microvm_tests, "_untiered_network_cli", side_effect=run_cli),
             patch.object(microvm_tests, "OpenvmmProcess", FakeProcess),
             patch.object(
                 microvm_tests, "_host_loopback_tcp_exchange", side_effect=exchange
@@ -12320,105 +15590,205 @@ class MicrovmTests(unittest.TestCase):
                 microvm_tests, "_accepts_tcp", return_value=accepts_tcp
             ) as accepts_tcp_mock,
             patch.object(
+                microvm_tests, "_check_untiered_network_hold", side_effect=hold
+            ) as hold_check,
+            patch.object(
                 microvm_tests,
                 "_snapshot_fingerprint",
                 side_effect=fingerprints or itertools.repeat(fingerprint),
+            ) as snapshot_fingerprint,
+            patch.object(
+                microvm_tests,
+                "openvmm_processes",
+                side_effect=itertools.chain(processes or (), itertools.repeat(())),
             ),
-            patch.object(microvm_tests, "_expect_process_failure") as expect_failure,
+            patch.object(microvm_tests, "terminate_process") as terminate,
         ):
-            microvm_tests.run_untiered_network_policy(
-                Path("openvmm"),
-                Path("vmlinux"),
-                Path("initrd"),
-                "kvm",
-                memory_mib=128,
-                timeout=60,
-                output_dir=output_dir,
+            observed.update(
+                exchange=exchange_mock,
+                wait_until=wait_until,
+                holds_loopback=holds_loopback,
+                accepts_tcp=accepts_tcp_mock,
+                hold_check=hold_check,
+                snapshot_fingerprint=snapshot_fingerprint,
+                terminate=terminate,
             )
-        return {
-            "workload_boot_command": workload_boot_command,
-            "captures": captures,
-            "restores": restores,
-            "releases": releases,
-            "exchange": exchange_mock,
-            "wait_until": wait_until,
-            "holds_loopback": holds_loopback,
-            "accepts_tcp": accepts_tcp_mock,
-            "expect_failure": expect_failure,
-            "ports": ports,
-        }
+            fixture.mkdir()
+            microvm_tests.run_untiered_network_policy(
+                "kvm", timeout=60, output_dir=output_dir
+            )
+        return observed
 
-    def test_untiered_network_policy_restores_one_template_with_four_policies(self):
+    def test_untiered_network_policy_restores_one_named_template_with_four_policies(
+        self,
+    ):
         with tempfile.TemporaryDirectory() as temporary:
-            output_dir = Path(temporary) / "logs"
-            calls = self._run_untiered_network_policy(output_dir)
-            logs = sorted(path.name for path in output_dir.iterdir())
+            calls = self._run_untiered_network_policy(Path(temporary))
+            logs = sorted(path.name for path in calls["output_dir"].iterdir())
+            fixture_removed = not calls["fixture"].exists()
 
+        # A public scenario, which reads the Ubuntu layer, and which CI runs in
+        # its guest and sandbox jobs.
         self.assertIn("untiered-network-policy", microvm_tests.MICROVM_TEST_SCENARIOS)
-        # Every guest runs it: the non-sandbox mode captures the template.
-        self.assertNotIn(
+        self.assertIn("untiered-network-policy", microvm_tests.PUBLIC_SANDBOX_SCENARIOS)
+        self.assertIn(
             "untiered-network-policy", microvm_tests.SANDBOX_CONTROL_SCENARIOS
         )
-        self.assertNotIn(
-            "untiered-network-policy", microvm_tests.UBUNTU_UNSUPPORTED_SCENARIOS
-        )
-        boot_call = calls["workload_boot_command"].call_args
-        self.assertEqual(boot_call.args[5], "")
-        self.assertEqual(
-            boot_call.kwargs["network"], microvm_tests.UNTIERED_NETWORK_CIDR
-        )
+        self.assertNotIn("untiered-network-policy", microvm_tests.default_suite())
+        fixture: Path = calls["fixture"]
+        store = os.fspath(fixture / "store")
 
-        # The template is a snapshot without a tier or sandbox blocks, whose
-        # NIC has the complete deny-all policy.
-        ((template, template_kwargs),) = calls["captures"]
+        # The template is a named snapshot of a VM whose NIC the capture gives
+        # the complete deny-all policy.
+        capture, *rest = calls["calls"]
         self.assertEqual(
-            template[:-2],
-            [
-                "openvmm",
-                "boot",
-                *microvm_tests.PLATFORM_NETWORK_TEMPLATE_POLICY,
-            ],
-        )
-        self.assertEqual(template[-2], "--snapshot-destination")
-        self.assertNotIn("--snapshot-tier", template)
-        self.assertNotIn("--microvm-sandbox-block", template)
-        ports = calls["ports"]
-        self.assertEqual(
-            template_kwargs["post_restore_script"],
-            microvm_tests.untiered_network_policy_script(
-                allowed_port=ports["allowed"],
-                other_port=ports["other"],
-                guest_port=ports["guest"],
+            capture,
+            (
+                "snapshot",
+                "capture",
+                microvm_tests.UNTIERED_NETWORK_SNAPSHOT,
+                "--store-dir",
+                store,
+                "--hypervisor",
+                "kvm",
+                "--net",
+                microvm_tests.UNTIERED_NETWORK_CIDR,
+                "--timeout",
+                "60",
             ),
         )
-        self.assertEqual(template_kwargs["processors"], 1)
+        template = (
+            fixture
+            / "store"
+            / "snapshots"
+            / microvm_tests.UNTIERED_NETWORK_SNAPSHOT.encode().hex()
+            / "openvmm"
+        )
+        self.assertEqual(
+            {entry.args for entry in calls["snapshot_fingerprint"].call_args_list},
+            {(template,)},
+        )
 
-        # Each restore installs its own policy on the template.
-        restores = calls["restores"]
-        names = ("deny-all", "egress-dns", "host-loopback", "private-ingress")
+        def sandbox(state: str) -> list[str]:
+            return [
+                "--store-dir",
+                store,
+                "--state-dir",
+                os.fspath(fixture / state),
+                "--hypervisor",
+                "kvm",
+                "--layer",
+                "distro,distro.erofs,11111111-1111-1111-1111-111111111111",
+                "--upper",
+                "ram",
+                "--timeout",
+                "60",
+            ]
+
+        # Each restore installs its own policy on the template's NIC, without
+        # naming its address, through `snapshot restore` or a one-off `run`,
+        # and runs the scenario's checks as its workload.
+        ports = calls["ports"]
+        script = microvm_tests.untiered_network_policy_script(
+            allowed_port=ports["allowed"],
+            other_port=ports["other"],
+            guest_port=ports["guest"],
+            timeout=60,
+        )
+        restores = microvm_tests.untiered_network_restores(
+            allowed_port=ports["allowed"],
+            host_port=0,
+            guest_port=ports["guest"],
+        )
         forward_port = None
-        for command, name in zip(restores, names, strict=True):
-            with self.subTest(restore=name):
-                self.assertEqual(
-                    command[command.index("--restore-snapshot") + 1], template[-1]
+        for command, restore in zip(calls["restores"], restores, strict=True):
+            with self.subTest(restore=restore.name):
+                head = (
+                    ["run", "--restore-snapshot"]
+                    if restore.one_off
+                    else ["snapshot", "restore"]
                 )
                 self.assertEqual(
-                    command[command.index("--network-profile") + 1], "portable"
+                    command[:3],
+                    [os.fspath(_FAKE_NVX), "--root", os.fspath(nvx_cli.ROOT)],
                 )
-                self.assertNotIn("--microvm-sandbox-block", command)
-                self.assertNotIn("--restore-absent-scratch", command)
-                self.assertIn("--restore-network-policy", command)
-                if "--host-loopback-forward" in command:
-                    forward = command[command.index("--host-loopback-forward") + 1]
+                policy = command[
+                    command.index("--network-profile") + 2 : command.index(
+                        "--entrypoint"
+                    )
+                ]
+                if "--host-loopback-forward" in policy:
+                    forward = policy[policy.index("--host-loopback-forward") + 1]
                     forward_port = int(forward.split(":")[1])
                     self.assertEqual(forward, f"tcp:{forward_port}:{ports['guest']}")
+                else:
+                    self.assertEqual(tuple(policy), restore.policy)
+                self.assertEqual(
+                    command[3:],
+                    [
+                        *head,
+                        microvm_tests.UNTIERED_NETWORK_SNAPSHOT,
+                        *sandbox(restore.name),
+                        "--network-profile",
+                        "portable",
+                        *policy,
+                        "--entrypoint",
+                        "/bin/sh",
+                        "--arg=-c",
+                        f"--arg={script}",
+                        "--arg=untiered-network-policy",
+                        f"--arg={restore.exchanges}",
+                    ],
+                )
+                self.assertNotIn("--net", command)
         self.assertIsNotNone(forward_port)
         self.assertNotEqual(forward_port, ports["guest"])
-        # The host reaches the guest's server through the forward and the port
-        # that a policy publishes, on host loopback alone, which no other host
-        # address reaches, or through another host address for private-network
-        # ingress, and finds it on no host loopback port when the policy
-        # publishes nothing.
+        # The scenario stops and deprovisions the sandboxes of `snapshot
+        # restore`, which run on once their workloads have exited, and then
+        # the CLI refuses a restore without the profile of a policy, and one
+        # that names an address for the NIC, before either provisions anything.
+        self.assertEqual(
+            rest,
+            [
+                *(
+                    (
+                        "sandbox",
+                        operation,
+                        "--state-dir",
+                        os.fspath(fixture / name),
+                        "--timeout",
+                        "60",
+                    )
+                    for name in ("deny-all", "private-ingress")
+                    for operation in ("stop", "deprovision")
+                ),
+                (
+                    "snapshot",
+                    "restore",
+                    microvm_tests.UNTIERED_NETWORK_SNAPSHOT,
+                    *sandbox("without-profile"),
+                    "--entrypoint",
+                    "/bin/true",
+                ),
+                (
+                    "run",
+                    "--restore-snapshot",
+                    microvm_tests.UNTIERED_NETWORK_SNAPSHOT,
+                    *sandbox("readdressed"),
+                    "--net",
+                    microvm_tests.UNTIERED_NETWORK_CIDR,
+                    "--network-profile",
+                    "portable",
+                    "--entrypoint",
+                    "/bin/true",
+                ),
+            ],
+        )
+        # The host reaches the workload's server through the forward and the
+        # port that a policy publishes, on host loopback alone, which no other
+        # host address reaches, or through another host address for
+        # private-network ingress, and finds it on no host loopback port when
+        # the policy publishes nothing.
         self.assertEqual(
             [entry.args for entry in calls["exchange"].call_args_list],
             [
@@ -12436,42 +15806,53 @@ class MicrovmTests(unittest.TestCase):
             [entry.args for entry in calls["holds_loopback"].call_args_list],
             [(socket.AF_INET, socket.SOCK_STREAM, ports["guest"])] * 2,
         )
+        # Without a client, the host waits for the end of the guest's hold of
+        # its port, and checks that its check of the port fell within it.
+        listening = microvm_tests.UNTIERED_NETWORK_LISTENING_MARKER
+        held = microvm_tests.UNTIERED_NETWORK_INBOUND_PREFIX + b"0"
         self.assertEqual(
-            calls["releases"],
+            calls["awaited"],
             [
-                "NVX-UNTIERED-NETWORK-CHECKED 0",
-                "NVX-UNTIERED-NETWORK-CHECKED 0",
-                "NVX-UNTIERED-NETWORK-CHECKED 2",
-                "NVX-UNTIERED-NETWORK-CHECKED 1",
+                ("deny-all", listening),
+                ("deny-all", held),
+                ("egress-dns", listening),
+                ("egress-dns", held),
+                ("host-loopback", listening),
+                ("private-ingress", listening),
             ],
         )
+        self.assertEqual(
+            [
+                (entry.args, sorted(entry.kwargs))
+                for entry in calls["hold_check"].call_args_list
+            ],
+            [((ports["guest"],), ["checked", "held", "listening"])] * 2,
+        )
+        for entry in calls["hold_check"].call_args_list:
+            times = entry.kwargs
+            self.assertLessEqual(times["listening"], times["checked"])
+            self.assertLessEqual(times["checked"], times["held"])
+        names = ("deny-all", "egress-dns", "host-loopback", "private-ingress")
         self.assertEqual(
             logs,
-            sorted(f"untiered-network-policy-{name}.log" for name in names),
+            sorted(
+                [
+                    "untiered-network-policy-capture.log",
+                    *(f"untiered-network-policy-{name}.log" for name in names),
+                    *(
+                        f"untiered-network-policy-{name}-{operation}.log"
+                        for name in ("deny-all", "private-ingress")
+                        for operation in ("stop", "deprovision")
+                    ),
+                    *(
+                        f"untiered-network-policy-rejected-{name}.log"
+                        for name, *_ in microvm_tests.UNTIERED_NETWORK_REJECTED
+                    ),
+                ]
+            ),
         )
-
-        # OpenVMM refuses the other restores before the guest runs.
-        failures = calls["expect_failure"].call_args_list
-        self.assertEqual(
-            [entry.args[3] for entry in failures],
-            [reason for _, reason in microvm_tests.UNTIERED_NETWORK_REJECTED],
-        )
-        for entry in failures:
-            self.assertEqual(
-                entry.kwargs["forbidden_markers"],
-                microvm_tests.UNTIERED_NETWORK_GUEST_MARKERS,
-            )
-            self.assertNotIn("--restore-network-policy", entry.args[0])
-        kept_policy, ingress = (entry.args[0] for entry in failures)
-        self.assertEqual(kept_policy[-2:], ["--network-egress", "allow"])
-        self.assertEqual(
-            ingress[-6:],
-            [
-                *microvm_tests.PLATFORM_NETWORK_TEMPLATE_POLICY,
-                "--network-ingress",
-                "allow",
-            ],
-        )
+        calls["terminate"].assert_not_called()
+        self.assertTrue(fixture_removed)
 
     def test_untiered_network_policy_requires_what_each_policy_gives_the_guest(self):
         def guest_reporting(
@@ -12485,50 +15866,18 @@ class MicrovmTests(unittest.TestCase):
 
             return guest
 
-        def guest_dropping(
-            dropped: bytes,
-        ) -> Callable[[list[str], dict[str, int]], list[bytes]]:
-            def guest(command: list[str], ports: dict[str, int]) -> list[bytes]:
-                return [
-                    line
-                    for line in self._simulate_untiered_network_guest(command, ports)
-                    if line != dropped
-                ]
-
-            return guest
-
-        def guest_reporting_completion(
-            command: list[str], ports: dict[str, int]
-        ) -> list[bytes]:
-            lines = self._simulate_untiered_network_guest(command, ports)
-            if microvm_tests.UNTIERED_POST_RESTORE_MARKER in lines:
-                return lines
-            return [microvm_tests.UNTIERED_POST_RESTORE_MARKER, *lines]
-
         for guest, message in (
-            # A guest whose repair did not name the policy's DNS server.
+            # A guest whose activation did not name the policy's DNS server.
             (
                 guest_reporting(b"resolver=192.0.2.1", b"resolver=none"),
                 r"^untiered network policy restore egress-dns: the guest's "
                 r"resolver names none, not 192\.0\.2\.1$",
             ),
-            # A guest whose repair started no announcer.
+            # A guest whose activation started no announcer.
             (
                 guest_reporting(b"announcer=running", b"announcer=none"),
                 "^untiered network policy restore host-loopback: the guest "
                 "reported announcer=none$",
-            ),
-            # A guest whose repair applied settings without reporting it.
-            (
-                guest_dropping(microvm_tests.UNTIERED_POST_RESTORE_MARKER),
-                "^untiered network policy restore egress-dns: the guest's repair "
-                "did not report 'NVX-POST-RESTORE-OK: tier=legacy'$",
-            ),
-            # A guest without settings whose repair did not finish quietly.
-            (
-                guest_reporting_completion,
-                "^untiered network policy restore deny-all: the guest's repair "
-                "reported 'NVX-POST-RESTORE-OK: tier=legacy'$",
             ),
         ):
             with (
@@ -12564,23 +15913,99 @@ class MicrovmTests(unittest.TestCase):
 
     def test_untiered_network_policy_reports_guest_failures(self):
         def failing_guest(_command: list[str], _ports: dict[str, int]) -> list[bytes]:
-            log_path = output_dir / "untiered-network-policy-deny-all.log"
+            log_path = root / "logs" / "untiered-network-policy-deny-all.log"
             log_path.write_bytes(
                 b"NVX-UNTIERED-NETWORK-FAIL the TCP server did not listen\r\n"
             )
             raise TimeoutError("line marker was not observed")
 
         with tempfile.TemporaryDirectory() as temporary:
-            output_dir = Path(temporary)
+            root = Path(temporary)
             with self.assertRaises(RuntimeError) as raised:
-                self._run_untiered_network_policy(output_dir, guest=failing_guest)
+                self._run_untiered_network_policy(root, guest=failing_guest)
+            log_path = root / "logs" / "untiered-network-policy-deny-all.log"
         self.assertEqual(
             str(raised.exception),
             "untiered network policy restore deny-all failed: "
-            "NVX-UNTIERED-NETWORK-FAIL the TCP server did not listen; see "
-            f"{output_dir / 'untiered-network-policy-deny-all.log'}",
+            "NVX-UNTIERED-NETWORK-FAIL the TCP server did not listen (line marker "
+            f"was not observed); see {log_path}",
         )
         self.assertIsInstance(raised.exception.__cause__, TimeoutError)
+
+    def test_untiered_network_policy_stops_and_removes_what_a_failure_leaves(self):
+        def failing_guest(command: list[str], _ports: dict[str, int]) -> list[bytes]:
+            state = Path(command[command.index("--state-dir") + 1])
+            (state / "openvmm.log").write_bytes(b"the VM's log\n")
+            raise TimeoutError("line marker was not observed")
+
+        # The sandbox that the failed restore provisioned is stopped, the
+        # OpenVMM process that names the fixture ends, then the sandbox's VM
+        # log is kept and the sandbox is deprovisioned, and the fixture goes.
+        record: dict[str, Any] = {}
+        killed_before_deprovision: list[bool] = []
+
+        def deprovision(
+            arguments: tuple[str, ...],
+        ) -> subprocess.CompletedProcess[bytes] | None:
+            if arguments[:2] == ("sandbox", "deprovision"):
+                killed_before_deprovision.append(record["terminate"].called)
+            return None
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"^untiered network policy restore deny-all failed \(line marker "
+                r"was not observed\); see ",
+            ) as raised:
+                self._run_untiered_network_policy(
+                    root,
+                    guest=failing_guest,
+                    cli=deprovision,
+                    processes=[(), (4242,)],
+                    record=record,
+                )
+            fixture_exists = (root / "fixture").exists()
+            vm_log = (
+                root / "logs" / "untiered-network-policy-deny-all-openvmm.log"
+            ).read_bytes()
+        self.assertNotIn("cleanup", str(raised.exception))
+        state = os.fspath(root / "fixture" / "deny-all")
+        self.assertEqual(
+            record["calls"][1:],
+            [
+                ("sandbox", operation, "--state-dir", state, "--timeout", "60")
+                for operation in ("stop", "deprovision")
+            ],
+        )
+        record["terminate"].assert_called_once_with(4242)
+        self.assertEqual(killed_before_deprovision, [True])
+        self.assertEqual(vm_log, b"the VM's log\n")
+        self.assertFalse(fixture_exists)
+
+        # A sandbox that its deprovision cannot remove keeps the fixture,
+        # which the error names.
+        def refusing_deprovision(
+            arguments: tuple[str, ...],
+        ) -> subprocess.CompletedProcess[bytes] | None:
+            if arguments[:2] != ("sandbox", "deprovision"):
+                return None
+            return subprocess.CompletedProcess(
+                arguments, 1, b"", b"error[sandbox-running]: still running\n"
+            )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"^untiered network policy restore deny-all failed \(.*\); see .*; "
+                "cleanup: .*cannot deprovision .*still running.*fixture preserved "
+                "for recovery",
+            ):
+                self._run_untiered_network_policy(
+                    root, guest=failing_guest, cli=refusing_deprovision
+                )
+            self.assertTrue((root / "fixture" / "deny-all").is_dir())
 
     def test_untiered_network_policy_checks_where_ingress_publishes_the_guest_port(
         self,
@@ -12621,10 +16046,80 @@ class MicrovmTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(
                     RuntimeError,
-                    f"^untiered network policy restore {restore} failed; see ",
+                    rf"^untiered network policy restore {restore} failed \(.+\); see ",
                 ) as raised:
                     self._run_untiered_network_policy(Path(temporary), **options)
                 self.assertRegex(str(raised.exception.__cause__), cause)
+
+    def test_untiered_network_exchanges_check_first_that_nothing_publishes_the_port(
+        self,
+    ):
+        deny_all, _, host_loopback, _ = microvm_tests.untiered_network_restores(
+            allowed_port=40001, host_port=40003, guest_port=50001
+        )
+
+        def exchanges(restore: microvm_tests.UntieredNetworkRestore) -> int:
+            return microvm_tests._untiered_network_exchanges(
+                restore, host_port=40003, guest_port=50001, timeout=60
+            )
+
+        with patch.object(microvm_tests, "_holds_loopback", return_value=False):
+            self.assertEqual(exchanges(deny_all), 0)
+        with patch.object(microvm_tests, "_holds_loopback", return_value=True):
+            with self.assertRaisesRegex(
+                RuntimeError, "^guest port 50001 was published without ingress$"
+            ):
+                exchanges(deny_all)
+        # A guest that the host reaches serves until the host's exchanges.
+        with (
+            patch.object(microvm_tests, "_host_loopback_tcp_exchange") as exchange,
+            patch.object(microvm_tests, "_wait_until"),
+            patch.object(microvm_tests, "_host_ipv4_addresses", return_value=[]),
+        ):
+            self.assertEqual(exchanges(host_loopback), 2)
+        self.assertEqual(exchange.call_count, 2)
+
+    def test_untiered_network_hold_must_cover_the_hosts_check(self):
+        hold = microvm_tests.UNTIERED_NETWORK_HOLD_SECONDS
+        third = hold / 3
+        # The host checked at once, and saw the hold end most of it later.
+        microvm_tests._check_untiered_network_hold(
+            50001, listening=10.0, checked=10.1, held=10.0 + hold
+        )
+        for times, message in (
+            # The host checked a third of the hold after it saw the guest
+            # listen, which it may have seen late too.
+            (
+                {"listening": 10.0, "checked": 10.1 + third, "held": 10.0 + 2 * hold},
+                f"the host checked guest port 50001 {third + 0.1:.1f}s after it "
+                "saw the guest listen, too late",
+            ),
+            # Both markers reached the host at once, as a late listening
+            # marker does, so the hold may have ended before the check.
+            (
+                {"listening": 10.0, "checked": 10.1, "held": 10.2},
+                "the host saw the guest's hold of port 50001 end 0.1s after its "
+                "check, too soon",
+            ),
+        ):
+            with (
+                self.subTest(message=message),
+                self.assertRaisesRegex(RuntimeError, f"^{re.escape(message)}"),
+            ):
+                microvm_tests._check_untiered_network_hold(50001, **times)
+
+    def test_untiered_network_policy_fails_on_markers_that_reach_the_host_late(self):
+        # The simulated guest's markers reach the host at once, so the host
+        # cannot tell that its check fell within the guest's hold.
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                r"^untiered network policy restore deny-all failed \(the host saw "
+                r"the guest's hold of port \d+ end \d+\.\ds after its check, too soon ",
+            ):
+                self._run_untiered_network_policy(
+                    Path(temporary), hold=microvm_tests._check_untiered_network_hold
+                )
 
     def test_untiered_network_policy_keeps_the_template_intact(self):
         original = ("manifest", "state", "memory")
@@ -12646,6 +16141,78 @@ class MicrovmTests(unittest.TestCase):
                     self._run_untiered_network_policy(
                         Path(temporary), fingerprints=fingerprints
                     )
+
+    def test_untiered_network_policy_leaves_no_openvmm_process_or_sandbox(self):
+        # An OpenVMM process that outlives a restore.
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(
+                RuntimeError, r"^OpenVMM processes \[4242\] outlived restore egress-dns"
+            ):
+                self._run_untiered_network_policy(
+                    Path(temporary), processes=[(), (), (4242,), ()]
+                )
+
+        # A sandbox that a deprovision reports removed, and keeps.
+        def keeping_deprovision(
+            arguments: tuple[str, ...],
+        ) -> subprocess.CompletedProcess[bytes] | None:
+            if arguments[:2] != ("sandbox", "deprovision"):
+                return None
+            return subprocess.CompletedProcess(arguments, 0, b"", b"")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(
+                RuntimeError, "^restore deny-all left its sandbox .*deny-all"
+            ):
+                self._run_untiered_network_policy(
+                    Path(temporary), cli=keeping_deprovision
+                )
+
+    def test_untiered_network_policy_requires_the_clis_refusals(self):
+        # A restore without the profile of a policy that the CLI provisions.
+        def provisioning(
+            arguments: tuple[str, ...],
+        ) -> subprocess.CompletedProcess[bytes] | None:
+            if arguments[:2] != ("snapshot", "restore"):
+                return None
+            return subprocess.CompletedProcess(arguments, 0, b"", b"")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "^the CLI did not refuse restore without-profile with "
+                "'needs --network-profile': status 0; see ",
+            ):
+                self._run_untiered_network_policy(Path(temporary), cli=provisioning)
+
+    def test_runner_dispatches_public_untiered_network_policy(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output_dir = Path(temporary)
+            args = nvx.parse_args(
+                [
+                    "test-microvm",
+                    "--backend",
+                    "mshv",
+                    "--scenario",
+                    "untiered-network-policy",
+                    "--output-dir",
+                    str(output_dir),
+                ]
+            )
+
+            def require(path: Path, _description: str) -> Path:
+                return path
+
+            with (
+                patch.object(microvm_tests, "validate_openvmm_test_backend"),
+                patch.object(microvm_tests, "require_file", side_effect=require),
+                patch.object(microvm_tests, "run_untiered_network_policy") as run,
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(microvm_tests.run(args), 0)
+            run.assert_called_once_with(
+                "mshv", timeout=args.timeout, output_dir=output_dir
+            )
 
     def test_platform_filesystem_script_uses_the_share_that_the_restore_attaches(
         self,
@@ -12884,7 +16451,7 @@ class MicrovmTests(unittest.TestCase):
         # The clone keeps its captured command line, which discovers the slot
         # but names no filesystem, so the guest mounts the aggregate itself.
         self.assertIn(
-            "\ngrep -q 'virtio_mmio.device=0x1000@0xd0001000:6' /proc/cmdline ||",
+            "\ngrep -q 'virtio_mmio.device=0x1000@0xd0001000:17' /proc/cmdline ||",
             script,
         )
         self.assertIn(
@@ -13401,9 +16968,13 @@ class MicrovmTests(unittest.TestCase):
                         refused=refused_then(change),
                     )
 
-    def test_restore_downtime_shares_one_window_and_waits_for_the_restore_marker(
-        self,
-    ):
+    def _run_restore_downtime(
+        self, results: list[openvmm_process.OpenvmmProcessResult]
+    ) -> tuple[MagicMock, MagicMock, MagicMock, MagicMock, list[float]]:
+        """Run the restore-downtime scenario on a fake clock, with the restores'
+        `results` in order, and return the mocks of the boot command, the
+        capture, OpenvmmProcess, and the simulated-year check, and the
+        scenario's sleeps."""
         clock = [100.0]
         sleeps: list[float] = []
 
@@ -13414,12 +16985,8 @@ class MicrovmTests(unittest.TestCase):
         fake_time = MagicMock()
         fake_time.monotonic.side_effect = lambda: clock[0]
         fake_time.sleep.side_effect = sleep
-        results = [
-            openvmm_process.OpenvmmProcessResult(0, _warp_probe_output(processors))
-            for processors in (1, 1, 8, 8)
-        ]
+        fake_time.time_ns.return_value = 7
         with tempfile.TemporaryDirectory() as temporary:
-            output_dir = Path(temporary)
             with (
                 patch.object(
                     microvm_tests,
@@ -13428,7 +16995,14 @@ class MicrovmTests(unittest.TestCase):
                 ) as boot_command,
                 patch.object(microvm_tests, "capture_snapshot") as capture,
                 patch.object(microvm_tests, "OpenvmmProcess") as process,
+                patch.object(
+                    microvm_tests, "simulated_year_report", return_value={"k": "v"}
+                ),
+                patch.object(
+                    microvm_tests, "check_simulated_year", return_value="summary"
+                ) as check,
                 patch.object(microvm_tests, "time", fake_time),
+                redirect_stdout(io.StringIO()),
             ):
                 active = process.return_value.__enter__.return_value
                 active.wait.side_effect = results
@@ -13439,8 +17013,30 @@ class MicrovmTests(unittest.TestCase):
                     "kvm",
                     memory_mib=128,
                     timeout=60,
-                    output_dir=output_dir,
+                    output_dir=Path(temporary),
                 )
+        return boot_command, capture, process, check, sleeps
+
+    @staticmethod
+    def _restore_downtime_results() -> list[openvmm_process.OpenvmmProcessResult]:
+        """Return the results of the restores after the real downtime and after
+        the simulated year, then the refused restore beyond the bound."""
+        return [
+            openvmm_process.OpenvmmProcessResult(0, _warp_probe_output(processors))
+            for processors in (1, 1, 8, 8, 1, 1, 8, 8)
+        ] + [
+            openvmm_process.OpenvmmProcessResult(
+                1, b"fatal error: [E_DOWNTIME_EXCESSIVE] downtime too long\r\n"
+            )
+        ]
+
+    def test_restore_downtime_shares_one_window_and_waits_for_the_restore_marker(
+        self,
+    ):
+        boot_command, capture, process, _, sleeps = self._run_restore_downtime(
+            self._restore_downtime_results()
+        )
+        active = process.return_value.__enter__.return_value
 
         self.assertEqual(
             [
@@ -13455,23 +17051,43 @@ class MicrovmTests(unittest.TestCase):
             ],
         )
         for call in capture.call_args_list:
+            # Every capture boots with a large host clock correction, so that
+            # the guest holds a large frequency correction at its request.
+            self.assertEqual(
+                call.args[0][:5],
+                [
+                    "openvmm",
+                    "boot",
+                    "--x-time-abi-test-hook",
+                    f"host-rate-offset-ppm={microvm_tests.RESTORE_YEAR_HOST_PPM}",
+                    "--snapshot-destination",
+                ],
+            )
             self.assertEqual(call.kwargs["teardown_mode"], "host-terminate")
             self.assertEqual(
                 call.kwargs["post_restore_script"],
                 time_abi.warp_probe_script() + time_abi.status_script(),
+            )
+            self.assertEqual(
+                call.kwargs["pre_capture_script"],
+                microvm_tests._read_script("restore-year-capture.sh"),
+            )
+            self.assertEqual(
+                call.kwargs["pre_capture_seconds"],
+                microvm_tests.RESTORE_YEAR_PREPARATION_SECONDS,
             )
         self.assertEqual(
             [
                 (call.kwargs["online_cpus"], call.kwargs["generation"])
                 for call in active.time_abi.require_restore.call_args_list
             ],
-            [(1, 1), (1, 1), (8, 1), (8, 1)],
+            [(1, 1), (1, 1), (8, 1), (8, 1)] * 2,
         )
-        self.assertEqual(active.time_abi.require_status.call_count, 4)
+        self.assertEqual(active.time_abi.require_status.call_count, 8)
         # Every capture precedes one shared 30 s window.
         self.assertEqual(sleeps, [30.0, 0.0, 0.0, 0.0])
         self.assertEqual(
-            [call.args[1].name for call in process.call_args_list],
+            [call.args[1].name for call in process.call_args_list[:4]],
             [
                 "restore-downtime-1-vcpu.log",
                 "restore-downtime-1-vcpu-expedited.log",
@@ -13479,7 +17095,7 @@ class MicrovmTests(unittest.TestCase):
                 "restore-downtime-8-vcpu-expedited.log",
             ],
         )
-        for call in process.call_args_list:
+        for call in process.call_args_list[:8]:
             self.assertEqual(
                 call.kwargs["environment"],
                 {"OPENVMM_LOG": "off,openvmm_core::worker::dispatch::time_abi=info"},
@@ -13495,6 +17111,139 @@ class MicrovmTests(unittest.TestCase):
         staged = active.send_bytes.call_args_list[0].args[0].decode()
         self.assertIn("sleep 2\n", staged)
         self.assertIn("minimum=30\n", staged)
+
+    def test_restore_downtime_restores_each_snapshot_after_a_simulated_year(self):
+        _, _, process, check, _ = self._run_restore_downtime(
+            self._restore_downtime_results()
+        )
+        active = process.return_value.__enter__.return_value
+
+        # The restores after the simulated year follow those after the real
+        # downtime, 30 s after the captures started, so the hook leaves the
+        # margin below the bound; the expedited cases simulate a reboot.
+        simulated = 365 * 86_400 - 30 - 60
+        year_calls = process.call_args_list[4:8]
+        self.assertEqual(
+            [call.args[1].name for call in year_calls],
+            [
+                "restore-downtime-1-vcpu-year.log",
+                "restore-downtime-1-vcpu-expedited-year.log",
+                "restore-downtime-8-vcpu-year.log",
+                "restore-downtime-8-vcpu-expedited-year.log",
+            ],
+        )
+        for call, utc in zip(year_calls, (False, True, False, True), strict=True):
+            hooks = [
+                call.args[0][index + 1]
+                for index, argument in enumerate(call.args[0])
+                if argument == "--x-time-abi-test-hook"
+            ]
+            self.assertEqual(
+                hooks,
+                [f"downtime-add-s={simulated}"] + (["boot-id-mismatch"] if utc else []),
+            )
+        self.assertEqual(
+            [call.args[0] for call in active.wait_for_line.call_args_list[8:10]],
+            [benchmark.RESTORE_MARKER, b"NVX-RESTORE-YEAR-OK"],
+        )
+        staged = active.send_bytes.call_args_list[4].args[0].decode()
+        self.assertTrue(
+            staged.startswith("cat >/tmp/nvx-restore-year <<'NVX_RESTORE_YEAR'\n")
+        )
+        self.assertIn("sleep 2\n", staged)
+        self.assertEqual(
+            [
+                (
+                    call.kwargs["simulated_seconds"],
+                    call.kwargs["source"],
+                    call.kwargs["host_utc_ns"],
+                )
+                for call in check.call_args_list
+            ],
+            [
+                (simulated, "monotonic", 7),
+                (simulated, "utc", 7),
+                (simulated, "monotonic", 7),
+                (simulated, "utc", 7),
+            ],
+        )
+        # Then OpenVMM refuses the bound plus one second before the guest runs.
+        refused = process.call_args_list[8]
+        self.assertEqual(refused.args[1].name, "restore-downtime-1-vcpu-excessive.log")
+        self.assertEqual(
+            refused.args[0][-2:],
+            ["--x-time-abi-test-hook", "downtime-add-s=31536001"],
+        )
+
+    def test_restore_downtime_requires_the_refusal_beyond_the_bound(self):
+        results = self._restore_downtime_results()
+        for refusal, message in (
+            (
+                openvmm_process.OpenvmmProcessResult(0, b""),
+                "OpenVMM unexpectedly accepted invalid restore",
+            ),
+            (
+                openvmm_process.OpenvmmProcessResult(1, b"fatal error: [E_TEST_HOOK]"),
+                "did not contain",
+            ),
+            (
+                openvmm_process.OpenvmmProcessResult(
+                    1,
+                    b"OPENVMM-SNAPSHOT-RESTORE-OK\r\n"
+                    b"fatal error: [E_DOWNTIME_EXCESSIVE] downtime too long\r\n",
+                ),
+                "entered the guest",
+            ),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    self._run_restore_downtime([*results[:-1], refusal])
+
+    def test_restore_downtime_bounds_the_simulated_year_restore_s_readiness(self):
+        clock = [100.0]
+        restore_markers = [0]
+
+        def wait_for_line(marker: bytes, timeout: float) -> None:
+            # The year's restores, after the four of the real downtime, reach
+            # their marker 11 s after they start.
+            if marker == benchmark.RESTORE_MARKER:
+                restore_markers[0] += 1
+                if restore_markers[0] > 4:
+                    clock[0] += 11.0
+
+        fake_time = MagicMock()
+        fake_time.monotonic.side_effect = lambda: clock[0]
+        fake_time.sleep.return_value = None
+        fake_time.time_ns.return_value = 0
+        with tempfile.TemporaryDirectory() as temporary:
+            with (
+                patch.object(microvm_tests, "workload_boot_command", return_value=[]),
+                patch.object(microvm_tests, "capture_snapshot"),
+                patch.object(microvm_tests, "OpenvmmProcess") as process,
+                patch.object(microvm_tests, "simulated_year_report", return_value={}),
+                patch.object(microvm_tests, "check_simulated_year", return_value="ok"),
+                patch.object(microvm_tests, "time", fake_time),
+                redirect_stdout(io.StringIO()) as printed,
+            ):
+                active = process.return_value.__enter__.return_value
+                active.wait.side_effect = self._restore_downtime_results()
+                active.wait_for_line.side_effect = wait_for_line
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "^1-vcpu restore after a simulated .* s downtime from monotonic: "
+                    "the restore printed its marker 11.0 s after its start, 11.0 s "
+                    "later than after a 30 s downtime$",
+                ):
+                    microvm_tests.run_restore_downtime(
+                        Path("openvmm"),
+                        Path("vmlinux"),
+                        Path("initrd"),
+                        "kvm",
+                        memory_mib=128,
+                        timeout=60,
+                        output_dir=Path(temporary),
+                    )
+        self.assertIn("ok; ready 11.0 s after its start", printed.getvalue())
 
     def test_restore_downtime_rejects_a_failed_check_or_warp_probe(self):
         fatal = "[E_TSC_SYNC_UNSUPPORTED] failed to launch vm worker"
@@ -13585,6 +17334,449 @@ class MicrovmTests(unittest.TestCase):
                     "NVX-RESTORE-DOWNTIME-OK" in result.stdout.splitlines(),
                     expected == 0,
                 )
+
+    # A restore after a simulated year: the hook's seconds, a TSC rate whose kHz
+    # truncate 476 Hz, the frequency correction that the guest held before the
+    # capture, which it held at the declared rate through it, and how far, in
+    # ns, the monotonic and boot-time clocks stand short of the downtime, as the
+    # kernel's multiplier truncates the declared rate.
+    _YEAR_SIMULATED = 31_535_910
+    _YEAR_TSC_HZ = 2_299_999_476
+    _YEAR_FREQUENCY_PPB = 55_300
+    _YEAR_SHORT_NS = 1_735_000_000
+
+    @staticmethod
+    def _seconds(nanoseconds: int) -> str:
+        return f"{nanoseconds // 1_000_000_000}.{nanoseconds % 1_000_000_000:09d}"
+
+    def _year_report(self) -> tuple[dict[str, str], int]:
+        """Return a consistent simulated-year report, as restore-year.sh.in
+        prints it, and the host's UTC once it arrived."""
+        second = 1_000_000_000
+        simulated = self._YEAR_SIMULATED * second
+        raw = simulated * self._YEAR_TSC_HZ // 2_299_999_000
+        held = simulated - self._YEAR_SHORT_NS
+        real = 73 * second
+        realtime = 1_794_375_529_848_200_279
+        monotonic = 1_683_905_063
+        boottime = 1_683_910_779
+        raw_before = 1_500_000_000
+        step_realtime = realtime + real - 2_280_000_000
+        boottime_after = boottime + real + held
+        stepped = boottime_after - (realtime + real - step_realtime)
+        report = {
+            "stalls": "0",
+            "timer_s": f"{(stepped + 5_000_000) // 10_000_000 / 100:.2f}",
+            "uptime_s": f"{(boottime_after + 999_999_999) // second}.00",
+            "realtime_before": self._seconds(realtime),
+            "monotonic_before": self._seconds(monotonic),
+            "monotonic_raw_before": self._seconds(raw_before),
+            "boottime_before": self._seconds(boottime),
+            "realtime_after": self._seconds(realtime + real),
+            "monotonic_after": self._seconds(monotonic + real + held),
+            "monotonic_raw_after": self._seconds(raw_before + real + raw),
+            "boottime_after": self._seconds(boottime_after),
+            "ticks_before": "100",
+            "ticks_frozen": "100",
+            "ticks_thawed": "201",
+            "usage_before": "1008498",
+            "usage_frozen": "1008498",
+            "usage_thawed": "2015162",
+            "downtime_ns": str(simulated + 70 * second),
+            "downtime_source": "monotonic",
+            "step_realtime_ns": str(step_realtime),
+            "tsc_hz": str(self._YEAR_TSC_HZ),
+            "frequency_ppb": str(self._YEAR_FREQUENCY_PPB),
+            "reaped_ticks": "212",
+            "kernel_warnings": "0",
+        }
+        return report, realtime + real + 2 * second
+
+    def _check_year(self, report: dict[str, str], host_utc_ns: int) -> str:
+        return microvm_tests.check_simulated_year(
+            report,
+            simulated_seconds=self._YEAR_SIMULATED,
+            source="monotonic",
+            host_utc_ns=host_utc_ns,
+        )
+
+    def test_simulated_year_check_accepts_clocks_at_their_rates(self):
+        report, host_utc_ns = self._year_report()
+        summary = self._check_year(report, host_utc_ns)
+        # Raw time counts the TSC at the declared rate to the kHz, 476 Hz slow,
+        # and the monotonic and boot-time clocks the downtime itself, whatever
+        # frequency correction the guest held before the capture.
+        self.assertTrue(
+            summary.startswith(
+                "downtime 31535980000000000 ns; beyond the simulated downtime, "
+                "monotonic_raw +6526565081 ns, monotonic -1735000000 ns, "
+                "boottime -1735000000 ns at 2299999476 Hz, after 55300 ppb "
+                "before the capture; timer "
+            ),
+            summary,
+        )
+        self.assertTrue(
+            summary.endswith(
+                "frozen workload +0 ticks and +0 us, then +101 ticks and "
+                "+1006664 us in a second; the console shell's reaped children, "
+                "among them the capture's requester, 212 ticks"
+            ),
+            summary,
+        )
+
+    def test_simulated_year_check_bounds_the_monotonic_clocks_by_the_multiplier(self):
+        # The monotonic and boot-time clocks may stand a second and 1 ppm of the
+        # simulated downtime from it, as the kernel's multiplier truncates the
+        # declared rate, but no farther.
+        second = 1_000_000_000
+        report, host_utc_ns = self._year_report()
+        simulated = self._YEAR_SIMULATED * second
+        real = microvm_tests._clock_ns(
+            report["realtime_after"]
+        ) - microvm_tests._clock_ns(report["realtime_before"])
+        limit = second + simulated // 1_000_000
+        for clock in ("monotonic", "boottime"):
+            before = microvm_tests._clock_ns(report[f"{clock}_before"])
+            for error, accepted in (
+                (limit, True),
+                (-limit, True),
+                (limit + 1, False),
+                (-limit - 1, False),
+            ):
+                with self.subTest(clock=clock, error=error):
+                    shifted = {
+                        **report,
+                        f"{clock}_after": self._seconds(
+                            before + real + simulated + error
+                        ),
+                    }
+                    if clock == "boottime":
+                        # The timer's delay counts from the boot-time clock.
+                        shifted["timer_s"] = self._seconds(
+                            microvm_tests._clock_ns(report["timer_s"])
+                            + error
+                            + self._YEAR_SHORT_NS
+                        )
+                    if accepted:
+                        self._check_year(shifted, host_utc_ns)
+                    else:
+                        with self.assertRaisesRegex(
+                            RuntimeError, f"{clock} time advanced "
+                        ):
+                            self._check_year(shifted, host_utc_ns)
+
+    def test_simulated_year_check_names_every_failure(self):
+        second = 1_000_000_000
+        report, host_utc_ns = self._year_report()
+        simulated = self._YEAR_SIMULATED * second
+        before = microvm_tests._clock_ns(report["monotonic_before"])
+        realtime = microvm_tests._clock_ns(report["realtime_after"])
+        stepped = microvm_tests._clock_ns(report["timer_s"])
+        cases: list[tuple[dict[str, str], int, str]] = [
+            ({"stalls": "1"}, host_utc_ns, "rcu_stall_count is 1"),
+            (
+                {"kernel_warnings": "2"},
+                host_utc_ns,
+                "the kernel logged 2 warnings since the capture",
+            ),
+            (
+                {"downtime_source": "utc"},
+                host_utc_ns,
+                "the downtime came from utc, not monotonic",
+            ),
+            ({"downtime_ns": str(simulated - 1)}, host_utc_ns, "the downtime is "),
+            (
+                {"downtime_ns": str(365 * 86_400 * second + 1)},
+                host_utc_ns,
+                "the downtime is ",
+            ),
+            # Monotonic time that advanced at the frequency correction that the
+            # guest held before the capture, as when its kernel counts the
+            # downtime at it, not at the declared rate: 55 ppm of a year.
+            (
+                {
+                    "monotonic_after": self._seconds(
+                        before
+                        + 73 * second
+                        + simulated
+                        + simulated * self._YEAR_FREQUENCY_PPB // second
+                    )
+                },
+                host_utc_ns,
+                "monotonic time advanced ",
+            ),
+            (
+                {
+                    "monotonic_raw_after": self._seconds(
+                        microvm_tests._clock_ns(report["monotonic_raw_after"])
+                        + 20 * second
+                    )
+                },
+                host_utc_ns,
+                "monotonic_raw time advanced ",
+            ),
+            (
+                {
+                    "boottime_after": self._seconds(
+                        microvm_tests._clock_ns(report["boottime_after"]) - 200 * second
+                    )
+                },
+                host_utc_ns,
+                "boottime time advanced ",
+            ),
+            # Realtime a simulated year ahead of host UTC, unrepaired.
+            ({}, realtime - simulated, "realtime stands "),
+            ({"timer_s": "none"}, host_utc_ns, "the timer armed before the capture"),
+            (
+                {"timer_s": self._seconds(stepped + 11 * second)},
+                host_utc_ns,
+                "the timer fired 1",
+            ),
+            (
+                {"timer_s": self._seconds(stepped - 11 * second)},
+                host_utc_ns,
+                "ns before the restore's step",
+            ),
+            # A timer that fired before the capture, an hour too soon.
+            ({"timer_s": "1.00"}, host_utc_ns, "ns before the restore's step"),
+            (
+                {"usage_frozen": str(1008498 + simulated // 1000)},
+                host_utc_ns,
+                "the frozen workload gained 0 ticks of CPU time and 31535910000000 us",
+            ),
+            (
+                {"ticks_frozen": "102", "ticks_thawed": "203"},
+                host_utc_ns,
+                "the frozen workload gained 2 ticks",
+            ),
+            (
+                {"usage_thawed": "1008498"},
+                host_utc_ns,
+                "the thawed workload gained 101 ticks of CPU time and 0 us",
+            ),
+            # A requester that the kernel charged the downtime.
+            (
+                {"reaped_ticks": str(212 + simulated // 10_000_000)},
+                host_utc_ns,
+                "the console shell's reaped children, among them the capture's "
+                "requester, used 3153591212 ticks",
+            ),
+            ({"tsc_hz": "fast"}, host_utc_ns, "the report is malformed"),
+        ]
+        for changes, utc, message in cases:
+            with self.subTest(changes=changes, message=message):
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    "^simulated one-year restore failed: .*" + re.escape(message),
+                ):
+                    self._check_year({**report, **changes}, utc)
+        missing = dict(report)
+        del missing["usage_thawed"]
+        with self.assertRaisesRegex(RuntimeError, "malformed: 'usage_thawed'"):
+            self._check_year(missing, host_utc_ns)
+
+    def test_simulated_year_report_reads_the_report_line(self):
+        output = (
+            b'echo "NVX-RESTORE-YEAR stalls=$stalls"\r\n'
+            b"NVX-RESTORE-YEAR stalls=0  timer_s=none\r\n"
+        )
+        self.assertEqual(
+            microvm_tests.simulated_year_report(output),
+            {"stalls": "0", "timer_s": "none"},
+        )
+        with self.assertRaisesRegex(RuntimeError, "printed no simulated one-year"):
+            microvm_tests.simulated_year_report(b"NVX-RESTORE-YEAR-OK\r\n")
+        with self.assertRaisesRegex(RuntimeError, "report is malformed"):
+            microvm_tests.simulated_year_report(b"NVX-RESTORE-YEAR stalls\r\n")
+        self.assertEqual(microvm_tests._clock_ns("12.5"), 12_500_000_000)
+        self.assertEqual(microvm_tests._clock_ns("1.000000001"), 1_000_000_001)
+        for malformed in ("12", "1.0000000001", "-1.5", "x.1"):
+            with self.assertRaises(ValueError):
+                microvm_tests._clock_ns(malformed)
+
+    def test_simulated_year_report_script_reports_what_the_check_reads(self):
+        shell = _posix_shell()
+        if shell is None:
+            self.skipTest("POSIX shell is unavailable")
+        report, host_utc_ns = self._year_report()
+        for warning, warnings in (("", 0), ("WARNING: CPU: 0 at timer.c\n", 1)):
+            with self.subTest(warnings=warnings):
+                with tempfile.TemporaryDirectory() as temporary:
+                    output = self._run_year_report_script(
+                        shell, Path(temporary), report, warning
+                    )
+                self.assertEqual(
+                    f"NVX-RESTORE-YEAR-KERNEL: [ 9.0] {warning.strip()}"
+                    in output.splitlines(),
+                    warnings == 1,
+                    output,
+                )
+                self.assertIn("NVX-RESTORE-DOWNTIME stalls=0 uptime_s=", output)
+                self.assertIn("NVX-EXIT 0", output)
+                printed = microvm_tests.simulated_year_report(output.encode())
+                self.assertEqual(printed, {**report, "kernel_warnings": str(warnings)})
+                if not warnings:
+                    self._check_year(printed, host_utc_ns)
+
+    def _run_year_report_script(
+        self, shell: str, root: Path, report: dict[str, str], warning: str
+    ) -> str:
+        """Run restore-year.sh.in in a host shell over files under `root` that
+        hold what a restored guest's would to print `report`, with the kernel
+        log `warning` since the capture, and return what it printed."""
+        year = root / "year"
+        workload = root / "workload"
+        for directory in (year, workload, root / "proc" / "42", root / "proc" / "7"):
+            directory.mkdir(parents=True)
+
+        def clock_report(suffix: str) -> str:
+            return (
+                "nvx-time-probe 1.1 clock\n== clocks\n"
+                + "".join(
+                    f"CLOCK_{clock.upper():<14} {report[f'{clock}_{suffix}']}\n"
+                    for clock in ("realtime", "monotonic", "monotonic_raw", "boottime")
+                )
+                + "TSC                  1 on cpu 0\n"
+            )
+
+        ticks = int(report["ticks_before"])
+        files = {
+            year / "busy.pid": "42\n",
+            year / "ticks": f"{ticks - 1} 1\n",
+            year / "usage": f"{report['usage_before']}\n",
+            year / "dmesg": "2\n",
+            year / "frequency": f"{report['frequency_ppb']}\n",
+            year / "clock": clock_report("before"),
+            year / "timer": f"{report['timer_s']}\n",
+            root / "clock-after": clock_report("after"),
+            workload / "cpu.stat": f"usage_usec {report['usage_frozen']}\n",
+            root / "proc" / "42" / "stat": f"42 (sh) R {'0 ' * 10}"
+            f"{int(report['ticks_frozen']) - 3} 3 0\n",
+            # The console shell, whose reaped children ran the capture's request.
+            root / "proc" / "7" / "stat": f"7 (sh) S {'0 ' * 10}0 0 "
+            f"{int(report['reaped_ticks']) - 5} 5 0\n",
+            root / "rcu_stall_count": f"{report['stalls']}\n",
+            root / "uptime": f"{report['uptime_s']} 1.0\n",
+            root / "state": "generation=1\n"
+            f"tsc_hz={report['tsc_hz']}\n"
+            f"last_step_realtime_ns={report['step_realtime_ns']}\n"
+            f"last_downtime_ns={report['downtime_ns']}\n"
+            f"last_downtime_source={report['downtime_source']}\n",
+        }
+        for path, text in files.items():
+            path.write_bytes(text.encode())
+        posix = root.as_posix()
+        script = microvm_tests._render_script("restore-year.sh.in", SETTLE_SECONDS="0")
+        for guest, host in (
+            ("/run/nvx-year", f"{posix}/year"),
+            ("/sys/fs/cgroup/nvx-year-workload", f"{posix}/workload"),
+            ("/run/nvx/time/state", f"{posix}/state"),
+            ("/sys/kernel/rcu_stall_count", f"{posix}/rcu_stall_count"),
+            ('"/proc/$1/stat"', f'"{posix}/proc/$1/stat"'),
+            ('children "$PPID"', "children 7"),
+            ("/proc/uptime", f"{posix}/uptime"),
+            ("/sbin/nvx-time-probe clock --measure-ms 0", "nvx_time_probe"),
+            ("nvx-exit", "nvx_exit"),
+        ):
+            self.assertIn(guest, script)
+            script = script.replace(guest, host)
+        thawed = f"42 (sh) R {'0 ' * 10}{int(report['ticks_thawed']) - 3} 3 0"
+        prelude = (
+            # The second's run of the thawed workload.
+            'sleep() { [ "$1" != 1 ] || {\n'
+            f"    printf '%s\\n' '{thawed}' >'{posix}/proc/42/stat'\n"
+            f"    printf 'usage_usec %s\\n' '{report['usage_thawed']}' "
+            f">'{posix}/workload/cpu.stat'\n"
+            "}; }\n"
+            "kill() { :; }\n"
+            f"nvx_time_probe() {{ cat '{posix}/clock-after'; }}\n"
+            # Two lines before the capture, then one of the time ABI's own
+            # records, which the scan skips, and the warning, if any.
+            "dmesg() { printf '%s' '[ 1.0] boot\n[ 2.0] rcu: stall suppressed\n"
+            "[ 9.0] NVX-TIME-ABI: rcu stall release\n"
+            + "".join(f"[ 9.0] {line}\n" for line in warning.splitlines())
+            + "'; }\n"
+            'nvx_exit() { printf "NVX-EXIT %s\\n" "$1"; }\n'
+        )
+        result = subprocess.run(
+            [shell],
+            input=prelude + script,
+            text=True,
+            capture_output=True,
+            # Each of the script's few dozen subprocesses forks slowly in
+            # Windows' POSIX shells.
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_simulated_year_capture_leaves_a_slew_in_flight_after_it_records(self):
+        # The preparation records the clocks and the frequency correction at
+        # once, without waiting for the time daemon's next poll, and then
+        # starts an adjtime slew, which it lets a second pass over before the
+        # capture.
+        shell = _posix_shell()
+        if shell is None:
+            self.skipTest("POSIX shell is unavailable")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            year = root / "year"
+            year.mkdir()
+            (year / "stat").write_bytes(f"42 (sh) R {'0 ' * 10}97 3 0\n".encode())
+            (root / "state").write_bytes(
+                b"generation=0\nsamples=1\nrejected_samples=0\nfrequency_ppb=-13553\n"
+            )
+            posix = root.as_posix()
+            script = microvm_tests._read_script("restore-year-capture.sh")
+            for guest, host in (
+                ("/run/nvx-year", f"{posix}/year"),
+                ("/sys/fs/cgroup/nvx-year-workload", f"{posix}/workload"),
+                (
+                    'mkdir "$workload"',
+                    "mkdir \"$workload\" && printf 'frozen 1\\n' "
+                    '>"$workload/cgroup.events" && '
+                    "printf 'usage_usec 1008498\\n' >\"$workload/cpu.stat\"",
+                ),
+                ("sh -c 'while :; do :; done' &", ": &"),
+                ('"/proc/$(cat "$year/busy.pid")/stat"', '"$year/stat"'),
+                ("/run/nvx/time/state", f"{posix}/state"),
+                ("/sbin/nvx-time-probe clock --measure-ms 0", "nvx_time_probe"),
+                ("nvx-exit", "nvx_exit"),
+            ):
+                self.assertIn(guest, script)
+                script = script.replace(guest, host)
+            calls = root / "calls"
+            prelude = (
+                "mountpoint() { :; }\n"
+                'sleep() { [ "$1" != 3600 ] || return 1; '
+                f"echo \"sleep $1\" >>'{posix}/calls'; }}\n"
+                f"adjtimex() {{ echo \"adjtimex $*\" >>'{posix}/calls'; }}\n"
+                "dmesg() { printf '[ 1.0] boot\\n[ 2.0] clocksource: tsc\\n'; }\n"
+                f"nvx_time_probe() {{ echo probe >>'{posix}/calls'; "
+                "printf 'nvx-time-probe 1.1 clock\\n'; }\n"
+                'nvx_exit() { printf "NVX-EXIT %s\\n" "$1"; }\n'
+            )
+            result = subprocess.run(
+                [shell],
+                input=prelude + script,
+                text=True,
+                capture_output=True,
+                timeout=300,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("NVX-RESTORE-YEAR-FAIL", result.stdout)
+            self.assertEqual((year / "frequency").read_bytes(), b"-13553\n")
+            self.assertEqual((year / "ticks").read_bytes(), b"97 3\n")
+            self.assertEqual((year / "usage").read_bytes(), b"1008498\n")
+            self.assertEqual((year / "dmesg").read_bytes().strip(), b"2")
+            # The workload's second, the clocks, then the slew and the second
+            # that lets it take hold: no wait for a poll.
+            self.assertEqual(
+                calls.read_text().split("\n")[:-1],
+                ["sleep 1", "probe", "adjtimex -o 5000", "sleep 1.2"],
+            )
 
     @staticmethod
     def _exhaustive_report(
@@ -14131,6 +18323,127 @@ class MicrovmTests(unittest.TestCase):
             )
             lifecycle.assert_not_called()
 
+    def test_runner_dispatches_public_sandbox_gpt_layer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output_dir = Path(temporary)
+            args = nvx.parse_args(
+                [
+                    "test-microvm",
+                    "--backend",
+                    "kvm",
+                    "--scenario",
+                    "sandbox-gpt-layer",
+                    "--output-dir",
+                    str(output_dir),
+                ]
+            )
+
+            def require(path: Path, _description: str) -> Path:
+                return path
+
+            with (
+                patch.object(microvm_tests, "validate_openvmm_test_backend"),
+                patch.object(microvm_tests, "require_file", side_effect=require),
+                patch.object(microvm_tests, "run_sandbox_gpt_layer") as run,
+                patch.object(microvm_tests, "run_sandbox_ram_upper") as ram_upper,
+            ):
+                self.assertEqual(microvm_tests.run(args), 0)
+            # The guest that writes the GPT disk boots the run's artifacts.
+            run.assert_called_once_with(
+                microvm_tests.openvmm_binary_path(),
+                microvm_tests.artifact_path("vmlinux"),
+                microvm_tests.artifact_path("initramfs.cpio.gz"),
+                "kvm",
+                timeout=args.timeout,
+                output_dir=output_dir,
+            )
+            ram_upper.assert_not_called()
+
+    def test_runner_dispatches_public_vm_lifecycle(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output_dir = Path(temporary)
+            args = nvx.parse_args(
+                [
+                    "test-microvm",
+                    "--backend",
+                    "mshv",
+                    "--scenario",
+                    "vm-lifecycle",
+                    "--output-dir",
+                    str(output_dir),
+                ]
+            )
+
+            def require(path: Path, _description: str) -> Path:
+                return path
+
+            with (
+                patch.object(microvm_tests, "validate_openvmm_test_backend"),
+                patch.object(microvm_tests, "require_file", side_effect=require),
+                patch.object(microvm_tests, "run_vm_lifecycle") as run,
+                patch.object(microvm_tests, "run_sandbox_gpt_layer") as gpt_layer,
+            ):
+                self.assertEqual(microvm_tests.run(args), 0)
+            # The VM of the nvx test boots the run's artifacts.
+            run.assert_called_once_with(
+                microvm_tests.openvmm_binary_path(),
+                microvm_tests.artifact_path("vmlinux"),
+                microvm_tests.artifact_path("initramfs.cpio.gz"),
+                "mshv",
+                timeout=args.timeout,
+                output_dir=output_dir,
+            )
+            gpt_layer.assert_not_called()
+
+    def test_runner_dispatches_public_snapshot_scenarios(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output_dir = Path(temporary)
+            args = nvx.parse_args(
+                [
+                    "test-microvm",
+                    "--backend",
+                    "whp",
+                    "--scenario",
+                    "snapshot-core",
+                    "--scenario",
+                    "snapshot-tiers",
+                    "--output-dir",
+                    str(output_dir),
+                ]
+            )
+
+            def require(path: Path, _description: str) -> Path:
+                return path
+
+            with (
+                patch.object(microvm_tests, "validate_openvmm_test_backend"),
+                patch.object(microvm_tests, "require_file", side_effect=require),
+                patch.object(microvm_tests, "run_snapshot_core") as core,
+                patch.object(microvm_tests, "run_snapshot_tiers") as tiers,
+                patch.object(microvm_tests, "run_vm_lifecycle") as vm_lifecycle,
+            ):
+                self.assertEqual(microvm_tests.run(args), 0)
+            core.assert_called_once_with(
+                "whp", timeout=args.timeout, output_dir=output_dir
+            )
+            # The guest that writes the GPT disk boots the run's artifacts.
+            tiers.assert_called_once_with(
+                microvm_tests.openvmm_binary_path(),
+                microvm_tests.artifact_path("vmlinux"),
+                microvm_tests.artifact_path("initramfs.cpio.gz"),
+                "whp",
+                timeout=args.timeout,
+                output_dir=output_dir,
+            )
+            vm_lifecycle.assert_not_called()
+        # CI runs them in its guest and sandbox jobs, which take the Ubuntu
+        # artifacts, and not on the debug kernel, which the CLI never boots.
+        for scenario in ("snapshot-core", "snapshot-tiers"):
+            self.assertIn(scenario, microvm_tests.PUBLIC_SANDBOX_SCENARIOS)
+            self.assertIn(scenario, microvm_tests.SANDBOX_CONTROL_SCENARIOS)
+            self.assertNotIn(scenario, microvm_tests.default_suite())
+            self.assertNotIn(scenario, microvm_tests.DEBUG_KERNEL_SCENARIOS)
+
     def test_a_default_run_runs_the_public_sandbox_scenarios(self):
         def require(path: Path, _description: str) -> Path:
             return path
@@ -14202,7 +18515,7 @@ class MicrovmTests(unittest.TestCase):
                 self.assertRaisesRegex(
                     common.ScriptError,
                     r"^sandbox scratch template not found: .*; sandbox-lifecycle "
-                    r"reads .*: install them with `nvx-rs download` .*"
+                    r"reads .*: install them with `nvx download` .*"
                     r"`build-scratch-template`",
                 ),
             ):
@@ -14211,23 +18524,6 @@ class MicrovmTests(unittest.TestCase):
 
         guest_boot.assert_not_called()
         lifecycle.assert_not_called()
-
-    def test_managed_executions_enter_through_the_agent_not_the_container_helpers(self):
-        root = Path(__file__).resolve().parent.parent
-        bootstrap = (root / "guest" / "common" / "nvx-init-agent").read_text()
-        launcher = (root / "guest" / "alpine" / "nvx-container-enter").read_text()
-        # The managed agent generates the workload's machine ID itself, so the
-        # init agent generates one only for a one-shot workload.
-        self.assertLess(
-            bootstrap.index("    /sbin/nvx-managed-agent \\"),
-            bootstrap.index('>"$runtime/workload-machine-id"'),
-        )
-        self.assertLess(
-            bootstrap.index('>"$runtime/workload-machine-id"'),
-            bootstrap.index("/sbin/nvx-container-launch"),
-        )
-        self.assertNotIn("NVX_EXEC_CONFIG_FD", launcher)
-        self.assertNotIn("nvx-managed-agent", launcher)
 
     def test_runner_uses_ubuntu_artifact_and_default_memory(self):
         requested: list[Path] = []
@@ -14350,6 +18646,7 @@ class MicrovmTests(unittest.TestCase):
             "sandbox-blocks",
             "scratch-snapshot",
             "snapshot-tiers",
+            "virtio-features",
         ):
             with self.subTest(scenario=scenario):
                 args = nvx.parse_args(
@@ -14452,7 +18749,6 @@ class MicrovmTests(unittest.TestCase):
             "smp-snapshot": "run_smp_snapshot",
             "restore-processors": "run_restore_processors",
             "restore-downtime": "run_restore_downtime",
-            "snapshot-tiers": "run_snapshot_tiers",
         }
         self.assertEqual(tuple(dispatch), microvm_tests.DEBUG_KERNEL_SCENARIOS)
         with tempfile.TemporaryDirectory() as temporary:
@@ -14832,11 +19128,14 @@ class TimeHostCorrectionTests(unittest.TestCase):
         correction_ppb: int = 200_000,
         limited: int = 0,
         samples: Sequence[tuple[int, int]] = ((1_000, 13_107_200), (1_500, 13_107_200)),
-        host_ppm: float = 200.0,
+        host_ppm: float | Sequence[float] = 200.0,
         flags: str = "0x08",
         tsc_hz: int | None = None,
         disruptions: Sequence[int] | None = None,
         epsilons: Sequence[int] | None = None,
+        max_errors: Sequence[int | str] | None = None,
+        host_status: str = "synchronized",
+        held_test_hooks: int | None = None,
         failures: Collection[int] = (),
         state_windows: Sequence[
             tuple[
@@ -14848,40 +19147,57 @@ class TimeHostCorrectionTests(unittest.TestCase):
         | None = None,
     ) -> str:
         """Return the console output of a guest report whose state holds
-        ``frequency_ppb`` for the host's ``correction_ppb``, and whose samples,
-        5 s of the guest TSC apart, read ``(theta_ns, correction)`` each, with
-        the uncertainties ``epsilons``, 700 ns by default, while host UTC runs
-        ``host_ppm`` against the TSC. The samples whose indices ``failures``
-        holds failed to pair, as ``nvx-time sample`` then reports them."""
+        ``frequency_ppb`` for the host's ``correction_ppb``, from a sample that
+        carried the test-hook flag if ``held_test_hooks`` is 1, by default when
+        the report's samples carry it, and whose samples, 5 s of the guest TSC
+        apart, read ``(theta_ns, correction)`` each, with the uncertainties
+        ``epsilons``, 700 ns by default, and the maximum errors ``max_errors``
+        of host UTC, unknown by default, while host UTC, whose status is
+        ``host_status``, runs ``host_ppm`` against the TSC, or in each window
+        at the rate that a sequence gives. The samples whose indices
+        ``failures`` holds failed to pair, as ``nvx-time sample`` then reports
+        them."""
         tsc_hz = self.TSC_HZ if tsc_hz is None else tsc_hz
+        if held_test_hooks is None:
+            held_test_hooks = int(
+                int(flags, 16) & microvm_tests.TIME_SAMPLE_TEST_HOOKS != 0
+            )
         state: dict[str, str | int] = {
             "version": 1,
             "generation": 0,
             "tsc_hz": tsc_hz,
             "frequency_ppb": frequency_ppb,
             "frequency_limited": limited,
-            "host_status": "synchronized",
+            "host_status": host_status,
             "host_correction_ppb": correction_ppb,
             "host_correction_bound_ppb": 2,
+            "host_test_hooks": held_test_hooks,
             "discontinuities": 0,
             "last_step_realtime_ns": 0,
             "samples": 17,
         }
         disruptions = disruptions or (0,) * len(samples)
         epsilons = epsilons or (700,) * len(samples)
+        max_errors = max_errors or ("unknown",) * len(samples)
+        windows = max(1, (len(samples) + 1) // 2)
+        rates = (
+            (host_ppm,) * windows if isinstance(host_ppm, (int, float)) else host_ppm
+        )
         sample_lines: list[str] = []
-        for index, ((theta, correction), disruption, epsilon) in enumerate(
-            zip(samples, disruptions, epsilons, strict=True)
+        for index, ((theta, correction), disruption, epsilon, max_error) in enumerate(
+            zip(samples, disruptions, epsilons, max_errors, strict=True)
         ):
-            elapsed_ns = index * 5_000_000_000
-            utc = self.UTC_NS + round(elapsed_ns * (1 + host_ppm / 1e6))
+            # Host UTC runs at the rate of the window that each 5 s ends in.
+            utc = self.UTC_NS + round(
+                sum(5e9 * (1 + rates[step // 2] / 1e6) for step in range(1, index + 1))
+            )
             tsc = 1_000_000 + index * 5 * tsc_hz
             line = (
                 f"{microvm_tests.TIME_HOST_CORRECTION_SAMPLE_PREFIX}index={index + 1} "
-                f"flags={flags} generation=0 status=synchronized "
+                f"flags={flags} generation=0 status={host_status} "
                 f"utc_ns={utc} tsc={tsc} pairing_ns=640 "
                 f"disruption={disruption} correction={correction} correction_bound=66 "
-                f"max_error_us=unknown before={tsc - 100} after={tsc + 100} "
+                f"max_error_us={max_error} before={tsc - 100} after={tsc + 100} "
                 f"realtime_ns={utc - theta}"
             )
             if index not in failures:
@@ -14890,7 +19206,6 @@ class TimeHostCorrectionTests(unittest.TestCase):
                     f"frequency=13103527 frequency_limited={limited}"
                 )
             sample_lines.append(line)
-        windows = max(1, (len(samples) + 1) // 2)
         if state_windows is None:
             state_windows = tuple(({}, {}, {}) for _ in range(windows))
         if len(state_windows) != windows:
@@ -14930,6 +19245,84 @@ class TimeHostCorrectionTests(unittest.TestCase):
         return microvm_tests.check_time_host_correction(
             output, context="phase", limit=limit
         )
+
+    def slewed_cold_boot(self, *, retried: bool) -> str:
+        """Return the report of #1229's cold boot on azure-mshv-1, in CI run
+        41414381235 of #1199: its +244 ppm hook published +200.304 and +199.891
+        ppm at samples 5 s apart, between which chronyd updated host UTC, as
+        their maximum errors of 3583 and 2699 us show, and slewed it, so that
+        host UTC ran at +82.554 ppm against the TSC. ``retried`` adds the next
+        window, in which host UTC runs at the published +200.304 ppm."""
+        slewed = ((-3_114, 13_127_107), (-594_195, 13_100_028))
+        stable = ((-594_195, 13_127_107),) * 2
+        return self.report(
+            frequency_ppb=200_061,
+            correction_ppb=200_304,
+            tsc_hz=2_299_998_559,
+            samples=(*slewed, *stable) if retried else slewed,
+            epsilons=(13_894, 13_808) * (2 if retried else 1),
+            max_errors=(3_583, 2_699, 5_199, 7_699) if retried else (3_583, 2_699),
+            host_ppm=(82.554, 200.304) if retried else 82.554,
+        )
+
+    def run_script(self, report: str) -> str:
+        """Run the guest's report in the host's POSIX shell, where the time
+        state is ``report``'s first and ``nvx-time sample`` prints ``report``'s
+        samples in turn, after one that the script discards, and return what
+        it prints."""
+        shell = _posix_shell()
+        if shell is None:
+            self.skipTest("POSIX shell is unavailable")
+        state_prefix = microvm_tests.TIME_HOST_CORRECTION_STATE_PREFIX
+        sample_prefix = microvm_tests.TIME_HOST_CORRECTION_SAMPLE_PREFIX
+        lines = report.splitlines()
+        state = next(line for line in lines if line.startswith(state_prefix))
+        # Each sample as nvx-time prints it, without the report's index.
+        samples = [
+            line.removeprefix(sample_prefix).split(" ", 1)[1]
+            for line in lines
+            if line.startswith(sample_prefix)
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            files = {
+                "state": "".join(
+                    f"{field}\n"
+                    for field in state.removeprefix(state_prefix).split()[2:]
+                ),
+                "samples": "".join(f"{sample}\n" for sample in (samples[0], *samples)),
+                "taken": "0\n",
+            }
+            for name, text in files.items():
+                (directory / name).write_text(text, encoding="utf-8", newline="\n")
+            paths = {name: shlex.quote((directory / name).as_posix()) for name in files}
+            script = directory / "report.sh"
+            script.write_text(
+                "sleep() { :; }\n"
+                "nvx_exit() { :; }\n"
+                "nvx_time() {\n"
+                '    if [ "$1" = sample ]; then\n'
+                f"        taken=$(($(cat {paths['taken']}) + 1))\n"
+                f'        echo "$taken" >{paths["taken"]}\n'
+                f'        sed -n "${{taken}}p" {paths["samples"]}\n'
+                "    fi\n"
+                "}\n"
+                + microvm_tests.time_host_correction_script()
+                .replace("/run/nvx/time/state", paths["state"])
+                .replace("nvx-time ", "nvx_time ")
+                .replace("nvx-exit ", "nvx_exit "),
+                encoding="utf-8",
+                newline="\n",
+            )
+            result = subprocess.run(
+                [shell, script.as_posix()],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
 
     def test_a_guest_that_holds_the_published_correction_passes(self):
         # The guest's clock lost 500 ns on host UTC in 5 s, so it ran at
@@ -15047,6 +19440,112 @@ class TimeHostCorrectionTests(unittest.TestCase):
                     disruptions=(0, 1, 1, 2, 2, 3),
                 )
             )
+
+    def test_a_slew_after_a_time_service_update_retries_the_measurement_window(
+        self,
+    ):
+        # While a time service synchronizes host UTC, Linux grows its maximum
+        # error by 500 us a second, and the service sets it at each update:
+        # samples 5 s apart must show 2,500 us of growth, or the service updated
+        # host UTC between them, as chronyd does every 8 s on NVX's Linux
+        # runners. A window whose host UTC ran at its correction counts anyway.
+        correction = 13_107_200
+        updated, steady = (1_152, 3_651), (1_152, 3_652)
+        self.assertIn(
+            "host_ppm=+200.000",
+            self.check(self.report(max_errors=updated)),
+        )
+        # The update may begin a slew that neither sample shows: here host UTC
+        # ran at +100 ppm, not at its published +200 ppm, so the window is
+        # retried, and the next one counts.
+        slewed = ((0, correction), (-500_000, correction))
+        update = (
+            "the host's time service updated host UTC between the samples: its "
+            "maximum error went from 1152 to 3651 us in 5 whole seconds, not to at "
+            r"least 3652 us, and host UTC ran at \+100\.000 ppm against the guest TSC "
+            r"in 5\.0 s, not at its published correction of \+200\.000 ppm, within "
+            r"75\.256 ppm"
+        )
+        with self.assertRaisesRegex(
+            RuntimeError,
+            f"no measurement window was stable and conclusive: window 1: {update}$",
+        ):
+            self.check(self.report(samples=slewed, max_errors=updated, host_ppm=100.0))
+        retried = self.report(
+            samples=(*slewed, (-500_000, correction), (-500_000, correction)),
+            max_errors=(*updated, *steady),
+            host_ppm=(100.0, 200.0),
+        )
+        self.assertIn("guest_ppm=+200.000 host_ppm=+200.000", self.check(retried))
+        # A hook that skewed host UTC alone fails every window, with or without
+        # an update.
+        with self.assertRaisesRegex(
+            RuntimeError, f"window 1: {update}; window 2: {update}; window 3: {update}$"
+        ):
+            self.check(
+                self.report(samples=slewed * 3, max_errors=updated * 3, host_ppm=100.0)
+            )
+        # Without an update, which Windows, reporting no maximum error, and a
+        # free-running host never show, nothing explains it.
+        for max_errors, host_status in (
+            (steady, "synchronized"),
+            (("unknown", "unknown"), "synchronized"),
+            ((16_000_000, 16_000_000), "free-running"),
+        ):
+            with (
+                self.subTest(max_errors=max_errors, host_status=host_status),
+                self.assertRaisesRegex(
+                    RuntimeError, r"^phase: host UTC ran at \+100\.000 ppm"
+                ),
+            ):
+                self.check(
+                    self.report(
+                        samples=slewed,
+                        max_errors=max_errors,
+                        host_status=host_status,
+                        host_ppm=100.0,
+                    )
+                )
+
+    def test_the_slewed_cold_boot_of_1229_retries_its_window(self):
+        # The slew began and ended between the samples, so neither sample's
+        # correction shows it, but the update of host UTC that began it shows
+        # in their maximum errors: the window is retried rather than failing
+        # the host-rate check, which allowed 78.678 ppm in CI.
+        with self.assertRaisesRegex(
+            RuntimeError,
+            "no measurement window was stable and conclusive: window 1: the host's "
+            "time service updated host UTC between the samples: its maximum error "
+            "went from 3583 to 2699 us in 5 whole seconds, not to at least 6083 us, "
+            r"and host UTC ran at \+82\.554 ppm against the guest TSC in 5\.0 s, not "
+            r"at its published correction of \+200\.097 ppm, within 75\.\d{3} ppm$",
+        ):
+            self.check(self.slewed_cold_boot(retried=False))
+        self.assertIn(
+            "host_correction_ppb=200304 frequency_ppb=200061",
+            self.check(self.slewed_cold_boot(retried=True)),
+        )
+
+    def test_the_guest_script_retries_a_window_that_the_time_service_updated(self):
+        # The guest's script takes another window after an update, which the
+        # checker discards when host UTC ran off its correction: after the
+        # samples of #1229's slewed cold boot, the next window.
+        output = self.run_script(self.slewed_cold_boot(retried=True))
+        self.assertEqual(output.count(" point=initial "), 2)
+        self.assertIn("host_correction_ppb=200304", self.check(output))
+        # The script can't tell whether host UTC ran at its correction after an
+        # update, so it takes another window even when it did, and the checker
+        # uses the first.
+        updated = self.report(
+            samples=((1_000, 13_107_200),) * 4, max_errors=(1_152, 3_651, 1_152, 3_652)
+        )
+        output = self.run_script(updated)
+        self.assertEqual(output.count(" point=initial "), 2)
+        self.assertIn("host_ppm=+200.000", self.check(output))
+        # Samples whose maximum error grew by 500 us a second end the report.
+        output = self.run_script(self.report(max_errors=(1_152, 3_652)))
+        self.assertEqual(output.count(" point=initial "), 1)
+        self.assertIn("host_ppm=+200.000", self.check(output))
 
     def test_an_uncertain_sample_retries_the_measurement_window(self):
         bound = microvm_tests.TIME_HOST_CORRECTION_SAMPLE_BOUND_NS
@@ -15224,22 +19723,35 @@ class TimeHostCorrectionTests(unittest.TestCase):
             )
 
     def test_a_stale_held_correction_fails(self):
-        # A boot step or repair that kept the guest's old correction, here 0,
-        # runs the guest at it while the samples publish, and host UTC runs at,
-        # -150 ppm: both rate checks pass, but the held correction is stale.
-        with self.assertRaisesRegex(
-            RuntimeError,
-            r"holds the host's correction of 0 ppb, but its first stable sample publishes "
-            r"-150\.000 ppm, more than 75 ppm away: its boot step or restore repair "
-            "kept a stale correction",
-        ):
+        # A repair that kept the guest's old correction, here 0 from a capture
+        # that no hook altered, runs the guest at it while the samples publish,
+        # and host UTC runs at, -150 ppm: both rate checks pass, but the state
+        # shows that no hook altered the sample that the correction came from.
+        stale = (
+            r"the guest holds the host's correction of 0 ppb from a sample that "
+            r"OpenVMM's hook did not alter \(host_test_hooks=0\): its boot step or "
+            "restore repair kept a stale correction"
+        )
+        with self.assertRaisesRegex(RuntimeError, stale):
             self.check(
                 self.report(
                     frequency_ppb=0,
                     correction_ppb=0,
                     samples=((0, -9_830_400), (-750_000, -9_830_400)),
                     host_ppm=-150.0,
+                    held_test_hooks=0,
                 )
+            )
+        # So does a restore beyond Linux's limit that kept it.
+        with self.assertRaisesRegex(RuntimeError, stale):
+            self.check(
+                self.report(
+                    frequency_ppb=0,
+                    correction_ppb=0,
+                    samples=((0, 58_982_400),),
+                    held_test_hooks=0,
+                ),
+                limit=True,
             )
         # The host's own correction may have moved since the boot step or the
         # repair: here by 60 ppm, which the guest's discipline follows later.
@@ -15247,6 +19759,32 @@ class TimeHostCorrectionTests(unittest.TestCase):
             samples=((0, 17_039_360), (300_000, 17_039_360)), host_ppm=260.0
         )
         self.assertIn("guest_ppm=+200.000 host_ppm=+260.000", self.check(moved))
+        # A state that doesn't say where its correction came from is malformed.
+        with self.assertRaisesRegex(
+            RuntimeError, r"malformed guest report: KeyError\('host_test_hooks'\)"
+        ):
+            self.check(self.report().replace(" host_test_hooks=1", ""))
+
+    def test_the_slewed_restore_of_1229_holds_a_fresh_correction(self):
+        # #1229's restore on azure-kvm-1, in CI run 41552686892 of #1189's merge
+        # group: chronyd was slewing host UTC at the repair, whose sample
+        # published +29.715 ppm, the +151 ppm hook on the host's own -121.267
+        # ppm. The slew had ended by the first sample, 2.1 s later, which
+        # published +147.729 ppm, 118 ppm away, as did the second. The guest
+        # held the correction of the repair's sample, which the hook altered,
+        # and its clock ran at it.
+        report = self.report(
+            frequency_ppb=29_715,
+            correction_ppb=29_715,
+            tsc_hz=2_793_439_000,
+            samples=((141_060, 9_681_567), (732_482, 9_681_567)),
+            epsilons=(5_241, 5_225),
+            max_errors=(1_152, 3_652),
+            host_ppm=147.729,
+        )
+        self.assertIn(
+            "host_correction_ppb=29715 frequency_ppb=29715", self.check(report)
+        )
 
     def test_the_limit_holds_and_is_reported(self):
         limit = self.report(

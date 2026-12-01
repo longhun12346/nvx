@@ -49,6 +49,9 @@ from .time_abi import TimeAbiFailure, TimeAbiMonitor, status_script
 
 BOOT_MARKER = b"ALPINE-MICROVM-BOOT-OK"
 RESTORE_MARKER = b"OPENVMM-SNAPSHOT-RESTORE-OK"
+# The OpenVMM options that make the boot console, on OpenVMM's standard
+# streams, the console of a guest into which the host types.
+BOOT_CONSOLE_ARGUMENTS = ("--virtio-console", "console")
 TEARDOWN_TIMEOUT_SECONDS = 15.0
 OUTPUT_DRAIN_TIMEOUT_SECONDS = 1.0
 OUTPUT_READER_STOP_TIMEOUT_SECONDS = 5.0
@@ -131,7 +134,11 @@ VIRTFS_HOST_WAITING = b"waiting\n"
 VIRTFS_HOST_TO_GUEST = b"host-to-guest\n"
 SMP_PROBE_COMPLETION_MARKER = b"NVX-SMP-PROBE-OK"
 SMP_PROBE_PATH = "/tmp/nvx-smp-probe"
+# The microVM NIC's interrupt: IOAPIC input 16 on every backend, as Table 2.7
+# of the architecture guide lists it.
+MICROVM_NETWORK_IRQ = 16
 SNAPSHOT_CAPTURE_PATH = "/tmp/nvx-c"
+SNAPSHOT_PRE_CAPTURE_PATH = "/tmp/nvx-pre-capture"
 SNAPSHOT_POST_RESTORE_PATH = "/tmp/nvx-post-restore"
 SNAPSHOT_GUEST_DISPATCH_MARKER = b"NVX-SNAPSHOT-DISPATCHED"
 SNAPSHOT_CAPTURE_TIMING = "openvmm-input-gate-to-publication"
@@ -2023,6 +2030,38 @@ class SeparatedOutput:
         return self.contents()[-size:].decode("utf-8", "replace")
 
 
+class MergedOutput:
+    """Reads OpenVMM's console stream, which its stderr shares, as
+    ``SeparatedOutput`` reads the two streams. ``console`` and ``contents()``
+    keep the whole stream, in the order in which it arrived."""
+
+    def __init__(self, interaction: InteractiveProcess) -> None:
+        self.console = bytearray()
+        self.closed = False
+        self._chunks: queue.Queue[bytes | None] = queue.Queue()
+        threading.Thread(
+            target=interaction.read_output, args=(self._chunks,), daemon=True
+        ).start()
+
+    def get(self, timeout: float) -> tuple[OutputStream, bytes | None]:
+        """Records and returns the next chunk, or ``None`` when the stream ends.
+
+        Raises ``queue.Empty`` when no chunk arrives within ``timeout`` seconds.
+        """
+        chunk = self._chunks.get(timeout=timeout)
+        if chunk is None:
+            self.closed = True
+        else:
+            self.console.extend(chunk)
+        return "console", chunk
+
+    def contents(self) -> bytes:
+        return bytes(self.console)
+
+    def tail(self, size: int = 4096) -> str:
+        return self.console[-size:].decode("utf-8", "replace")
+
+
 def record_adversarial_openvmm_pid(
     pid: int,
     environment: dict[str, str],
@@ -2474,7 +2513,15 @@ def workload_boot_command(
     mount: str | None = None,
     virtio_blk: Path | None = None,
     microvm_sandbox_block: Path | None = None,
+    boot_console: bool = True,
 ) -> list[str]:
+    """Return the OpenVMM command that cold-boots a workload guest.
+
+    With ``boot_console``, the guest's console is the boot console, ``hvc1``,
+    on OpenVMM's standard streams, which carries host input to the guest's
+    shell, and the byte channel, ``hvc0``, writes to OpenVMM's stderr.
+    Without it, the byte channel is the guest's console.
+    """
     command = [
         *command_prefix,
         str(executable),
@@ -2507,6 +2554,8 @@ def workload_boot_command(
                 f"scratch:file:{microvm_sandbox_block}",
             )
         )
+    if boot_console:
+        command.extend(BOOT_CONSOLE_ARGUMENTS)
     return command
 
 
@@ -2537,6 +2586,8 @@ def device_restore_commands(
                 "virtiofs restore profile directory must not contain a comma"
             )
         mount = f"/mnt/host,{host_directory},rw"
+    # The probes of the network and the host filesystem type nothing into the
+    # guest, so only the console's capture and restore need the boot console.
     boot = workload_boot_command(
         executable,
         backend,
@@ -2548,6 +2599,7 @@ def device_restore_commands(
         command_prefix=command_prefix,
         network=network if device == "net" else None,
         mount=mount,
+        boot_console=device == "console",
     )
     restore = [
         *command_prefix,
@@ -2557,12 +2609,10 @@ def device_restore_commands(
             snapshot_path,
             processors=1,
             network_profile="portable" if device == "net" else None,
+            boot_console=device == "console",
         ),
     ]
-    if device == "console":
-        boot.extend(("--virtio-console", "console"))
-        restore.extend(("--virtio-console", "console"))
-    elif mount is not None:
+    if mount is not None:
         restore.extend(("--mount", mount))
     return boot, restore
 
@@ -2783,6 +2833,7 @@ def run_guest_script(
     contain_process_tree: bool = False,
     time_abi_status: bool = False,
     host_state_on_timeout: Callable[[subprocess.Popen[bytes]], str] | None = None,
+    on_stderr: Callable[[bytes], None] | None = None,
 ) -> GuestCommandResult:
     """Run ``script`` once the guest boots and wait for ``completion_marker``.
 
@@ -2793,6 +2844,15 @@ def run_guest_script(
 
     When the workload times out, ``host_state_on_timeout`` describes the host
     while OpenVMM still runs, and the failure includes its description.
+
+    OpenVMM writes its stderr, such as the byte channel's output beside the
+    boot console, with no order against the console, so on the console
+    stream, which stderr shares by default, a stderr write can split a console
+    line (#1290). With ``on_stderr``, stderr has a pipe of its own, whose
+    chunks go to ``on_stderr``, and the run reads both streams to their end:
+    the markers and the time ABI lines match only the console, which ``text``
+    then holds alone, and the log and the error reports interleave the two
+    streams by whole lines. ``SeparatedOutput`` keeps the last MiB of each.
     """
     environment = os.environ.copy()
     environment["OPENVMM_LOG"] = "off"
@@ -2801,6 +2861,7 @@ def run_guest_script(
         command,
         environment,
         contain_process_tree=contain_process_tree,
+        separate_stderr=on_stderr is not None,
     )
     process = interaction.process
     monitor = TimeAbiMonitor(command)
@@ -2808,12 +2869,10 @@ def run_guest_script(
     if windows_cpus is not None:
         set_windows_affinity(process.pid, windows_cpus)
 
-    chunks: queue.Queue[bytes | None] = queue.Queue()
-    threading.Thread(
-        target=interaction.read_output, args=(chunks,), daemon=True
-    ).start()
+    output = (
+        MergedOutput(interaction) if on_stderr is None else SeparatedOutput(interaction)
+    )
     deadline = time.monotonic() + timeout
-    output = bytearray()
     status_sent = False
     input_sent = False
     completed = False
@@ -2822,12 +2881,12 @@ def run_guest_script(
     primary_error: BaseException | None = None
     cleanup_errors: list[BaseException] = []
     try:
-        while True:
+        while not output.closed:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f"guest workload did not finish within {timeout:g}s")
             try:
-                chunk = chunks.get(timeout=min(remaining, 0.1))
+                stream, chunk = output.get(timeout=min(remaining, 0.1))
             except queue.Empty:
                 peak_bytes = _try_peak_rss(process, peak_bytes)
                 if process.poll() is not None:
@@ -2836,21 +2895,25 @@ def run_guest_script(
                     continue
                 continue
             if chunk is None:
-                break
-            output.extend(chunk)
+                continue
+            if stream == "stderr":
+                if on_stderr is not None:
+                    on_stderr(chunk)
+                continue
             monitor.feed(chunk)
             peak_bytes = _try_peak_rss(process, peak_bytes)
-            if query_status and not status_sent and boot_marker in output:
+            console = output.console
+            if query_status and not status_sent and boot_marker in console:
                 interaction.write_input(status_script().encode("utf-8"))
                 status_sent = True
             if (
                 not input_sent
-                and boot_marker in output
+                and boot_marker in console
                 and (not query_status or monitor.status_queries > 0)
             ):
                 interaction.write_input(script.encode("utf-8"))
                 input_sent = True
-            if input_sent and contains_output_line(output, completion_marker):
+            if input_sent and contains_output_line(console, completion_marker):
                 completed = True
                 if teardown_mode != "guest-exit" and process.poll() is None:
                     process.terminate()
@@ -2873,7 +2936,7 @@ def run_guest_script(
                 f"guest exited without completion marker {completion_marker.decode()!r}"
             )
         result = {
-            "text": output.decode("utf-8", "replace"),
+            "text": output.console.decode("utf-8", "replace"),
             "wall_ms": (time.perf_counter_ns() - started_ns) / 1_000_000,
             "peak_rss_bytes": peak_bytes,
         }
@@ -2898,7 +2961,7 @@ def run_guest_script(
         if interruption is not None:
             primary_error = interruption
         elif isinstance(error, Exception):
-            tail = output[-4096:].decode("utf-8", "replace")
+            tail = output.tail()
             sections = [str(error)]
             if host_state is not None:
                 sections.append(f"--- host state at the timeout ---\n{host_state}")
@@ -2916,7 +2979,7 @@ def run_guest_script(
     if log_path is not None:
         try:
             log_path.parent.mkdir(parents=True, exist_ok=True)
-            log_path.write_bytes(output)
+            log_path.write_bytes(output.contents())
         except BaseException as cleanup_error:
             cleanup_errors.append(cleanup_error)
     try:
@@ -3549,9 +3612,12 @@ def parse_device_io_guest_results(text: str, device: str) -> list[dict[str, obje
 
 
 class UdpEchoServer:
-    def __init__(self, port: int) -> None:
+    """Echo UDP datagrams at ``address`` alone, the host address to which the
+    guest sends them."""
+
+    def __init__(self, address: str, port: int) -> None:
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.socket.bind(("0.0.0.0", port))
+        self.socket.bind((address, port))
         self.socket.settimeout(0.2)
         self.stop = threading.Event()
         self.error: OSError | None = None
@@ -3934,8 +4000,8 @@ def benchmark_device_io_workload(
                 microvm_sandbox_block=block if device == "virtio-blk" else None,
             )
             context = (
-                UdpEchoServer(args.device_io_port)
-                if device == "virtio-net"
+                UdpEchoServer(network_target, args.device_io_port)
+                if device == "virtio-net" and network_target is not None
                 else contextlib.nullcontext()
             )
             with context as echo_server:
@@ -4039,8 +4105,17 @@ def prepare_snapshot_capture_script(
     teardown_mode: str,
     network_gateway: str | None = None,
     ioapic_irq: int | None = None,
+    pre_capture_script: str | None = None,
     post_restore_script: str | None = None,
 ) -> str:
+    """Return the console input that stages the SMP probe and the capture
+    controller, and starts the controller.
+
+    The controller runs the probe, waits for the harness's trigger line, runs
+    ``pre_capture_script``, if any, then requests the capture, and in the
+    restored guest runs ``post_restore_script``, if any, before it prints the
+    restore marker.
+    """
     probe = smp_probe_script(
         processors,
         exit_guest=False,
@@ -4051,11 +4126,22 @@ def prepare_snapshot_capture_script(
         "snapshot-capture-controller.sh.in",
         SMP_PROBE_PATH=SMP_PROBE_PATH,
         DISPATCH_MARKER=SNAPSHOT_GUEST_DISPATCH_MARKER.decode(),
+        PRE_CAPTURE_ACTION=(
+            f"{SNAPSHOT_PRE_CAPTURE_PATH}\n" if pre_capture_script is not None else ""
+        ),
         POST_RESTORE_ACTION=(
             f"{SNAPSHOT_POST_RESTORE_PATH}\n" if post_restore_script is not None else ""
         ),
         RESTORE_MARKER=RESTORE_MARKER.decode(),
     ) + _guest_exit_script(teardown_mode)
+    pre_capture_setup = ""
+    if pre_capture_script is not None:
+        pre_capture_setup = (
+            f"cat >{SNAPSHOT_PRE_CAPTURE_PATH} <<'NVX_PRE_CAPTURE_SCRIPT'\n"
+            f"{pre_capture_script}"
+            "NVX_PRE_CAPTURE_SCRIPT\n"
+            f"chmod +x {SNAPSHOT_PRE_CAPTURE_PATH}\n"
+        )
     post_restore_setup = ""
     if post_restore_script is not None:
         post_restore_setup = (
@@ -4070,6 +4156,7 @@ def prepare_snapshot_capture_script(
         SMP_PROBE=probe,
         SNAPSHOT_CAPTURE_PATH=SNAPSHOT_CAPTURE_PATH,
         SNAPSHOT_CAPTURE=capture,
+        PRE_CAPTURE_SETUP=pre_capture_setup,
         POST_RESTORE_SETUP=post_restore_setup,
     )
 
@@ -4812,13 +4899,12 @@ def benchmark_network_snapshot_workload(
         command_prefix=command_prefix,
         network=network,
     )
-    ioapic_irq = 5 if backend == "whp" else 10
     run_guest_script(
         cold_command,
         smp_probe_script(
             args.processors,
             network_gateway=gateway,
-            ioapic_irq=ioapic_irq,
+            ioapic_irq=MICROVM_NETWORK_IRQ,
         ),
         SMP_PROBE_COMPLETION_MARKER,
         timeout=max(args.timeout, 40.0),
@@ -4948,7 +5034,7 @@ def _device_io_helper_provenance(
     args: argparse.Namespace, initrd: Path
 ) -> dict[str, str]:
     checkout = args.nvx_dir.resolve()
-    source = checkout / "nvx-rs"
+    source = checkout / "nvx"
     manifest_path = require_file(
         initrd.with_name(f"{initrd.name}{BuildConstants.PACKAGE_MANIFEST_SUFFIX}"),
         "initramfs package manifest",
@@ -4995,7 +5081,7 @@ def write_benchmark_metadata(
 ) -> Path:
     platform = _benchmark_platform(args, backend)
     device_io = args.suite == "device-io"
-    microvm_abi_version = OpenVMMBuildConstants.MICROVM_ABI_VERSION
+    microvm_abi_version = OpenVMMBuildConstants.MICROVM_PERFORMANCE_ABI_VERSION
     processors = 1 if device_io else args.processors
     effective_network = (
         args.net or "10.0.0.2/24"
@@ -5128,7 +5214,7 @@ def run_workload_benchmarks(
                 / "data"
                 / "runs"
                 / platform
-                / "microvm-v2"
+                / f"microvm-v{OpenVMMBuildConstants.MICROVM_PERFORMANCE_ABI_VERSION}"
                 / "1vcpu"
                 / "device-io"
             )
@@ -5137,7 +5223,7 @@ def run_workload_benchmarks(
                 args.nvx_dir.resolve()
                 / "data"
                 / "runs"
-                / f"{platform}-microvm-v{OpenVMMBuildConstants.MICROVM_ABI_VERSION}-{args.processors}vcpu"
+                / f"{platform}-microvm-v{OpenVMMBuildConstants.MICROVM_PERFORMANCE_ABI_VERSION}-{args.processors}vcpu"
             )
     if args.suite == "device-restore-profile" and output_dir is None:
         raise ValueError("device-restore-profile requires --output-dir")
@@ -5336,6 +5422,8 @@ def capture_snapshot(
     smp_ioapic_irq: int | None = None,
     snapshot_profile: bool = False,
     profile_sink: list[dict[str, object]] | None = None,
+    pre_capture_script: str | None = None,
+    pre_capture_seconds: float = 0.0,
     post_restore_script: str | None = None,
     log_path: Path | None = None,
     boot_marker: bytes = BOOT_MARKER,
@@ -5348,7 +5436,12 @@ def capture_snapshot(
     time generation come only from OpenVMM's stderr. With ``time_abi_status``,
     the source guest first answers a time ABI status query, and the capture
     starts only after the query exits. ``log_filter`` is OpenVMM's log filter,
-    which must keep the records of :data:`CAPTURE_LOG_FILTER`.
+    which must keep the records of :data:`CAPTURE_LOG_FILTER`. With
+    ``processors``, the guest runs ``pre_capture_script`` and
+    ``post_restore_script`` as :func:`prepare_snapshot_capture_script`
+    describes. The guest must reach the capture's trigger within ``timeout``,
+    and the capture must then end within ``timeout`` plus
+    ``pre_capture_seconds``, the time that ``pre_capture_script`` may take.
     """
     if snapshot_path.exists():
         shutil.rmtree(snapshot_path)
@@ -5369,7 +5462,8 @@ def capture_snapshot(
         set_windows_affinity(process.pid, windows_cpus)
 
     output = SeparatedOutput(interaction)
-    deadline = time.monotonic() + timeout
+    limit = timeout
+    deadline = time.monotonic() + limit
     status_sent = False
     boot_seen = False
     snapshot_requested = False
@@ -5392,7 +5486,7 @@ def capture_snapshot(
 
     def request_snapshot() -> None:
         nonlocal snapshot_requested, snapshot_started_ns
-        nonlocal snapshot_dispatched_ns, snapshot_request_bytes, deadline
+        nonlocal snapshot_dispatched_ns, snapshot_request_bytes, deadline, limit
         nonlocal storage
         payload = snapshot_request_script(
             processors,
@@ -5411,7 +5505,8 @@ def capture_snapshot(
         snapshot_dispatched_ns = time.perf_counter_ns()
         snapshot_request_bytes = len(payload)
         snapshot_requested = True
-        deadline = time.monotonic() + timeout
+        limit = timeout + pre_capture_seconds
+        deadline = time.monotonic() + limit
 
     def stop_storage() -> None:
         if storage is not None:
@@ -5428,7 +5523,7 @@ def capture_snapshot(
             observe_snapshot_publication()
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(f"snapshot was not captured within {timeout:g}s")
+                raise TimeoutError(f"snapshot was not captured within {limit:g}s")
             try:
                 poll_interval = 0.001 if snapshot_requested else 0.25
                 stream, chunk = output.get(timeout=min(remaining, poll_interval))
@@ -5480,6 +5575,7 @@ def capture_snapshot(
                             teardown_mode=teardown_mode,
                             network_gateway=smp_network_gateway,
                             ioapic_irq=smp_ioapic_irq,
+                            pre_capture_script=pre_capture_script,
                             post_restore_script=post_restore_script,
                         ).encode("utf-8")
                     )
@@ -5704,7 +5800,14 @@ def snapshot_restore_command(
     restore_processors: int | None = None,
     restore_memory_mib: int | None = None,
     network_profile: str | None = None,
+    boot_console: bool = True,
 ) -> list[str]:
+    """Return the OpenVMM command that restores ``snapshot_path``.
+
+    ``boot_console`` reattaches a boot console that a
+    :func:`workload_boot_command` capture put on OpenVMM's standard streams;
+    a snapshot without one, or with another endpoint, refuses it.
+    """
     command = [
         str(executable),
         "--single-process",
@@ -5723,6 +5826,8 @@ def snapshot_restore_command(
         command.extend(("--restore-memory", f"{restore_memory_mib}M"))
     if network_profile is not None:
         command.extend(("--network-profile", network_profile))
+    if boot_console:
+        command.extend(BOOT_CONSOLE_ARGUMENTS)
     return command
 
 
@@ -6235,6 +6340,7 @@ def whp_command(
         str(initrd),
         "--cmdline",
         BASE_TUNING,
+        *BOOT_CONSOLE_ARGUMENTS,
     ]
     if network is not None:
         append_network_arguments(command, network)
@@ -6380,6 +6486,7 @@ def run_kvm_worker(args: argparse.Namespace) -> int:
         str(stage / AlpineBuildConstants.INITRAMFS_NAME),
         "--cmdline",
         BASE_TUNING,
+        *BOOT_CONSOLE_ARGUMENTS,
     ]
     if args.net is not None:
         append_network_arguments(boot_command, args.net, args.network_profile)
@@ -6474,7 +6581,7 @@ def result_document(
             "memory_mib": args.memory_mib,
             "platform": args.platform,
             "backend": backend or args.backend,
-            "microvm_abi_version": OpenVMMBuildConstants.MICROVM_ABI_VERSION,
+            "microvm_abi_version": OpenVMMBuildConstants.MICROVM_PERFORMANCE_ABI_VERSION,
             "processors": args.processors,
             "artifact_revisions": {
                 "nvx": _git_revision(args.nvx_dir.resolve()),
@@ -6667,6 +6774,7 @@ def run_native_linux(args: argparse.Namespace) -> int:
                 str(initrd),
                 "--cmdline",
                 BASE_TUNING,
+                *BOOT_CONSOLE_ARGUMENTS,
             ]
             if args.net is not None:
                 append_network_arguments(command, args.net, args.network_profile)

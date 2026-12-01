@@ -31,9 +31,17 @@ Use this page for metric names and methodology. Current historical p50 values li
 virtual-machine results have separate histories and must not be compared as one regression series.
 ABI version and processor count are also separate history dimensions. Legacy
 CSV rows are interpreted as ABI v1 with one vCPU; they are never used as an
-ABI-v2 one-vCPU baseline.
-New runs always emit ABI value 2 and remain stored under `microvm-v2` paths so
-they cannot collide with legacy unsuffixed ABI-1 history.
+ABI-v2 or ABI-v3 one-vCPU baseline.
+New runs emit ABI value 3 and are stored under `microvm-v3` paths, so they
+cannot collide with the legacy unsuffixed ABI-1 history or with the `microvm-v2`
+history. ABI 3 began new series because its devices stopped offering
+`VIRTIO_F_ACCESS_PLATFORM`, so that its guests stopped mapping virtio buffers
+through the DMA API, and moved from ISA IRQs, which the PIC also sees, to
+IOAPIC inputs of their own.
+OpenVMM's v4 microVM restarted its microVM ABI version at 1 without changing
+the machine that the benchmarks measure, so its runs continue the ABI-3
+series: `OpenVMMBuildConstants.MICROVM_PERFORMANCE_ABI_VERSION` names the
+series, and `MICROVM_ABI_VERSION` the ABI that releases declare.
 The OpenVMM benchmark coordinator is implemented in `scripts/nvx_tools/benchmark.py` and exposed
 through the supported NVX CLI. Guest payloads live in `scripts/nvx_tools/benchmark_scripts`; the
 coordinator fills the `.sh.in` templates before use.
@@ -44,18 +52,28 @@ coordinator fills the `.sh.in` templates before use.
 | `linux-mshv-virtual-machine` | MSHV | Virtual machine |
 | `windows-whp-virtual-machine` | WHP | Virtual machine |
 
-The series names carry no CPU vendor: every CI microVM runner is an Azure virtual machine with an
-Intel Xeon CPU (Ice Lake-SP or Emerald Rapids), so each series has one vendor's samples. No CI
-microVM runner has an AMD CPU, so no AMD series exists yet. An AMD runner needs a built-in AMD
-[CPU profile](usage.md#cpu-profiles), because CI never uses host profiles and `benchmark` refuses a
-CPU that no built-in profile serves, and only Milan, Genoa,
-and Turin CPUs have one so far. Such a runner boots its guests on that profile through AMD-V, so its
-timings would skew an Intel series' baseline. [#410](https://github.com/microsoft/nvx/issues/410)
-tracks AMD runners. Before an AMD runner joins CI, give it series of its
-own, named with an `-amd` suffix such as `linux-kvm-virtual-machine-amd`, in `PLATFORM_NAMES` and
-`OPENVMM_BACKENDS` in `scripts/nvx_tools/performance.py` and in the CI matrix, so their history
-lives in separate `data/` files. Local measurements on AMD hosts can use the names above, because
-only CI records history.
+The series names carry no CPU vendor: each pool's benchmark runner alone measures its series, and
+the three benchmark runners are Azure virtual machines with Intel Xeon CPUs, whose models their
+`data/<platform>-host.json` files record, so each series has one vendor's samples. The pools also
+hold AMD virtual machines, with EPYC Genoa or Milan CPUs, but each of them carries `general`, so it
+runs the microVM tests and the other non-benchmark jobs, never a platform job, and no AMD series
+exists yet (see [Job graph and runner capacity](ci.md#job-graph-and-runner-capacity)). An AMD
+benchmark runner needs a built-in AMD [CPU profile](usage.md#cpu-profiles), because no benchmark
+measures a host profile: `benchmark` refuses a CPU that no built-in profile serves, and only Milan,
+Genoa, and Turin CPUs have one so far. Such a runner boots its guests on that profile through AMD-V,
+so its timings would skew an Intel series' baseline.
+[#410](https://github.com/microsoft/nvx/issues/410) tracks AMD benchmark runners. Before an AMD
+runner takes the `benchmark` role, give it series of its own, named with an `-amd` suffix such as
+`linux-kvm-virtual-machine-amd`, in `PLATFORM_NAMES` and `OPENVMM_BACKENDS` in
+`scripts/nvx_tools/performance.py` and in the CI matrix, so their history lives in separate `data/`
+files. A job's `runs-on` can require labels but not exclude them, so each series' platform job must
+also require a label of its vendor's benchmark runner: `amd`, which the AMD runners carry, for an
+AMD series, and for an Intel series a label that the AMD runners lack, such as `intel`, which the
+[runner setup scripts](../scripts/setup/README.md#github-actions-runners) add with
+`--extra-runner-labels` or `-ExtraRunnerLabels`; add it to the Intel benchmark runners before a
+workflow requires it. Otherwise a platform job could take the other vendor's benchmark runner, and
+the job's [expected host](#expected-benchmark-hosts) check would fail it before it measures. Local
+measurements on AMD hosts can use the names above, because only CI records history.
 
 CI runs the complete acceptance and performance suites and the five device metrics at one vCPU
 under the canonical microVM, and only the 512 MiB shell snapshot restore at `2`,
@@ -71,20 +89,20 @@ Run the acceptance and diagnostic suites with:
 
 ```console
 python3 scripts/nvx.py benchmark --suite boot --backend whp
-python3 scripts/nvx.py benchmark --suite e2e --backend kvm --platform linux-kvm-baremetal --processors 1 --memory-mib 128 --output data/runs/linux-kvm-baremetal/microvm-v2/1vcpu/acceptance.json
+python3 scripts/nvx.py benchmark --suite e2e --backend kvm --platform linux-kvm-baremetal --processors 1 --memory-mib 128 --output data/runs/linux-kvm-baremetal/microvm-v3/1vcpu/acceptance.json
 ```
 
 Run the complete performance suite with:
 
 ```console
 # Linux/KVM: run all 21 metrics and write collector-compatible logs
-python3 scripts/nvx.py benchmark --suite performance --backend kvm --platform linux-kvm-baremetal --processors 1 --runs 5 --virtfs-runs 3 --skip-build --output-dir data/runs/linux-kvm-baremetal/microvm-v2/1vcpu
+python3 scripts/nvx.py benchmark --suite performance --backend kvm --platform linux-kvm-baremetal --processors 1 --runs 5 --virtfs-runs 3 --skip-build --output-dir data/runs/linux-kvm-baremetal/microvm-v3/1vcpu
 
 # Linux/MSHV: run all 21 metrics
-python3 scripts/nvx.py benchmark --suite performance --backend mshv --platform linux-mshv-baremetal --processors 1 --runs 5 --virtfs-runs 3 --skip-build --output-dir data/runs/linux-mshv-baremetal/microvm-v2/1vcpu
+python3 scripts/nvx.py benchmark --suite performance --backend mshv --platform linux-mshv-baremetal --processors 1 --runs 5 --virtfs-runs 3 --skip-build --output-dir data/runs/linux-mshv-baremetal/microvm-v3/1vcpu
 
 # Windows/WHP
-python scripts\nvx.py benchmark --suite performance --backend whp --platform windows-whp-baremetal --processors 1 --runs 5 --virtfs-runs 3 --skip-build --output-dir data\runs\windows-whp-baremetal\microvm-v2\1vcpu
+python scripts\nvx.py benchmark --suite performance --backend whp --platform windows-whp-baremetal --processors 1 --runs 5 --virtfs-runs 3 --skip-build --output-dir data\runs\windows-whp-baremetal\microvm-v3\1vcpu
 ```
 
 Run the canonical device operation-rate suite with its default five warmups, 30 retained attempts
@@ -92,12 +110,12 @@ per device, ten-second operation windows, and 512 MiB backing objects:
 
 ```console
 # Linux/KVM; use --backend mshv and the matching platform on Linux/MSHV.
-python3 scripts/nvx.py benchmark --suite device-io --backend kvm --platform linux-kvm-baremetal --processors 1 --skip-build --output-dir data/runs/linux-kvm-baremetal/microvm-v2/1vcpu/device-io
-python3 scripts/nvx.py performance collect --platform linux-kvm-baremetal --commit HEAD --input-dir data/runs/linux-kvm-baremetal/microvm-v2/1vcpu/device-io --output-dir data/results
+python3 scripts/nvx.py benchmark --suite device-io --backend kvm --platform linux-kvm-baremetal --processors 1 --skip-build --output-dir data/runs/linux-kvm-baremetal/microvm-v3/1vcpu/device-io
+python3 scripts/nvx.py performance collect --platform linux-kvm-baremetal --commit HEAD --input-dir data/runs/linux-kvm-baremetal/microvm-v3/1vcpu/device-io --output-dir data/results
 
 # Windows/WHP.
-python scripts\nvx.py benchmark --suite device-io --backend whp --platform windows-whp-baremetal --processors 1 --skip-build --output-dir data\runs\windows-whp-baremetal\microvm-v2\1vcpu\device-io
-python scripts\nvx.py performance collect --platform windows-whp-baremetal --commit HEAD --input-dir data\runs\windows-whp-baremetal\microvm-v2\1vcpu\device-io --output-dir data\results
+python scripts\nvx.py benchmark --suite device-io --backend whp --platform windows-whp-baremetal --processors 1 --skip-build --output-dir data\runs\windows-whp-baremetal\microvm-v3\1vcpu\device-io
+python scripts\nvx.py performance collect --platform windows-whp-baremetal --commit HEAD --input-dir data\runs\windows-whp-baremetal\microvm-v3\1vcpu\device-io --output-dir data\results
 ```
 
 For a smoke test, pass `--warmups 0 --runs 1 --device-io-duration-seconds 1`.
@@ -105,8 +123,8 @@ For a smoke test, pass `--warmups 0 --runs 1 --device-io-duration-seconds 1`.
 Run the restore-only shape used by CI for higher-vCPU coverage with:
 
 ```console
-python3 scripts/nvx.py benchmark --suite shell-snapshot-restore --backend kvm --platform linux-kvm-baremetal --processors 8 --shell-memories 512 --warmups 1 --runs 5 --skip-build --output-dir data/runs/linux-kvm-baremetal/microvm-v2/8vcpu
-python3 scripts/nvx.py performance collect --platform linux-kvm-baremetal --commit HEAD --input-dir data/runs/linux-kvm-baremetal/microvm-v2/8vcpu --output-dir data/results --require-shell-snapshot-restore-512
+python3 scripts/nvx.py benchmark --suite shell-snapshot-restore --backend kvm --platform linux-kvm-baremetal --processors 8 --shell-memories 512 --warmups 1 --runs 5 --skip-build --output-dir data/runs/linux-kvm-baremetal/microvm-v3/8vcpu
+python3 scripts/nvx.py performance collect --platform linux-kvm-baremetal --commit HEAD --input-dir data/runs/linux-kvm-baremetal/microvm-v3/8vcpu --output-dir data/results --require-shell-snapshot-restore-512
 ```
 
 Measure restore-time vCPU activation from one immutable capacity-8 snapshot
@@ -263,7 +281,7 @@ Benchmark measurements force OpenVMM logging off to avoid changing the measured 
 Collect a completed suite with:
 
 ```console
-python3 scripts/nvx.py performance collect --platform linux-kvm-baremetal --commit HEAD --input-dir data/runs/linux-kvm-baremetal/microvm-v2/8vcpu --output-dir data/results --require-network --require-shell-snapshot --require-shared-suite --lifecycle-input data/runs/linux-kvm-baremetal/microvm-v2/8vcpu/acceptance.json
+python3 scripts/nvx.py performance collect --platform linux-kvm-baremetal --commit HEAD --input-dir data/runs/linux-kvm-baremetal/microvm-v3/8vcpu --output-dir data/results --require-network --require-shell-snapshot --require-shared-suite --lifecycle-input data/runs/linux-kvm-baremetal/microvm-v3/8vcpu/acceptance.json
 ```
 
 ## Benchmark commands
@@ -287,13 +305,15 @@ python3 scripts/nvx.py performance collect --platform linux-kvm-baremetal --comm
 
 Each benchmark boots the guest with a fixed kernel command line. Two bases recur below:
 
-- `BASE` = `earlycon=xe9 console=hvc0 reboot=t panic=-1`
-- `QUIET` = `earlycon=xe9 console=hvc0 quiet loglevel=0 reboot=t panic=-1`
+- `BASE` = `earlycon=xe9 console=hvc1 reboot=t panic=-1`
+- `QUIET` = `earlycon=xe9 console=hvc1 quiet loglevel=0 reboot=t panic=-1`
 
 OpenVMM owns `BASE`; each `--cmdline` value below is appended to it. Restore phases do not pass a
-command line and resume the one captured in the snapshot. OpenVMM also appends device-discovery
-tokens (`virtio_mmio.device=...` for an attached mount or NIC) and may replace `console=hvc0` with
-`console=hvc1` when a virtio console is selected. It appends no clock token: under the
+command line and resume the one captured in the snapshot. Every benchmark below attaches the boot
+console (`--virtio-console console`), which carries the host's input to the guest's shell, so
+OpenVMM makes it, `hvc1`, the kernel console instead of the byte channel's `hvc0`. OpenVMM also
+appends device-discovery tokens (`virtio_mmio.device=...` for the boot console and an attached
+mount or NIC). It appends no clock token: under the
 [time ABI](design/3.2-clock-and-time.md#324-rates) the NVX kernel reads the TSC and LAPIC timer rates from the
 hypervisor identity's frequency MSRs and never calibrates either clock, and OpenVMM rejects a
 supplied `tsc_early_khz=` or `lapic_timer_hz=` token (`E_CMDLINE_CLOCK_TOKEN`). No benchmark
@@ -388,7 +408,7 @@ host sends the trigger. The controller always emits `NVX-SNAPSHOT-DISPATCHED` im
 executes the prequeued `nvx-exit 0` in guest-exit mode. Host-termination mode leaves the guest
 running until the host terminates it.
 
-The interrupt-less `hvc0` console polls even when the controller blocks in `read`. Its delivery
+The trigger reaches the controller over the boot console. Its delivery
 delay is retained in the non-gating `request_to_publication_*` JSON fields; a profiled capture
 also separates `console_command_round_trip` and host-observed `guest_dispatch_to_publication`.
 Neither observer interval is the generation metric. The canonical `samples_ms`/`p50_ms` and
@@ -446,8 +466,8 @@ backing object.
 | `virtio_net_udp_roundtrip_ops` | ops/s | Completed 64-byte UDP echo request/response transactions through portable virtio-net. |
 
 Storage offsets use the same deterministic pseudo-random sequence in every backend. The host UDP
-server binds the host's primary IPv4 address, requires no TAP or firewall changes, and stops before
-the suite returns. The rate is derived during aggregation as
+server binds only the host's primary IPv4 address, to which the guest sends, requires no TAP or
+firewall changes, and stops before the suite returns. The rate is derived during aggregation as
 $\mathrm{ops/s}=N\times10^9/t_{ns}$ from integer operation counts and monotonic elapsed nanoseconds.
 
 Backing objects are reused across attempts. On Windows, extending the virtio-fs file sets its
@@ -629,7 +649,7 @@ successful packets.
 unless it contains exactly the 21 shared metrics. Supplying `--lifecycle-input` requires and merges
 the eight lifecycle metrics, producing a 29-metric one-vCPU result. CI collects the five device
 operation-rate metrics from their separate raw-log directory and merges them by ABI, processor
-count, commit, and metric, producing the final 34-metric ABI-2 one-vCPU result. Higher-vCPU
+count, commit, and metric, producing the final 34-metric ABI-3 one-vCPU result. Higher-vCPU
 collection uses `--require-shell-snapshot-restore-512`, which requires exactly
 `shell_snapshot_restore_512_mib` plus canonical one-warmup/five-sample metadata for a 2-, 4-, or
 8-vCPU guest. A `device-io` directory is recognized from metadata and must contain exactly its five
@@ -655,7 +675,7 @@ follow the same flow with their own platform jobs:
   first-parent order, so that `dev` takes the history once a night rather than after each merge;
   see [Development releases and performance history](ci.md#development-releases-and-performance-history).
 - `Publish development release` (`release`, `dev` pushes only) doesn't read them, but it and
-  `performance-record` run only when both `nvx-rs` builds, both NVX CLI jobs, the three
+  `performance-record` run only when both `nvx` builds, both NVX CLI jobs, the three
   platform jobs, and their three package jobs succeeded and every correctness job,
   `nvx-microvm-tests-kvm` included, succeeded or was skipped.
 - `Required status check` fails unless every job that the change schedules, including
@@ -854,7 +874,7 @@ accept the new host and reset the series' history, as
 [Expected benchmark hosts](#expected-benchmark-hosts) describes. For a change that the
 host doesn't record, such as a performance tier or bursting setting, reset at least the
 affected metrics by removing them from the series' history files, such as
-`data/windows-whp-virtual-machine-microvm-v2-1vcpu.csv`, so that the gate restarts
+`data/windows-whp-virtual-machine-microvm-v3-1vcpu.csv`, so that the gate restarts
 their ten-point warmup instead of comparing the new storage with the old baseline.
 Results measured before such a reset commit are not persisted into the reset
 series, so a `dev` run that finishes after the reset cannot refill it. The
@@ -954,7 +974,7 @@ pull request that, in one change:
 1. Replaces `data/<platform>-host.json` with the runner's host from the failed check's step
    summary or diagnostics artifact.
 2. Resets the series by truncating each of its history files, such as
-   `data/<platform>-microvm-v2-1vcpu.csv`, to its header line.
+   `data/<platform>-microvm-v3-1vcpu.csv`, to its header line.
 3. For a Linux/MSHV host with another hypervisor build or kernel, moves the pins of the MSHV
    packages in [`linux_mshv.py`](../scripts/setup/azure/nvx_azure/linux_mshv.py) to the new
    host's releases, which a test compares with the host file. Runners install the pinned
@@ -978,7 +998,7 @@ exit kill OpenVMM (see [Cancellation](ci.md#cancellation)). On a Xeon Silver 411
 2.1 ms to the time until OpenVMM ran with Dash as `/bin/sh`, and 3.5 ms with Bash, which the Azure
 Linux runners use. Snapshot generation uses OpenVMM's monotonic
 process clock from the beginning of input gating, after the guest requests the snapshot, through
-atomic publication. It does not include delivery of `nvx-snapshot` over the polling console.
+atomic publication. It does not include delivery of `nvx-snapshot` over the boot console.
 Host request-to-publication and first publication observation (polled every 1 ms) remain diagnostics.
 
 After a cold-start marker, the host dispatches guest `nvx-exit 0` and measures
@@ -986,7 +1006,7 @@ until the OpenVMM process exits successfully; cold-start teardown still includes
 delivery. Snapshot capture instead queues
 the restore marker and `nvx-exit 0` together after the capture boundary.
 Restore teardown therefore begins at the standalone marker line and does not
-depend on a second host-to-guest poll of the interrupt-less `hvc0` console.
+depend on a second delivery of host input over the boot console.
 It is a host-observed marker-to-exit interval, including remaining guest shutdown and observer
 scheduling, not a measurement of VMM-internal teardown alone.
 CI allows up to 15 seconds for process exit before rejecting a measured
@@ -1000,15 +1020,15 @@ shell-ready console substring appears. It therefore includes host process startu
 and guest execution. Every scenario suppresses routine kernel logging and captures console output
 without rendering it, so terminal rendering is not part of the measurement.
 
-The `earlycon=xe9` and `hvc0` paths use one `outb` per byte. They replace a 16550-style path that
-would normally require a line-status read plus a data write. The VMM scans each emitted byte
-synchronously for markers. `OPENVMM_LOG=off` suppresses VMM logs, while `quiet loglevel=0`
-suppresses most output in the guest.
+The `earlycon=xe9` path uses one `outb` per byte, which replaces a 16550-style path that would
+normally require a line-status read plus a data write, and the boot console carries the shell's
+output to the host in virtio buffers. `OPENVMM_LOG=off` suppresses VMM logs, while
+`quiet loglevel=0` suppresses most output in the guest.
 
 The baseline command line is:
 
 ```text
-earlycon=xe9 console=hvc0 quiet loglevel=0 reboot=t panic=-1
+earlycon=xe9 console=hvc1 quiet loglevel=0 reboot=t panic=-1
 ```
 
 Each other scenario appends only the parameter named in the metric table. This isolates that

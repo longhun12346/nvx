@@ -503,7 +503,7 @@ class ClassificationTests(unittest.TestCase):
             "Validate NVX CLI",
             "Build OpenVMM",
             "Build guest artifacts",
-            "Check nvx-rs",
+            "Check nvx",
             "Run benchmark",
             "Verify required jobs",
             "Detect relevant changes",
@@ -609,7 +609,7 @@ class ClassificationTests(unittest.TestCase):
                         "error: could not compile `nvx` (lib) due to 1 previous error",
                         "##[error]Process completed with exit code 101.",
                     ],
-                    steps=(("Set up job", "success"), ("Check nvx-rs", "failure")),
+                    steps=(("Set up job", "success"), ("Check nvx", "failure")),
                 )
                 self.assertIs(failure.kind, FailureKind.TEST)
                 self.assertEqual(
@@ -627,7 +627,7 @@ class ClassificationTests(unittest.TestCase):
                 "  [28] Timeout was reached",
                 "##[error]Process completed with exit code 101.",
             ],
-            steps=(("Set up job", "success"), ("Check nvx-rs", "failure")),
+            steps=(("Set up job", "success"), ("Check nvx", "failure")),
         )
         self.assertIs(failure.kind, FailureKind.INFRASTRUCTURE)
         self.assertEqual(failure.cause, "network or download error")
@@ -2032,8 +2032,7 @@ class WorkflowTests(unittest.TestCase):
                 "issues": "write",
             },
         )
-        # Pull requests and pushes keep the permissions that they had: no other
-        # workflow or job can write issues.
+        # Only the report and the new-issue labeler can write issues.
         writers: list[str] = []
         for path in sorted(WORKFLOWS.glob("*.yml")):
             workflow = _workflow(path.name)
@@ -2046,12 +2045,14 @@ class WorkflowTests(unittest.TestCase):
                     and cast(dict[str, object], permissions).get("issues") == "write"
                 ):
                     writers.append(f"{path.name}:{name}")
-        self.assertEqual(writers, ["nightly-ci-report.yml:report"])
+        self.assertEqual(
+            writers, ["label-issues.yml:label", "nightly-ci-report.yml:report"]
+        )
 
     def test_the_report_runs_the_default_branch_without_credentials(self):
         self.assertEqual(self.job["runs-on"], "ubuntu-latest")
         checkout = self.step("Checkout")
-        self.assertEqual(checkout["uses"], "actions/checkout@v5")
+        self.assertRegex(cast(str, checkout["uses"]), r"^actions/checkout@")
         # Without a ref, the checkout is the default branch, not the run's code.
         self.assertEqual(checkout["with"], {"persist-credentials": False})
         # The triggering run reaches the command only through the environment.

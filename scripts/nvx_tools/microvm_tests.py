@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import queue
 import random
@@ -21,14 +22,16 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Sequence
+import zlib
+from collections.abc import Callable, Collection, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from stat import S_ISUID
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
-from . import nvx_rs
+from . import nvx_cli
 from .adversarial_oracles import terminate_process_tree
 from .benchmark import (
     CAPTURE_LOG_FILTER,
@@ -42,6 +45,7 @@ from .benchmark import (
     parse_snapshot_profile_line,
     positive_float,
     positive_int,
+    record_adversarial_openvmm_pid,
     smp_probe_script,
     snapshot_restore_command,
     workload_boot_command,
@@ -65,15 +69,49 @@ from .common import (
     sha256_file,
 )
 from .guests import GUEST_NAMES, GuestDescriptor, guest_descriptor
-from .managed_exec_tests import run_managed_exec_configuration, workload_artifact_paths
+from .managed_exec_tests import (
+    WorkloadArtifacts,
+    bounded_text,
+    format_errors,
+    load_workload_artifacts,
+    run_managed_exec_configuration,
+    workload_artifact_paths,
+)
 from .microvm_durations import REPORT_NAME, DurationReport
 from .microvm_shards import configure_parser as configure_shards_parser
 from .microvm_shards import load_partition, shard_scenarios
-from .nvx_rs import EgressRules, compile_egress_policy
-from .openvmm_process import OpenvmmProcess, TcpConsole
-from .sandbox_lifecycle_tests import run_sandbox_lifecycle
+from .nvx_cli import EgressRules, compile_egress_policy
+from .openvmm_process import BootConsole, OpenvmmProcess
+from .sandbox_lifecycle_tests import (
+    CONFIG,
+    EVIDENCE_LIMIT,
+    LOG,
+    OUTCOME,
+    PROBE,
+    PROVISIONED_ENTRIES,
+    RUNTIME,
+    STOPPED_ENTRIES,
+    LifecycleAcceptance,
+    bounded_evidence,
+    check_managed_report,
+    kill_openvmm,
+    managed_report,
+    openvmm_processes,
+    read_runtime,
+    recorded_pid,
+    run_acceptance,
+    run_sandbox_lifecycle,
+    terminate_process,
+)
 from .sandbox_proxy_tests import run_sandbox_proxy_only
-from .sandbox_ram_upper_tests import run_sandbox_ram_upper
+from .sandbox_ram_upper_tests import (
+    MANAGED_TOKENS,
+    RAM_UPPER_TOKEN,
+    SCRATCH_TOKEN,
+    check_run_report,
+    probe_markers,
+    run_sandbox_ram_upper,
+)
 from .shard_plans import parse_shard
 from .time_abi import (
     ABI_VERSION,
@@ -112,6 +150,7 @@ MICROVM_TEST_SCENARIOS = (
     "guest-boot",
     "guest-identity",
     "host-loopback-policy",
+    "interrupt-map",
     "ipv6-egress-policy",
     "lifecycle",
     "l3-l4-egress-policy",
@@ -130,6 +169,7 @@ MICROVM_TEST_SCENARIOS = (
     "restore-memory",
     "restore-processors",
     "sandbox-blocks",
+    "sandbox-gpt-layer",
     "sandbox-lifecycle",
     "sandbox-proxy-only",
     "sandbox-ram-upper",
@@ -137,17 +177,21 @@ MICROVM_TEST_SCENARIOS = (
     "smp",
     "smp-snapshot",
     "snapshot-core",
+    "snapshot-rollback",
     "snapshot-tiers",
     "structured-outcome",
     "time-abi-conformance",
     "time-host-correction",
     "untiered-network-policy",
+    "virtio-features",
     "virtio-net",
+    "vm-lifecycle",
     "workload-identity",
 )
 UBUNTU_UNSUPPORTED_SCENARIOS = frozenset(("console-snapshot",))
 SANDBOX_CONTROL_SCENARIOS = frozenset(
     (
+        "interrupt-map",
         "managed-exec-config",
         "platform-aggregate-export",
         "platform-filesystem",
@@ -155,23 +199,34 @@ SANDBOX_CONTROL_SCENARIOS = frozenset(
         "platform-restore-processors",
         "platform-zero-fill",
         "sandbox-blocks",
+        "sandbox-gpt-layer",
         "sandbox-lifecycle",
         "sandbox-proxy-only",
         "sandbox-ram-upper",
         "scratch-snapshot",
+        "snapshot-core",
         "snapshot-tiers",
+        "untiered-network-policy",
+        "virtio-features",
+        "vm-lifecycle",
     )
 )
-# The public `nvx-rs sandbox` scenarios, which also read the Ubuntu distro
-# layer and the sandbox scratch template that `nvx-rs download` installs. A
-# default run runs them, but CI runs them in its guest and sandbox jobs, which
-# take those Ubuntu artifacts, rather than in the shards of the default suite.
+# The public scenarios, of `nvx sandbox`, of its named snapshots, and of
+# the public API's VM lifecycle, which also read the Ubuntu distro layer and
+# the sandbox scratch template that `nvx download` installs. A default run
+# runs them, but CI runs them in its guest and sandbox jobs, which take those
+# Ubuntu artifacts, rather than in the shards of the default suite.
 PUBLIC_SANDBOX_SCENARIOS = frozenset(
     (
         "managed-exec-config",
+        "sandbox-gpt-layer",
         "sandbox-lifecycle",
         "sandbox-proxy-only",
         "sandbox-ram-upper",
+        "snapshot-core",
+        "snapshot-tiers",
+        "untiered-network-policy",
+        "vm-lifecycle",
     )
 )
 # The same-host restore cases also run on the CI debug kernel (doc/ci.md),
@@ -182,7 +237,6 @@ DEBUG_KERNEL_SCENARIOS = (
     "smp-snapshot",
     "restore-processors",
     "restore-downtime",
-    "snapshot-tiers",
 )
 # Scenarios that run only when named, never in a default suite. The time ABI
 # hides TSC-deadline on every backend, so `smp` already runs on the one-shot
@@ -199,8 +253,71 @@ GUEST_SCRIPT_PATH = "/tmp/nvx-guest-script"
 GUEST_SCRIPT_DELIMITER = "NVX_GUEST_SCRIPT"
 GUEST_SCRIPT_START_MARKER = b"NVX-GUEST-SCRIPT-START"
 LIFECYCLE_COMPLETION_MARKER = b"NVX-LIFECYCLE-OK"
+# What lifecycle.sh writes to the byte channel, one byte at a time, and
+# OpenVMM relays to its stderr beside the boot console.
+LIFECYCLE_BYTE_CHANNEL_OUTPUT = b"\x00\r\n\x7f\xff\n"
+# A line of the kernel log as a console prints it, after printk's timestamp.
+KERNEL_LOG_LINE = re.compile(r"\[ *\d+\.\d{6}\] ")
 SANDBOX_BLOCKS_COMPLETION_MARKER = b"NVX-SANDBOX-BLOCKS-OK"
 VIRTIO_NET_COMPLETION_MARKER = b"NVX-VIRTIO-NET-OK"
+VIRTIO_FEATURES_COMPLETION_MARKER = b"NVX-VIRTIO-FEATURES-OK"
+# The prefix of the line on which the virtio-features scenario's guest reports
+# a virtio device: the base of its MMIO window, its virtio device ID, and the
+# features that its driver negotiated, one character per bit from bit 0.
+VIRTIO_FEATURES_REPORT_PREFIX = "NVX-VIRTIO-FEATURES "
+VIRTIO_FEATURES_NETWORK = "10.0.0.2/24"
+INTERRUPT_MAP_COMPLETION_MARKER = b"NVX-INTERRUPT-MAP-OK"
+INTERRUPT_MAP_CAPTURE_MARKER = b"NVX-INTERRUPT-MAP-CAPTURE"
+# The prefix of the lines on which the interrupt-map scenario's guest reports,
+# after a step, the window of a virtio device and the interrupt that its
+# driver requested, and of the line of /proc/interrupts' counts of APIC errors
+# and spurious PIC interrupts (ERR), of level-triggered interrupts that the
+# IOAPIC misrouted (MIS), and of spurious APIC interrupts (SPU).
+INTERRUPT_MAP_REPORT_PREFIX = "NVX-INTERRUPT-MAP "
+INTERRUPT_MAP_ERRORS_PREFIX = "NVX-INTERRUPT-MAP-ERRORS "
+INTERRUPT_MAP_ERROR_COUNTS = ("err", "mis", "spu")
+INTERRUPT_MAP_NETWORK = "10.0.0.2/24"
+INTERRUPT_MAP_SHARE_SEED = "NVX-INTERRUPT-MAP-SHARE"
+# The record with which the interrupt-map scenario's guest attaches to the
+# control console's session broker, so that the broker answers with a Reset
+# record (4.4.3): the bootstrap GuestAttach record, whose 44-byte header holds
+# the magic NVXS, version 1, type 1, and zero flags, instance, epoch,
+# sequence, and payload length, as the GUEST_ATTACH vector of OpenVMM's
+# control-session protocol gives it.
+INTERRUPT_MAP_GUEST_ATTACH = b"NVXS" + bytes((1, 0, 1, 0)) + bytes(36)
+# The devices of the interrupt-map scenario's snapshot, by the bases of their
+# windows: the NIC, the host filesystem with a share, and the boot console.
+INTERRUPT_MAP_SNAPSHOT_DEVICES = (0xD000_0000, 0xD000_1000, 0xD000_2000)
+
+
+class MicrovmVirtioDevice(NamedTuple):
+    """A fixed virtio device of the microVM, as Table 2.8 of the architecture
+    guide (doc/design/2.5-device-topology-transport-and-discovery.md) lists
+    it: its name, virtio device ID, and the feature bits that it offers the
+    guest, every one of which Linux negotiates, and as Table 2.7 lists its
+    interrupt, the IOAPIC input of its window."""
+
+    name: str
+    device_id: int
+    features: frozenset[int]
+    irq: int
+
+
+# Each fixed virtio device of the microVM, by the base of its MMIO window.
+MICROVM_VIRTIO_DEVICES = {
+    0xD000_0000: MicrovmVirtioDevice("Network", 1, frozenset({5, 32}), 16),
+    0xD000_1000: MicrovmVirtioDevice(
+        "Host filesystem", 26, frozenset({28, 29, 32}), 17
+    ),
+    0xD000_2000: MicrovmVirtioDevice("Boot console", 3, frozenset({28, 29, 32}), 18),
+    0xD000_3000: MicrovmVirtioDevice(
+        "`distro` block", 2, frozenset({2, 5, 6, 9, 10, 28, 29, 32}), 19
+    ),
+    0xD000_6000: MicrovmVirtioDevice(
+        "`scratch` block", 2, frozenset({2, 6, 9, 10, 28, 29, 32}), 22
+    ),
+    0xD000_7000: MicrovmVirtioDevice("Control console", 3, frozenset({28, 29, 32}), 23),
+}
 # The x86 guest kernel's COMMAND_LINE_SIZE. OpenVMM requires the effective
 # kernel command line, with the tokens that it appends after the caller's, to
 # fit in it with its terminating NUL, and refuses a longer one before boot.
@@ -280,17 +397,32 @@ PRIVATE_INGRESS_TCP_REQUEST = b"NVX-PRIVATE-INGRESS-TCP-REQUEST\n"
 PRIVATE_INGRESS_TCP_REPLY = b"NVX-PRIVATE-INGRESS-TCP-REPLY\n"
 PRIVATE_INGRESS_UDP_REQUEST = b"NVX-PRIVATE-INGRESS-UDP-REQUEST\n"
 PRIVATE_INGRESS_UDP_REPLY = b"NVX-PRIVATE-INGRESS-UDP-REPLY\n"
+# OpenVMM resets a connection that a published port refuses at once. A listener
+# that is not polled again after it accepts a connection waits for the guest's
+# repeat of its announcement, which comes every two seconds, so a reset must
+# come within less than half of that to be prompt.
+PRIVATE_INGRESS_RESET_SECONDS = 0.75
+# Connections to one published port, each after the one before it, so that
+# those behind the first wait if the listener is not polled again. They stay
+# below the listener's backlog of 10.
+PRIVATE_INGRESS_REFUSED_ATTEMPTS = 8
+# One reset may be late, as on a runner that stalled; a listener that is not
+# polled again makes most of them late.
+PRIVATE_INGRESS_LATE_RESETS = 1
 SANDBOX_BLOCK_SIZE = 8 * 1024 * 1024
-SNAPSHOT_CORE_CONTINUED_MARKER = b"NVX-SNAPSHOT-CORE-CONTINUED"
-SNAPSHOT_CORE_COMPLETION_MARKER = b"NVX-SNAPSHOT-CORE-OK"
 CONSOLE_BINARY_MARKER = b"\0\r\n\x7f\xffNVX-CONSOLE-BINARY"
 CONSOLE_RX_READY_MARKER = b"NVX-CONSOLE-RX-READY"
 CONSOLE_RX_QUEUED_MARKER = b"NVX-CONSOLE-RX-QUEUED"
+CONSOLE_SNAPSHOT_TRIGGER = b"\x01"
 CONSOLE_RX_RESTORED_MARKER = b"NVX-CONSOLE-RX-RESTORED"
 CONSOLE_TX_DONE_MARKER = b"NVX-CONSOLE-TX-DONE"
 CONSOLE_EXIT_COMPLETION_MARKER = b"NVX-CONSOLE-EXIT-OK"
 CONSOLE_EXIT_PAYLOAD_BYTES = 64 * 1024
 CONSOLE_EXIT_READ_DELAY_SECONDS = 2.0
+# Each console-exit run's guest exit status and the console that carries its
+# payload: the boot console, on OpenVMM's standard output, or the byte channel,
+# on its standard error.
+CONSOLE_EXIT_RUNS = ((0, "hvc1"), (37, "hvc0"))
 ENDPOINT_POLICY = ("10.0.0.9:8443", "192.0.2.7:443", "10.0.0.9:443")
 ENDPOINT_POLICY_BEFORE_MARKER = b"NVX-ENDPOINT-POLICY-BEFORE"
 ENDPOINT_POLICY_AFTER_MARKER = b"NVX-ENDPOINT-POLICY-AFTER"
@@ -324,6 +456,7 @@ SCRATCH_FRESH_POST_MARKER = b"NVX-SCRATCH-FRESH-POST-OUT"
 SCRATCH_FRESH_VALUE_PREFIX = b"NVX-SCRATCH-FRESH-VALUE-"
 SCRATCH_FRESH_VALUE_SUFFIX = b"-END"
 WORKLOAD_IDENTITY_MARKER = b"NVX-WORKLOAD-IDENTITY-OK uid=65534 gid=65534"
+OPENVMM_IDENTITY_REFUSAL = b"nvx_identity must name OpenVMM's workload identity"
 BOOT_MARKER = b"NVX-GUEST-BOOT-OK:"
 GUEST_BOOT_COMPLETION_MARKER = b"NVX-GUEST-BOOT-CHECK-OK"
 GUEST_IDENTITY_COMPLETION_MARKER = b"NVX-GUEST-IDENTITY-OK"
@@ -362,6 +495,25 @@ PLATFORM_ZERO_FILL_REJECTED = (
 PAIRED_ABSENT_SCRATCH_REJECTION = (
     b"--restore-absent-scratch requires the fresh scratch of a platform snapshot"
 )
+# The storage generation to which the paired scratch snapshot binds its
+# blocks, which each of its restores states again, and another one. OpenVMM
+# reads no block to verify its content, which the generation alone vouches
+# for, so it refuses a restore that states another generation or none, and
+# one of a layer or a scratch.img of another length.
+SCRATCH_PAIRED_GENERATION = "00112233445566778899aabbccddee10"
+SCRATCH_PAIRED_OTHER_GENERATION = "00112233445566778899aabbccddee11"
+SCRATCH_PAIRED_GENERATION_REJECTIONS = (
+    (
+        "wrong",
+        SCRATCH_PAIRED_OTHER_GENERATION,
+        b"the snapshot binds its sandbox blocks to storage generation "
+        + SCRATCH_PAIRED_GENERATION.encode()
+        + b", not "
+        + SCRATCH_PAIRED_OTHER_GENERATION.encode(),
+    ),
+    ("missing", None, b"pass it with --restore-generation-id"),
+)
+SCRATCH_PAIRED_WRONG_LAYER_REJECTION = b"doesn't match the requested machine"
 # A NIC template is a platform snapshot whose NIC was captured with a complete
 # deny-all policy. Each clone restores it with a policy of its own, and must
 # keep the template's NIC identity, which the portable profile derives from the
@@ -393,7 +545,9 @@ PLATFORM_NETWORK_REJECTED = (
     ("readdressed", b"network addressing from saved state"),
     ("foreign-proxy", b"must match the guest gateway"),
 )
-PLATFORM_NETWORK_BUSY_FORWARD_REJECTION = b"failed to create socket for port forward"
+# OpenVMM leads its fatal error with the stable code of a forward whose host
+# port it cannot bind.
+PLATFORM_NETWORK_BUSY_FORWARD_REJECTION = b"fatal error: [E_PORT_FORWARD_BIND] "
 PLATFORM_NETWORK_NOT_TEMPLATE_REJECTION = b"is not a complete deny-all"
 # Lines that only a restored clone's guest prints, from its platform repair's
 # report to the restore's end, so that a refused restore prints none of them.
@@ -402,14 +556,14 @@ PLATFORM_NETWORK_GUEST_MARKERS = (
     PLATFORM_NETWORK_LISTENING_MARKER,
     RESTORE_MARKER,
 )
-# A NIC template without a tier is a snapshot without sandbox blocks whose NIC
-# was captured with the complete deny-all policy. Each restore installs a
-# policy of its own, and its guest's repair applies the DNS server and the
-# listener announcement of that policy, which the restore packet carries.
-UNTIERED_POST_RESTORE_MARKER = b"NVX-POST-RESTORE-OK: tier=legacy"
+# A NIC template without a tier is a named snapshot of a blockless VM, which
+# `nvx snapshot capture --net` captures with its NIC under the complete
+# deny-all policy. Each restore installs a policy of its own, and the restored
+# guest's activation applies the DNS server and the listener announcement of
+# that policy.
+UNTIERED_NETWORK_SNAPSHOT = "untiered-network"
 UNTIERED_NETWORK_FAILURE_MARKER = b"NVX-UNTIERED-NETWORK-FAIL"
 UNTIERED_NETWORK_LISTENING_MARKER = b"NVX-UNTIERED-NETWORK-LISTENING"
-UNTIERED_NETWORK_CHECKED = b"NVX-UNTIERED-NETWORK-CHECKED"
 UNTIERED_NETWORK_REPORT_PREFIX = b"NVX-UNTIERED-NETWORK-REPORT "
 UNTIERED_NETWORK_INBOUND_PREFIX = b"NVX-UNTIERED-NETWORK-INBOUND "
 # The template's NIC is on the directional network, whose documentation range
@@ -421,21 +575,20 @@ UNTIERED_NETWORK_GATEWAY_IPV4 = DIRECTIONAL_NETWORK_GATEWAY_IPV4
 # The gateway's IPv6 address, which a policy that admits DNS over IPv6 alone
 # names as the guest's DNS server.
 UNTIERED_NETWORK_GATEWAY_IPV6 = DIRECTIONAL_NETWORK_GATEWAY_IPV6
-# The most clients that the guest's server answers, as many as a restore's
-# host reaches it through: its forward and its published port.
-UNTIERED_NETWORK_MAX_CLIENTS = 2
-# The restores of the NIC template that OpenVMM refuses before the guest runs,
-# and why.
+# How long the restored workload's server listens when no way in reaches it,
+# while the host checks that nothing publishes its port, which
+# _check_untiered_network_hold bounds.
+UNTIERED_NETWORK_HOLD_SECONDS = 6
+# The restores of the NIC template that the CLI refuses before it provisions
+# anything: its options, and what its error says.
 UNTIERED_NETWORK_REJECTED = (
-    ("kept-policy", b"restore-time egress policy does not match the snapshot"),
-    ("ingress", b"microVM snapshots do not support --network-ingress allow"),
-)
-# Lines that only a restored guest prints, so that a refused restore prints
-# none of them.
-UNTIERED_NETWORK_GUEST_MARKERS = (
-    UNTIERED_POST_RESTORE_MARKER,
-    UNTIERED_NETWORK_LISTENING_MARKER,
-    RESTORE_MARKER,
+    ("without-profile", ("snapshot", "restore"), (), "needs --network-profile"),
+    (
+        "readdressed",
+        ("run", "--restore-snapshot"),
+        ("--net", UNTIERED_NETWORK_CIDR, "--network-profile", "portable"),
+        "--net is not accepted for restore",
+    ),
 )
 # A platform restore attaches a host directory to the filesystem slot that the
 # capture left dormant. The clone mounts it after the restore's input gate
@@ -508,20 +661,16 @@ TIME_HOST_CORRECTION_SPACING_SECONDS = 5
 # Seconds after clearing the PLL phase offset: longer than one kernel second even at Linux's
 # slowest allowed correction, so the tick length no longer carries the cached phase correction.
 TIME_HOST_CORRECTION_PHASE_SETTLE_SECONDS = 2
-# The most measurement windows retried after host UTC reports a disruption.
+# The most measurement windows that the guest's report takes, retrying one that
+# the discipline, host UTC, or an unpaired or uncertain sample left unusable.
 TIME_HOST_CORRECTION_ATTEMPTS = 3
 # The largest uncertainty, in ns, of a time sample that a measurement window
 # pairs: the bound of the guest's discipline (SAMPLE_BOUND_NS in
-# nvx-rs/src/guest/time/system.rs). nvx-time sample also reports a sample
+# nvx/src/guest/time/system.rs). nvx-time sample also reports a sample
 # beyond it, whose realtime bracket can widen the rate check's allowance past
 # the hooks' corrections: two samples 5 s apart, each uncertain by 1 ms, would
 # allow 400 ppm. Such a window is retried instead.
 TIME_HOST_CORRECTION_SAMPLE_BOUND_NS = 100_000
-# How far, in ppm, the correction that the guest's boot step or restore repair
-# took may be from the one that its first sample publishes, as the host's time
-# service may change it in between: half the 150 ppm of the smallest hook, by
-# which a guest that kept a stale correction would miss it.
-TIME_HOST_CORRECTION_HELD_PPM = 75
 # How far, in ppm, the guest's clock may run from the host's correction that it
 # holds, against the guest TSC counted at the declared rate, beyond the
 # uncertainty of the samples' pairing of the guest's realtime clock with that
@@ -532,9 +681,12 @@ TIME_HOST_CORRECTION_GUEST_PPM = 1
 # same TSC, beyond half the correction's change between the samples and their
 # pairing bounds: half the 150 ppm of the smallest hook that two samples
 # bracket, which a hook that skewed host UTC or its correction alone would
-# leave between them. The host's time service may slew host UTC between two
-# samples, by up to 25 ppm on the test VMs measured so far, which the guest's
-# discipline absorbs at its next poll.
+# leave between them. The host's time service slews host UTC from an update:
+# a slew under way at the first sample shows in its correction, which half the
+# change covers when it ends before the second, and a window between whose
+# samples an update began one that ran host UTC off its correction is retried,
+# as Linux's maximum error shows the update. The guest's discipline absorbs
+# such slews at its next poll.
 TIME_HOST_CORRECTION_HOST_PPM = 75
 TIME_HOST_CORRECTION_STATE_PREFIX = "NVX-TIME-HOST-CORRECTION-STATE: "
 TIME_HOST_CORRECTION_SAMPLE_PREFIX = "NVX-TIME-HOST-CORRECTION-SAMPLE: "
@@ -550,6 +702,10 @@ TIME_HOST_CORRECTION_DISCIPLINE_FIELDS = (
 TIME_HOST_CORRECTION_COMPLETION_MARKER = b"NVX-TIME-HOST-CORRECTION-OK"
 # Linux's limit of the frequency correction, in ppb.
 LINUX_FREQUENCY_LIMIT_PPB = 500_000
+# How much, in us, Linux grows the maximum error of host UTC each second while
+# a time service synchronizes it: MAXFREQ, 500 ppm. The service sets the
+# maximum error at each update of host UTC.
+LINUX_MAX_ERROR_GROWTH_US = 500
 # The flag of a time sample that a test hook altered.
 TIME_SAMPLE_TEST_HOOKS = 0x08
 # The guest finishes a restore after the RCU grace-period release, which gives
@@ -567,6 +723,74 @@ RESTORE_DOWNTIME_PATH = "/tmp/nvx-restore-downtime"
 # Gives the RCU stall detector time to report a stall that the release of
 # the stall suppression exposed.
 RESTORE_DOWNTIME_SETTLE_SECONDS = 2
+# The time ABI's longest downtime (doc/design/3.2-clock-and-time.md): 365
+# days, the fixed duration of 31,536,000 s.
+MAX_DOWNTIME_SECONDS = 365 * 24 * 60 * 60
+# The restore-downtime scenario's simulated one-year restores (doc/ci.md):
+# OpenVMM's downtime-add-s hook adds what brings the real downtime, which the
+# harness bounds by the time since it started the capture, to this much below
+# the bound, which covers the restore's own time to its anchor. Their sources
+# alternate between the same boot's monotonic clock and, through the
+# boot-id-mismatch hook, which simulates a reboot or another host, UTC.
+RESTORE_YEAR_MARGIN_SECONDS = 60
+RESTORE_YEAR_PATH = "/tmp/nvx-restore-year"
+RESTORE_YEAR_COMPLETION_MARKER = b"NVX-RESTORE-YEAR-OK"
+RESTORE_YEAR_REPORT_PREFIX = "NVX-RESTORE-YEAR "
+# The host clock correction, in ppm, that the simulated year's captures boot
+# with, through OpenVMM's host-rate-offset-ppm hook, so that the guest holds a
+# large frequency correction when it requests its capture, as a host whose
+# clock runs far from its TSC's declared rate would give it: a restore would
+# count the downtime in the monotonic clocks at it, as a share of a year, if
+# the capture did not hold the declared rate. The host's own correction, at
+# most 250 ppm on a qualified host, composes with it within Linux's 500 ppm
+# limit.
+RESTORE_YEAR_HOST_PPM = 100
+# How far, in seconds, the guest's raw monotonic clock may advance from the
+# real downtime plus the simulated one, against its realtime clock, at the
+# declared TSC rate as the kernel counts it, to the kHz, beyond the ppb by
+# which the kernel's clocksource multiplier, rounded to the nearest for its
+# 600 s range, counts cycles off that rate at any plausible rate up to 10 GHz;
+# how far, in ppb of the simulated downtime, its monotonic and boot-time
+# clocks may advance from the downtime itself, since the guest holds its
+# frequency correction at that rate through the capture, but the kernel's tick
+# length rounds the multiplier of that rate down, up to one more unit than the
+# raw clock's rounding to the nearest; and how far its realtime clock may
+# stand from host UTC once the report arrives.
+RESTORE_YEAR_CLOCK_TOLERANCE_SECONDS = 1
+RESTORE_YEAR_MULTIPLIER_PPB = 500
+RESTORE_YEAR_MONOTONIC_PPB = 1_000
+RESTORE_YEAR_REALTIME_TOLERANCE_SECONDS = 10
+# The timer that the simulated downtime expires: one hour, armed before the
+# capture, which must fire within this many seconds of the restore's clock
+# step, before or after it: the kernel expires it at its first tick after the
+# restore, which can come seconds before the guest's repair steps realtime.
+RESTORE_YEAR_TIMER_SECONDS = 3600
+RESTORE_YEAR_TIMER_DELAY_SECONDS = 10
+# How long, in seconds, the capture of each restore-downtime snapshot gives the
+# year's pre-capture preparation beyond the scenario's timeout: a second of its
+# workload, up to 5 s for the freeze, and the second and a fifth that it lets
+# pass for the slew that it leaves in flight.
+RESTORE_YEAR_PREPARATION_SECONDS = 15
+# How much longer, in seconds, a simulated one-year restore may take to print
+# the restore marker than the restore of the same snapshot after the real
+# downtime: Linux accumulates the year's TSC advance at its first tick, 128
+# ticks per step, with interrupts off.
+RESTORE_YEAR_READY_ALLOWANCE_SECONDS = 10
+# The most CPU time, in clock ticks (USER_HZ, 100 Hz) and in microseconds,
+# that the frozen workload may gain while it stays frozen across the
+# restore, and the least and most that it must gain in the second that it
+# runs afterwards.
+RESTORE_YEAR_FROZEN_TICKS = 1
+RESTORE_YEAR_FROZEN_USAGE_USEC = 10_000
+RESTORE_YEAR_THAWED_MIN_USAGE_USEC = 100_000
+RESTORE_YEAR_THAWED_MAX_USAGE_USEC = 3_000_000
+RESTORE_YEAR_THAWED_MIN_TICKS = 10
+RESTORE_YEAR_THAWED_MAX_TICKS = 300
+# The most CPU time, in clock ticks, that the console shell's reaped
+# children, among them the capture's requester, which ran at the capture,
+# may have used in all: ten minutes, where the 8-vCPU warp probes use about
+# half a minute, and a requester charged the downtime would have used a year.
+RESTORE_YEAR_REAPED_MAX_TICKS = 60_000
 # The guest's exhaustive CI check reports each check on each online CPU.
 TIME_ABI_EXHAUSTIVE_COMMAND = "/sbin/nvx-time exhaustive"
 TIME_ABI_EXHAUSTIVE_PREFIX = "NVX-TIME-ABI-EXHAUSTIVE: "
@@ -710,6 +934,8 @@ def run_guest_script(
     teardown_mode: str = "guest-exit",
     log_path: Path | None = None,
     contain_process_tree: bool = False,
+    boot_marker: bytes = BOOT_MARKER,
+    on_stderr: Callable[[bytes], None] | None = None,
 ) -> GuestScriptResult:
     """Run ``script`` in the shell of the guest that ``command`` boots, and
     require it to print the line ``completion_marker``.
@@ -722,7 +948,11 @@ def run_guest_script(
     and sources the script, which runs in the shell as typed lines did, but
     only once the guest has consumed all the input. The console output after
     that line, ``output``, is thus the script's own, and ``completion_marker``
-    must be one of its lines.
+    must be one of its lines. The console types the script once the guest
+    prints ``boot_marker``: its boot marker, or for a restore, a marker that
+    the restored guest prints. With ``on_stderr``, OpenVMM's stderr reaches it
+    rather than the console, so that ``text`` and ``output`` hold only what
+    the console printed, as benchmark.run_guest_script describes.
     """
     result = _run_guest_script(
         command,
@@ -738,9 +968,10 @@ def run_guest_script(
         windows_cpus=windows_cpus,
         teardown_mode=teardown_mode,
         log_path=log_path,
-        boot_marker=BOOT_MARKER,
+        boot_marker=boot_marker,
         contain_process_tree=contain_process_tree,
         time_abi_status=True,
+        on_stderr=on_stderr,
     )
     output = _guest_script_output(result["text"])
     if not contains_output_line(output.encode("utf-8"), completion_marker):
@@ -781,6 +1012,8 @@ def capture_snapshot(
     smp_ioapic_irq: int | None = None,
     snapshot_profile: bool = False,
     profile_sink: list[dict[str, object]] | None = None,
+    pre_capture_script: str | None = None,
+    pre_capture_seconds: float = 0.0,
     post_restore_script: str | None = None,
     log_path: Path | None = None,
     log_filter: str = CAPTURE_LOG_FILTER,
@@ -796,6 +1029,8 @@ def capture_snapshot(
         smp_ioapic_irq=smp_ioapic_irq,
         snapshot_profile=snapshot_profile,
         profile_sink=profile_sink,
+        pre_capture_script=pre_capture_script,
+        pre_capture_seconds=pre_capture_seconds,
         post_restore_script=post_restore_script,
         log_path=log_path,
         boot_marker=BOOT_MARKER,
@@ -951,17 +1186,6 @@ def _single_framed_marker_value(output: bytes, prefix: bytes, suffix: bytes) -> 
     return values[0]
 
 
-def _parse_marker_pair(output: bytes, prefix: bytes) -> tuple[int, int]:
-    value = _single_marker_value(output, prefix)
-    parts = value.split(b"-")
-    if len(parts) != 2:
-        raise RuntimeError(f"malformed {prefix!r} marker: {value!r}")
-    try:
-        return int(parts[0]), int(parts[1])
-    except ValueError as error:
-        raise RuntimeError(f"malformed {prefix!r} marker: {value!r}") from error
-
-
 def _available_tcp_address() -> tuple[str, int]:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
@@ -969,8 +1193,21 @@ def _available_tcp_address() -> tuple[str, int]:
         return str(host), int(port)
 
 
+def _console_endpoint(directory: Path) -> str:
+    """Return a fresh endpoint at which a boot console listens: a Unix socket
+    in ``directory``, which must be beside a snapshot that records it, or a
+    named pipe on Windows.
+
+    A boot console never listens on TCP, which guests could reach through the
+    host-loopback mapping of their gateways (microsoft/nvx#551).
+    """
+    if os.name == "nt":
+        return f"//./pipe/openvmm-microvm-{uuid.uuid4().hex}"
+    return str(directory / "console.sock")
+
+
 def _persist_console_log(
-    console: TcpConsole | None,
+    console: BootConsole | None,
     output: bytes,
     log_path: Path,
 ) -> bytes:
@@ -982,13 +1219,17 @@ def _persist_console_log(
     return output
 
 
-def _send_console_rx_and_wait_until_queued(
-    console: TcpConsole,
+def _queue_console_rx_and_request_snapshot(
+    console: BootConsole,
     data: bytes,
     timeout: float,
 ) -> None:
+    """Send ``data`` to the guest's console, and once the guest has queued
+    it, request the snapshot with one more byte, which the guest counts
+    without reading."""
     console.send_bytes(data)
     console.wait_for_line(CONSOLE_RX_QUEUED_MARKER, timeout)
+    console.send_bytes(CONSOLE_SNAPSHOT_TRIGGER)
 
 
 def _console_snapshot_script(backend: str) -> tuple[str, int, bytes]:
@@ -1126,6 +1367,20 @@ def run_guest_identity(
     )
 
 
+def check_quiet_console(text: str) -> None:
+    """Require that the console transcript ``text`` of a boot with
+    ``quiet loglevel=0`` holds no line of the kernel log. The early console,
+    ``earlycon=xe9``, registers before the kernel parses the options that
+    follow it, so it must apply their log level first: otherwise it prints
+    the kernel's first messages, at one VM exit per byte."""
+    line = KERNEL_LOG_LINE.search(text)
+    if line is not None:
+        printed = text[line.start() :].partition("\n")[0].rstrip("\r")
+        raise RuntimeError(
+            f"a boot with quiet loglevel=0 printed the kernel log line {printed!r}"
+        )
+
+
 def run_lifecycle(
     executable: Path,
     kernel: Path,
@@ -1136,6 +1391,15 @@ def run_lifecycle(
     timeout: float,
     log_path: Path,
 ) -> None:
+    """Run lifecycle.sh in a quiet boot with the boot console.
+
+    The script writes LIFECYCLE_BYTE_CHANNEL_OUTPUT to the byte channel just
+    before it prints its marker on the boot console. OpenVMM relays the one
+    to its stderr and the other to its stdout, with no order between them,
+    so the scenario reads stderr apart from the console, which alone carries
+    the markers (#1290), and requires the bytes there, in order. Both streams
+    must be quiet, since the early console prints on the byte channel.
+    """
     command = workload_boot_command(
         executable,
         backend,
@@ -1144,13 +1408,23 @@ def run_lifecycle(
         memory_mib,
         "quiet loglevel=0",
     )
-    run_guest_script(
+    stderr = bytearray()
+    result = run_guest_script(
         command,
         _read_script("lifecycle.sh"),
         LIFECYCLE_COMPLETION_MARKER,
         timeout=timeout,
         log_path=log_path,
+        on_stderr=stderr.extend,
     )
+    check_quiet_console(stderr.decode("utf-8", "replace"))
+    check_quiet_console(result["text"])
+    if LIFECYCLE_BYTE_CHANNEL_OUTPUT not in stderr:
+        raise RuntimeError(
+            "OpenVMM's stderr lacks the byte channel's bytes "
+            f"{LIFECYCLE_BYTE_CHANNEL_OUTPUT.hex(' ')}, in order; it ends with "
+            f"{bytes(stderr[-256:])!r}"
+        )
 
 
 def run_workload_identity(
@@ -1163,15 +1437,23 @@ def run_workload_identity(
     timeout: float,
     output_dir: Path,
 ) -> None:
-    base = workload_boot_command(
-        executable,
-        backend,
-        kernel,
-        initrd,
-        memory_mib,
-        "quiet loglevel=0 nvx_exec=/sbin/nvx-identity-probe",
-    )
-    accepted = [*base, "--microvm-workload-identity", "65534:65534"]
+    def command(identity: str, cli_identity: str | None = None) -> list[str]:
+        # The guest's init reads the identity from the CLI's token, and boots
+        # only if it names the identity of OpenVMM's option, which OpenVMM
+        # checks and appends as tokens of its own.
+        cli_identity = identity if cli_identity is None else cli_identity
+        tokens = "quiet loglevel=0 nvx_exec=/sbin/nvx-identity-probe"
+        if cli_identity:
+            tokens += f" nvx_identity={cli_identity}"
+        return [
+            *workload_boot_command(
+                executable, backend, kernel, initrd, memory_mib, tokens
+            ),
+            "--microvm-workload-identity",
+            identity,
+        ]
+
+    accepted = command("65534:65534")
     with OpenvmmProcess(
         accepted,
         output_dir / "workload-identity.log",
@@ -1182,7 +1464,7 @@ def run_workload_identity(
     ):
         raise RuntimeError("fixed non-root workload identity was not enforced")
 
-    unavailable = [*base, "--microvm-workload-identity", "12345:12345"]
+    unavailable = command("12345:12345")
     with OpenvmmProcess(
         unavailable,
         output_dir / "workload-identity-unavailable.log",
@@ -1195,7 +1477,7 @@ def run_workload_identity(
     ):
         raise RuntimeError("unavailable workload identity did not fail closed")
 
-    root = [*base, "--microvm-workload-identity", "0:0"]
+    root = command("0:0")
     with OpenvmmProcess(
         root,
         output_dir / "workload-identity-root.log",
@@ -1204,25 +1486,78 @@ def run_workload_identity(
     if result.returncode == 0 or BOOT_MARKER in result.output:
         raise RuntimeError("root workload identity was not rejected before boot")
 
+    # Without the CLI's identity, or with another one, the guest fails closed
+    # before its workload starts: it neither runs the workload as root nor as
+    # an identity that OpenVMM's option does not name.
+    for name, description, refused in (
+        ("missing", "no CLI workload identity", command("65534:65534", "")),
+        (
+            "other",
+            "another CLI workload identity",
+            command("12345:12345", "65534:65534"),
+        ),
+    ):
+        with OpenvmmProcess(
+            refused,
+            output_dir / f"workload-identity-{name}.log",
+        ) as process:
+            result = process.wait(timeout)
+        if (
+            result.returncode == 0
+            or WORKLOAD_IDENTITY_MARKER in result.output
+            or OPENVMM_IDENTITY_REFUSAL not in result.output
+        ):
+            raise RuntimeError(f"a boot with {description} did not fail closed")
 
-# The ignored nvx-rs test that drives the managed lifecycle of a guest whose
-# init hands the boot to the managed agent: nvx-rs/tests/managed_lifecycle.rs.
-MANAGED_LIFECYCLE_TEST = "managed_lifecycle"
+
+# The ignored nvx test that drives the managed lifecycle of a guest whose
+# init hands the boot to the managed agent: a unit test of the host's control
+# session, which is private to nvx and which the cli feature builds, in
+# nvx/src/host/session/tests/managed_lifecycle.rs.
+MANAGED_LIFECYCLE_TEST = (
+    "host::session::tests::managed_lifecycle::"
+    "a_managed_guest_runs_request_scoped_workloads_until_it_stops"
+)
+# The CLI's tokens with which the guest's init selects the managed lifecycle
+# and the workload identity; OpenVMM's options, which OpenVMM itself checks,
+# append tokens that the init ignores.
+MANAGED_LIFECYCLE_TOKENS = "nvx_mode=managed nvx_identity=65534:65534"
 
 
-def managed_lifecycle_test_command(cargo: str) -> list[str]:
-    """Return the Cargo command that runs MANAGED_LIFECYCLE_TEST."""
+def ignored_nvx_test_command(cargo: str, test: str) -> list[str]:
+    """Return the Cargo command that runs the ignored tests of the nvx
+    test target ``test``."""
     return [
         cargo,
         "test",
         "--manifest-path",
-        os.fspath(nvx_rs.DIRECTORY / "Cargo.toml"),
+        os.fspath(nvx_cli.DIRECTORY / "Cargo.toml"),
         "--locked",
         "--test",
-        MANAGED_LIFECYCLE_TEST,
+        test,
         "--",
         "--ignored",
         "--nocapture",
+    ]
+
+
+def managed_lifecycle_test_command(cargo: str) -> list[str]:
+    """Return the Cargo command that runs MANAGED_LIFECYCLE_TEST, an ignored
+    unit test of nvx's library, with the cli feature."""
+    return [
+        cargo,
+        "test",
+        "--manifest-path",
+        os.fspath(nvx_cli.DIRECTORY / "Cargo.toml"),
+        "--locked",
+        "--features",
+        "cli",
+        "--lib",
+        "--",
+        "--ignored",
+        "--nocapture",
+        "--exact",
+        MANAGED_LIFECYCLE_TEST,
     ]
 
 
@@ -1239,19 +1574,19 @@ def run_managed_lifecycle(
     """Run the managed lifecycle of a guest whose init hands the boot to the
     managed agent.
 
-    The nvx-rs test MANAGED_LIFECYCLE_TEST starts OpenVMM with the command
-    built here and drives the guest's control session with nvx-rs, so that no
+    The nvx test MANAGED_LIFECYCLE_TEST starts OpenVMM with the command
+    built here and drives the guest's control session with nvx, so that no
     Python client of the control protocol remains. This checks what the test
     leaves: OpenVMM's outcome report and the guest console.
     """
     cargo = shutil.which("cargo")
     if cargo is None:
         raise ScriptError(
-            "the managed-lifecycle scenario runs the nvx-rs test "
+            "the managed-lifecycle scenario runs the nvx test "
             f"{MANAGED_LIFECYCLE_TEST} with Cargo, which is not on PATH; "
             "install Rust (https://rustup.rs)"
         )
-    # Cargo runs the test in the nvx-rs directory, so every path is absolute.
+    # Cargo runs the test in the nvx directory, so every path is absolute.
     output_dir = output_dir.resolve()
     with tempfile.TemporaryDirectory(prefix="nvx-managed-lifecycle-") as temporary:
         root = Path(temporary).resolve()
@@ -1260,8 +1595,9 @@ def run_managed_lifecycle(
             f"//./pipe/openvmm-microvm-{uuid.uuid4().hex}",
         )[os.name == "nt"]
         report_path = root / "managed-outcome.json"
-        # The test copies the guest console, which listens on TCP, to this log.
-        console_address = _available_tcp_address()
+        # The test copies the guest console, which listens beside the control
+        # endpoint, to this log.
+        console_endpoint = _console_endpoint(root)
         guest_log_path = output_dir / "managed-lifecycle-guest.log"
         guest_log_path.unlink(missing_ok=True)
         command = workload_boot_command(
@@ -1270,7 +1606,8 @@ def run_managed_lifecycle(
             kernel.resolve(),
             initrd.resolve(),
             memory_mib,
-            "quiet loglevel=0",
+            f"quiet loglevel=0 {MANAGED_LIFECYCLE_TOKENS}",
+            boot_console=False,
         )
         command.extend(
             (
@@ -1279,7 +1616,7 @@ def run_managed_lifecycle(
                 "--microvm-lifecycle",
                 "managed",
                 "--virtio-console",
-                f"listen=tcp:{console_address[0]}:{console_address[1]}",
+                f"listen={console_endpoint}",
                 "--microvm-control-console",
                 f"listen={endpoint_value}",
                 "--microvm-control-auth-stdin",
@@ -1289,7 +1626,7 @@ def run_managed_lifecycle(
         )
         environment = os.environ.copy()
         # The test records OpenVMM's process ID for an adversarial campaign
-        # as the microVM scenarios do, but from the nvx-rs directory, so a
+        # as the microVM scenarios do, but from the nvx directory, so a
         # relative journal resolves here.
         journal = environment.get("NVX_ADVERSARIAL_OPENVMM_PID_JOURNAL")
         if journal:
@@ -1301,9 +1638,7 @@ def run_managed_lifecycle(
                 "OPENVMM_LOG": "off",
                 "NVX_MANAGED_LIFECYCLE_COMMAND": json.dumps(command),
                 "NVX_MANAGED_LIFECYCLE_ENDPOINT": endpoint_value,
-                "NVX_MANAGED_LIFECYCLE_CONSOLE": (
-                    f"{console_address[0]}:{console_address[1]}"
-                ),
+                "NVX_MANAGED_LIFECYCLE_CONSOLE": console_endpoint,
                 "NVX_MANAGED_LIFECYCLE_TIMEOUT": str(timeout),
                 "NVX_MANAGED_LIFECYCLE_OUTPUT_DIR": os.fspath(output_dir),
             }
@@ -1366,7 +1701,7 @@ def run_managed_lifecycle(
         kernel,
         initrd,
         memory_mib,
-        "quiet loglevel=0",
+        f"quiet loglevel=0 {MANAGED_LIFECYCLE_TOKENS}",
     )
     invalid.extend(
         (
@@ -1385,6 +1720,1727 @@ def run_managed_lifecycle(
         raise RuntimeError(
             "managed lifecycle without a control endpoint was not rejected before boot"
         )
+
+
+# The ignored nvx test of a cold VM's lifecycle through the public API of
+# `nvx`: nvx/tests/vm_lifecycle.rs.
+VM_LIFECYCLE_TEST = "vm_lifecycle"
+VM_LIFECYCLE_EVIDENCE_PREFIX = "vm-lifecycle-"
+
+
+def end_openvmm_processes(marker: str, timeout: float) -> tuple[int, ...]:
+    """End every OpenVMM process whose arguments contain ``marker``, wait
+    ``timeout`` seconds at most until they are gone, and return their IDs."""
+    processes = openvmm_processes(marker)
+    for pid in processes:
+        with suppress(OSError):
+            terminate_process(pid)
+    deadline = time.monotonic() + timeout
+    while survivors := openvmm_processes(marker):
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"OpenVMM processes {list(survivors)} survived")
+        time.sleep(0.05)
+    return processes
+
+
+def run_vm_lifecycle(
+    executable: Path,
+    kernel: Path,
+    initrd: Path,
+    backend: str,
+    *,
+    timeout: float,
+    output_dir: Path,
+) -> None:
+    """Run a cold VM's lifecycle through the public API of `nvx`.
+
+    The nvx test VM_LIFECYCLE_TEST creates and spawns a VM of nvx-init over
+    the Ubuntu EROFS layer and a new copy of the sandbox scratch template,
+    lets the launch go, reattaches to the VM from the values that it saved,
+    and stops it through its guest. This gives the test its inputs, then
+    checks what it leaves: OpenVMM's outcome report, and no OpenVMM process.
+    """
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        raise ScriptError(
+            "the vm-lifecycle scenario runs the nvx test "
+            f"{VM_LIFECYCLE_TEST} with Cargo, which is not on PATH; "
+            "install Rust (https://rustup.rs)"
+        )
+    artifacts = load_workload_artifacts()
+    # Cargo runs the test in the nvx directory, so every path is absolute.
+    output_dir = output_dir.resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="nvx-vm-lifecycle-")).resolve()
+    vm_dir = root / "vm"
+    try:
+        scratch = root / "scratch.ext4"
+        shutil.copyfile(artifacts.scratch_template, scratch)
+        inputs = {
+            "backend": backend,
+            "openvmm": os.fspath(executable.resolve()),
+            "openvmm_sha256": sha256_file(executable),
+            "kernel": os.fspath(kernel.resolve()),
+            "kernel_sha256": sha256_file(kernel),
+            "initramfs": os.fspath(initrd.resolve()),
+            "initramfs_sha256": sha256_file(initrd),
+            "image": os.fspath(artifacts.distro.resolve()),
+            "image_uuid": artifacts.layer_uuid,
+            "scratch": os.fspath(scratch),
+            "vm_dir": os.fspath(vm_dir),
+            "timeout_seconds": timeout,
+        }
+        test_command = ignored_nvx_test_command(cargo, VM_LIFECYCLE_TEST)
+        print(f">> {shlex.join(test_command)}", flush=True)
+        process = subprocess.Popen(
+            test_command,
+            cwd=BuildConstants.REPO_ROOT,
+            env=dict(os.environ, NVX_VM_LIFECYCLE=json.dumps(inputs)),
+        )
+        try:
+            returncode = process.wait()
+        except BaseException:
+            # As in the managed-lifecycle scenario, a signal that reached
+            # nvx.py alone leaves Cargo's descendants running.
+            terminate_process_tree(process, process_group=False)
+            raise
+        for name in (LOG, OUTCOME):
+            source = vm_dir / name
+            if source.is_file():
+                # The end of each file, where a failure shows.
+                with source.open("rb") as stream:
+                    size = stream.seek(0, os.SEEK_END)
+                    stream.seek(max(0, size - EVIDENCE_LIMIT))
+                    data = stream.read(EVIDENCE_LIMIT)
+                (output_dir / f"{VM_LIFECYCLE_EVIDENCE_PREFIX}{name}").write_bytes(
+                    bounded_evidence(data, size - len(data))
+                )
+        if returncode != 0:
+            raise RuntimeError(
+                f"the VM lifecycle test {VM_LIFECYCLE_TEST} failed with exit "
+                f"status {returncode}; see its output above and "
+                f"{output_dir / (VM_LIFECYCLE_EVIDENCE_PREFIX + LOG)}"
+            )
+        check_managed_report(managed_report(vm_dir), backend)
+    finally:
+        # The test stops its VM even when it fails, but not once it is ended,
+        # and the VM's arguments name the fixture.
+        survivors = end_openvmm_processes(root.name, timeout)
+        shutil.rmtree(root, ignore_errors=True)
+    if survivors:
+        raise RuntimeError(
+            f"OpenVMM processes {list(survivors)} outlived the VM lifecycle test"
+        )
+    if root.exists():
+        raise RuntimeError(f"the VM lifecycle's fixture {root} could not be removed")
+
+
+# The sandbox-gpt-layer scenario's GPT disk, which it lays out as UEFI does and
+# as nvx-init reads a layered root's disk: its logical block size, the type of
+# its partitions, Linux's filesystem data, and the bytes of its first
+# partition, which configure an adapter and which nvx-init reads without
+# interpreting them. Its second partition is the root's one layer: an ext4
+# copy of the tree of the Ubuntu EROFS layer, which a guest writes.
+GPT_SECTOR = 512
+GPT_LINUX_DATA = uuid.UUID("0fc63daf-8483-4772-8e79-3d69d8477de4")
+GPT_FIRST_PARTITION = b"nvx sandbox-gpt-layer\n"
+# Partitions start on 1 MiB boundaries, as partitioning tools align them.
+GPT_ALIGNMENT = 2048
+# The partition entry array: its number of entries and their size, in bytes.
+GPT_ENTRIES = 128
+GPT_ENTRY_SIZE = 128
+# The layer partition leaves the tree room: at least GPT_LAYER_MIN_BYTES, and
+# GPT_LAYER_EXPANSION times the compressed EROFS layer, whose tree takes about
+# twice the layer's size in ext4.
+GPT_LAYER_MIN_BYTES = 256 << 20
+GPT_LAYER_EXPANSION = 4
+GPT_LAYER_MEMORY_MIB = 512
+GPT_LAYER_READY_MARKER = b"NVX-GPT-LAYER-READY"
+# The guest that writes the layer has the EROFS layer as its distro block
+# device, vda, and the GPT disk as its scratch, vdb, whose layer partition
+# Linux reads from the disk's table as vdb2.
+GPT_LAYER_SCRIPT = """set -eu
+fail() {
+    echo "NVX-GPT-LAYER-FAIL code=$1"
+    nvx-exit "$1"
+    exit "$1"
+}
+for name in vda vdb2; do
+    tries=0
+    while [ ! -b "/dev/$name" ] && [ "$tries" -lt 200 ]; do
+        sleep 0.05
+        tries=$((tries + 1))
+    done
+    [ -b "/dev/$name" ] || fail 20
+done
+mkdir -p /mnt/nvx-image /mnt/nvx-layer
+mount -t erofs -o ro /dev/vda /mnt/nvx-image || fail 21
+mkfs.ext4 -q -F -O ^has_journal /dev/vdb2 || fail 22
+mount -t ext4 /dev/vdb2 /mnt/nvx-layer || fail 23
+cp -a /mnt/nvx-image/. /mnt/nvx-layer/ || fail 24
+df -k /mnt/nvx-layer
+umount /mnt/nvx-layer || fail 25
+umount /mnt/nvx-image || fail 26
+echo NVX-GPT-LAYER-READY
+nvx-exit 0
+"""
+# The kernel command-line token of a scratch upper, on the scratch block
+# device's whole ext4 filesystem.
+SCRATCH_UPPER_TOKEN = "nvx_scratch=0xd0006000,ext4"
+# The guest's block devices, one per line, the lower directory of its root's
+# overlay, and its kernel command line.
+GPT_VIEW_SCRIPT = (
+    "ls /sys/block && grep ' / / ' /proc/self/mountinfo | "
+    "grep -o 'lowerdir=[^,]*' && cat /proc/cmdline"
+)
+# The overlay's lower directory of the disk's layer, its second partition.
+GPT_LOWER_DIRECTORY = "lowerdir=/run/nvx/layers/p2"
+
+
+def write_gpt_disk(path: Path, layer_bytes: int) -> str:
+    """Write a new GPT disk at ``path`` and return its GUID.
+
+    The disk has a protective MBR, the primary header and its array of
+    GPT_ENTRIES entries, the first partition, 4 KiB that hold
+    GPT_FIRST_PARTITION, an empty layer partition of ``layer_bytes``, whole
+    sectors, and, after a gap of GPT_ALIGNMENT sectors, the backup array and
+    header that end it. Each partition takes a GUID of its own, and starts on
+    a GPT_ALIGNMENT boundary.
+    """
+    if layer_bytes <= 0 or layer_bytes % GPT_SECTOR:
+        raise ScriptError("a GPT disk's layer partition takes whole sectors")
+    first = (GPT_ALIGNMENT, GPT_ALIGNMENT + 4096 // GPT_SECTOR - 1)
+    layer = (2 * GPT_ALIGNMENT, 2 * GPT_ALIGNMENT + layer_bytes // GPT_SECTOR - 1)
+    sectors = (layer[1] // GPT_ALIGNMENT + 2) * GPT_ALIGNMENT
+    array_sectors = GPT_ENTRIES * GPT_ENTRY_SIZE // GPT_SECTOR
+    guid = uuid.uuid4()
+    entries = bytearray(GPT_ENTRIES * GPT_ENTRY_SIZE)
+    for index, (start, end) in enumerate((first, layer)):
+        struct.pack_into(
+            "<16s16sQQQ",
+            entries,
+            index * GPT_ENTRY_SIZE,
+            GPT_LINUX_DATA.bytes_le,
+            uuid.uuid4().bytes_le,
+            start,
+            end,
+            0,
+        )
+
+    def header(own: int, alternate: int, array: int) -> bytes:
+        block = bytearray(GPT_SECTOR)
+        struct.pack_into(
+            "<8sIIIIQQQQ16sQIII",
+            block,
+            0,
+            b"EFI PART",
+            0x0001_0000,
+            92,
+            0,
+            0,
+            own,
+            alternate,
+            2 + array_sectors,
+            sectors - 2 - array_sectors,
+            guid.bytes_le,
+            array,
+            GPT_ENTRIES,
+            GPT_ENTRY_SIZE,
+            zlib.crc32(entries),
+        )
+        struct.pack_into("<I", block, 16, zlib.crc32(block[:92]))
+        return bytes(block)
+
+    # The protective MBR: one record of type 0xEE from LBA 1 over the rest of
+    # the disk, with the addresses that UEFI gives it.
+    mbr = bytearray(GPT_SECTOR)
+    mbr[446:454] = bytes((0x00, 0x00, 0x02, 0x00, 0xEE, 0xFF, 0xFF, 0xFF))
+    struct.pack_into("<II", mbr, 454, 1, min(sectors - 1, 0xFFFF_FFFF))
+    mbr[510:512] = b"\x55\xaa"
+    with path.open("xb") as disk:
+        disk.truncate(sectors * GPT_SECTOR)
+        for sector, data in (
+            (0, mbr),
+            (1, header(1, sectors - 1, 2)),
+            (2, entries),
+            (first[0], GPT_FIRST_PARTITION),
+            (sectors - 1 - array_sectors, entries),
+            (sectors - 1, header(sectors - 1, 1, sectors - 1 - array_sectors)),
+        ):
+            disk.seek(sector * GPT_SECTOR)
+            disk.write(data)
+    return str(guid)
+
+
+def write_gpt_layer(
+    disk: Path,
+    distro: Path,
+    *,
+    executable: Path,
+    kernel: Path,
+    initrd: Path,
+    backend: str,
+    timeout: float,
+    log_path: Path,
+) -> str:
+    """Write a new GPT disk at ``disk`` whose layer partition holds an ext4
+    copy of the tree of the EROFS layer ``distro``, and return its GUID.
+
+    The layer partition takes GPT_LAYER_EXPANSION times the compressed EROFS
+    layer, at least GPT_LAYER_MIN_BYTES, in whole MiB. A guest of the control
+    initramfs, which ``executable``, ``kernel``, and ``initrd`` boot on
+    ``backend``, formats it and copies the tree, with the EROFS layer as its
+    distro block device and the disk as its scratch, and its console goes to
+    ``log_path``.
+    """
+    layer_bytes = max(GPT_LAYER_MIN_BYTES, GPT_LAYER_EXPANSION * distro.stat().st_size)
+    layer_bytes += -layer_bytes % (1 << 20)
+    guid = write_gpt_disk(disk, layer_bytes)
+    command = workload_boot_command(
+        executable,
+        backend,
+        kernel,
+        initrd,
+        GPT_LAYER_MEMORY_MIB,
+        "quiet loglevel=0",
+    )
+    command.extend(
+        (
+            "--microvm-sandbox-block",
+            _block_arg("distro", distro, read_only=True),
+            "--microvm-sandbox-block",
+            _block_arg("scratch", disk, read_only=False),
+        )
+    )
+    run_guest_script(
+        command,
+        GPT_LAYER_SCRIPT,
+        GPT_LAYER_READY_MARKER,
+        timeout=timeout,
+        log_path=log_path,
+    )
+    return guid
+
+
+class GptLayerAcceptance(LifecycleAcceptance):
+    """The CLI's cold cells of a GPT disk on the selected backend: over a
+    scratch upper and a RAM upper, a `sandbox run`, and a managed sandbox's
+    `provision`, `start`, `exec`, `stop`, and `deprovision`."""
+
+    evidence_prefix = "sandbox-gpt-layer-"
+
+    def __init__(
+        self,
+        backend: str,
+        *,
+        timeout: float,
+        output_dir: Path,
+        artifacts: WorkloadArtifacts,
+        root: Path,
+        executable: Path,
+        kernel: Path,
+        initrd: Path,
+    ) -> None:
+        super().__init__(
+            backend,
+            timeout=timeout,
+            output_dir=output_dir,
+            artifacts=artifacts,
+            root=root,
+        )
+        self.executable = executable
+        self.kernel = kernel
+        self.initrd = initrd
+        self.disk = root / "distro.gpt"
+        self.guid = ""
+
+    def run(self) -> None:
+        self.write_disk()
+        digest = sha256_file(self.disk)
+        for upper in ("scratch", "ram"):
+            self.check_run(upper)
+            self.check_managed(upper)
+        if sha256_file(self.disk) != digest:
+            raise RuntimeError("the GPT sandboxes modified their disk")
+        self.require_processes((), "after the GPT sandboxes")
+
+    def write_disk(self) -> None:
+        """Writes the GPT disk, whose layer partition a guest of the control
+        initramfs fills with the tree of the EROFS layer."""
+        self.guid = write_gpt_layer(
+            self.disk,
+            self.artifacts.distro,
+            executable=self.executable,
+            kernel=self.kernel,
+            initrd=self.initrd,
+            backend=self.backend,
+            timeout=self.timeout,
+            log_path=self.output_dir / f"{self.evidence_prefix}disk.log",
+        )
+
+    def options(self, upper: str, scratch_name: str) -> list[str]:
+        """Returns the options of `run` and `provision` of the disk over
+        `upper`, with a new copy of the scratch template at `scratch_name` in
+        the fixture for a scratch upper."""
+        options = [
+            "--hypervisor",
+            self.backend,
+            "--layer",
+            f"distro,{self.disk},{self.guid}",
+            "--layer-format",
+            "gpt",
+            "--memory-mib",
+            "256",
+        ]
+        if upper == "ram":
+            return [*options, "--upper", "ram"]
+        scratch = self.root / scratch_name
+        shutil.copyfile(self.artifacts.scratch_template, scratch)
+        return [*options, "--scratch", str(scratch)]
+
+    def check_boot(self, command_line: str, upper: str, context: str) -> None:
+        """Checks that `command_line`, or a quoted command that holds it,
+        boots the disk's layer over `upper` alone, in a VM that nvx-init
+        manages."""
+        tokens = [token.strip("'\"") for token in command_line.split()]
+        layers = [token for token in tokens if token.startswith("nvx_layer=")]
+        selected, other = (
+            (SCRATCH_UPPER_TOKEN, RAM_UPPER_TOKEN)
+            if upper == "scratch"
+            else (RAM_UPPER_TOKEN, SCRATCH_TOKEN)
+        )
+        if (
+            layers != [f"nvx_layer=distro,0xd0003000,gpt:{self.guid}"]
+            or tokens.count(selected) != 1
+            or any(token.startswith(other) for token in tokens)
+            or not all(token in tokens for token in MANAGED_TOKENS)
+        ):
+            raise RuntimeError(
+                f"{context} does not boot the GPT disk over the {upper} upper "
+                f"in a VM that nvx-init manages: {command_line!r}"
+            )
+
+    def check_probe(
+        self, result: subprocess.CompletedProcess[bytes], what: str
+    ) -> None:
+        """Checks that `result`, of the smoke probe of a managed execution,
+        reports that its checks passed."""
+        for marker in probe_markers(entry=True):
+            if marker not in result.stdout:
+                raise RuntimeError(f"{what} did not report {marker.decode()}")
+
+    def check_run(self, upper: str) -> None:
+        """A run, which keeps no state, boots the disk over `upper`, passes
+        the probe's checks of an execution of nvx-init once, and forwards the
+        report of its VM's graceful stop."""
+        report = self.root / f"run-{upper}-outcome.json"
+        result = self.invoke(
+            "run",
+            *self.options(upper, "run-scratch.ext4"),
+            "--outcome-report",
+            str(report),
+            "--entrypoint",
+            PROBE,
+            "--arg=init",
+            "--arg=entry",
+            state=None,
+        )
+        self.save_evidence(f"run-{upper}.log", result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        command = lines[0].decode(errors="replace") if lines else ""
+        # The disk's path names the fixture, so it names the run's OpenVMM to
+        # the process checks and to cleanup. The run may name the disk as it
+        # resolved its path.
+        attached = {
+            f"distro:file:{disk},ro" for disk in (self.disk, self.disk.resolve())
+        }
+        if (
+            not command.startswith(">> ")
+            or not any(disk in command for disk in attached)
+            or command.count("--microvm-sandbox-block")
+            != (2 if upper == "scratch" else 1)
+            or ("scratch:file:" in command) != (upper == "scratch")
+        ):
+            raise RuntimeError(
+                f"the GPT/{upper} run did not attach its disk and upper alone: "
+                f"{command!r}"
+            )
+        self.check_boot(command, upper, f"the GPT/{upper} run's OpenVMM command")
+        self.check_probe(result, f"the GPT/{upper} run's probe")
+        self.copy_evidence(report, f"run-{upper}-outcome.json")
+        check_run_report(report, self.backend)
+        if self.state.exists():
+            raise RuntimeError("the run created sandbox state")
+        self.require_processes((), f"after the GPT/{upper} run")
+
+    def check_managed(self, upper: str) -> None:
+        """A managed sandbox records the disk and `upper`, boots them, passes
+        the probe's managed checks with the disk's layer as its root's lower
+        directory, and stops and is deprovisioned as any other does."""
+        self.invoke(
+            "provision", *self.options(upper, "managed-scratch.ext4"), state=self.state
+        )
+        self.require_entries(
+            self.state, PROVISIONED_ENTRIES, f"after the GPT/{upper} provision"
+        )
+        config = json.loads((self.state / CONFIG).read_text(encoding="utf-8"))
+        image, recorded = config.get("image"), config.get("upper")
+        if (
+            not isinstance(image, dict)
+            or cast(dict[str, object], image).get("format") != "gpt"
+            or cast(dict[str, object], image).get("identity") != self.guid
+            or not isinstance(recorded, dict)
+            or cast(dict[str, object], recorded).get("kind") != upper
+        ):
+            raise RuntimeError(
+                f"provision recorded the GPT/{upper} root as {image!r} over {recorded!r}"
+            )
+        self.start(description=f"GPT/{upper} start")
+        result = self.exec(PROBE, "--arg=init", "--arg=entry")
+        self.save_evidence(f"{upper}-probe.log", result.stdout + result.stderr)
+        self.check_probe(result, f"the managed GPT/{upper} probe")
+        result = self.exec(
+            "/bin/sh", "--arg=-c", f"--arg={GPT_VIEW_SCRIPT}", expected=None
+        )
+        self.save_evidence(f"{upper}-view.log", result.stdout + result.stderr)
+        lines = result.stdout.decode(errors="replace").splitlines()
+        if result.returncode != 0 or len(lines) < 2:
+            raise RuntimeError(
+                f"the guest view of GPT/{upper} returned {result.returncode}"
+            )
+        devices = [name for name in lines[:-2] if name.startswith("vd")]
+        expected = ["vda", "vdb"] if upper == "scratch" else ["vda"]
+        if devices != expected or lines[-2] != GPT_LOWER_DIRECTORY:
+            raise RuntimeError(
+                f"the guest of GPT/{upper} has the virtio block devices {devices} "
+                f"and the root's {lines[-2]!r}"
+            )
+        self.check_boot(
+            lines[-1], upper, f"the GPT/{upper} guest's kernel command line"
+        )
+        self.invoke("stop", state=self.state)
+        self.require_entries(self.state, STOPPED_ENTRIES, f"after the GPT/{upper} stop")
+        self.copy_evidence(self.state / OUTCOME, f"{upper}-outcome.json")
+        check_managed_report(managed_report(self.state), self.backend)
+        self.require_processes((), f"after the GPT/{upper} stop")
+        self.invoke("deprovision", state=self.state)
+        if self.state.exists():
+            raise RuntimeError(f"deprovision kept the GPT/{upper} sandbox's state")
+
+
+def run_sandbox_gpt_layer(
+    executable: Path,
+    kernel: Path,
+    initrd: Path,
+    backend: str,
+    *,
+    timeout: float,
+    output_dir: Path,
+) -> None:
+    """Run the CLI's cold cells of a GPT disk, over a scratch upper and a RAM
+    upper, whose disk a guest of `executable`, `kernel`, and `initrd` writes
+    from the Ubuntu EROFS layer."""
+    artifacts = load_workload_artifacts()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="nvx-public-gpt-layer-"))
+    run_acceptance(
+        GptLayerAcceptance(
+            backend,
+            timeout=timeout,
+            output_dir=output_dir,
+            artifacts=artifacts,
+            root=root,
+            executable=executable,
+            kernel=kernel,
+            initrd=initrd,
+        )
+    )
+
+
+# The public snapshot scenarios, snapshot-core and snapshot-tiers, capture a
+# named snapshot with `nvx snapshot capture`, whose VM nvx-init runs without
+# a NIC, and restore it with `snapshot restore` and `run --restore-snapshot`,
+# under the CLI's lock of the snapshot (#1118). The workload of each restore is
+# the snapshot probe, which reports on one line what the restored guest sees:
+# its clock and uptime, fresh random values, its machine ID, host name and
+# identity, the lower and upper directories of its root's overlay, its block
+# devices and network interfaces, the distribution of its image, and the
+# marker of the host share at SNAPSHOT_SHARE_TARGET, or none without one.
+SNAPSHOT_PROBE_PREFIX = b"NVX-SNAPSHOT-PROBE "
+SNAPSHOT_PROBE_FIELDS: frozenset[str] = frozenset(
+    (
+        "label",
+        "wall",
+        "uptime",
+        "uuid",
+        "rng",
+        "machine",
+        "host",
+        "id",
+        "temp",
+        "lower",
+        "upper",
+        "devices",
+        "net",
+        "release",
+        "share",
+    )
+)
+SNAPSHOT_SHARE_TARGET = "/data"
+# The file whose creation in its share ends the workload of a restore that
+# holds the snapshot's lock until the scenario releases it.
+SNAPSHOT_RELEASE = "release"
+SNAPSHOT_PROBE_SCRIPT = r"""set -eu
+line=NVX-SNAPSHOT-PROBE
+report() {
+    line="$line $1=$2"
+}
+report label @LABEL@
+report wall "$(date +%s.%N)"
+report uptime "$(cut -d' ' -f1 /proc/uptime)"
+report uuid "$(cat /proc/sys/kernel/random/uuid)"
+report rng "$(head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \n')"
+report machine "$(cat /etc/machine-id)"
+report host "$(cat /proc/sys/kernel/hostname)"
+report id "$(id -u):$(id -g)"
+temp=$(mktemp)
+rm -f "$temp"
+report temp "${temp##*/}"
+root=$(grep ' / / ' /proc/self/mountinfo)
+report lower "$(printf '%s\n' "$root" | grep -o 'lowerdir=[^,]*' | cut -d= -f2)"
+report upper "$(printf '%s\n' "$root" | grep -o 'upperdir=[^,]*' | cut -d= -f2)"
+report devices "$(ls /sys/block | grep '^vd' | paste -sd, -)"
+report net "$(ls /sys/class/net | paste -sd, -)"
+. /etc/os-release
+report release "$ID"
+share=none
+if [ -r @SHARE@/marker ]; then
+    share=$(cat @SHARE@/marker)
+fi
+report share "$share"
+printf '%s\n' "$line"
+"""
+# What a probe that holds its restore runs after its report: it waits until
+# the host creates SNAPSHOT_RELEASE in its share, which the guest reads live.
+SNAPSHOT_PROBE_HOLD = r"""while [ ! -e @SHARE@/@RELEASE@ ]; do
+    sleep 0.1
+done
+"""
+# What a sandbox's root holds, in the marker of its share and in the files
+# that execs wrote in its upper, while the restored sandboxes run at once.
+SNAPSHOT_VIEW_SCRIPT = (
+    r"""printf 'share=%s\n' "$(cat @SHARE@/marker)"
+for name in /tmp/nvx-upper-*; do
+    printf 'file=%s\n' "${name##*/}"
+done
+"""
+).replace("@SHARE@", SNAPSHOT_SHARE_TARGET)
+# The entries of a named snapshot's directory, which `snapshot capture`
+# publishes.
+SNAPSHOT_ENTRIES: frozenset[str] = frozenset(("key.bin", "snapshot.json", "openvmm"))
+# The block devices of a VM that a snapshot of `snapshot capture` restores,
+# which the snapshot fixes: its image, in place of the placeholder, and its
+# dormant scratch, which a scratch upper's image takes, whatever the upper.
+SNAPSHOT_DEVICES = "vda,vdb"
+# The upper directory of a restored root's overlay, by its upper.
+SNAPSHOT_UPPERS = {"ram": "/run/nvx/tmpfs/upper", "scratch": "/run/nvx/scratch/upper"}
+# The guest memory of a restore: the boot memory of `snapshot capture`, which
+# is its capacity too.
+SNAPSHOT_MEMORY_MIB = 256
+# The host name and the workload identity of a restored sandbox by default.
+SNAPSHOT_HOSTNAME = "nvx-sandbox"
+SNAPSHOT_IDENTITY = "65534:65534"
+# How far the clock of a restored guest may be from the host's.
+SNAPSHOT_CLOCK_TOLERANCE_SECONDS = 2.0
+# The outcome of a restored VM that `sandbox stop` stopped.
+RESTORED_SUCCESS = {"operation": "restore", "category": "success", "status_code": 0}
+# The launch journal of the VM of a capture, in the store's `capture`
+# directory until the capture ends.
+CAPTURE_JOURNAL = "launch.json"
+
+
+def snapshot_probe_script(label: str, *, hold: bool = False) -> str:
+    """Return the snapshot probe, which reports as ``label``, and with
+    ``hold`` then waits until the host creates SNAPSHOT_RELEASE in its share.
+    """
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", label):
+        raise ValueError(f"invalid snapshot probe label {label!r}")
+    script = SNAPSHOT_PROBE_SCRIPT + (SNAPSHOT_PROBE_HOLD if hold else "")
+    return (
+        script.replace("@LABEL@", label)
+        .replace("@SHARE@", SNAPSHOT_SHARE_TARGET)
+        .replace("@RELEASE@", SNAPSHOT_RELEASE)
+    )
+
+
+def snapshot_probe_workload(label: str, *, hold: bool = False) -> list[str]:
+    """Return the workload options of a restore whose shell runs the snapshot
+    probe, as snapshot_probe_script describes it."""
+    return [
+        "--entrypoint",
+        "/bin/sh",
+        "--arg=-c",
+        f"--arg={snapshot_probe_script(label, hold=hold)}",
+    ]
+
+
+def snapshot_probe_report(output: bytes, label: str) -> dict[str, str]:
+    """Return the fields of the one report in ``output`` of the snapshot
+    probe that ran as ``label``."""
+    prefix = SNAPSHOT_PROBE_PREFIX
+    reports: list[dict[str, str]] = []
+    for line in _output_lines(output):
+        if not line.startswith(prefix):
+            continue
+        malformed = RuntimeError(
+            f"the snapshot probe printed a malformed report: {line!r}"
+        )
+        fields: dict[str, str] = {}
+        for field in line[len(prefix) :].decode("ascii", "replace").split(" "):
+            key, separator, value = field.partition("=")
+            if not separator or key in fields:
+                raise malformed
+            fields[key] = value
+        if frozenset(fields) != SNAPSHOT_PROBE_FIELDS:
+            raise malformed
+        if fields["label"] == label:
+            reports.append(fields)
+    if len(reports) != 1:
+        raise RuntimeError(
+            f"the snapshot probe {label} printed {len(reports)} reports, not 1"
+        )
+    return reports[0]
+
+
+def require_distinct_restores(reports: Sequence[dict[str, str]], context: str) -> None:
+    """Require each of the restores of one snapshot whose probes printed
+    ``reports`` to have taken fresh random values and a machine ID of its own:
+    the kernel's random UUID, bytes of /dev/urandom, the machine ID, and the
+    name of a temporary file."""
+    for key, what in (
+        ("uuid", "a kernel random UUID"),
+        ("rng", "random bytes"),
+        ("machine", "a machine ID"),
+        ("temp", "a temporary file name"),
+    ):
+        values = [report[key] for report in reports]
+        if len(set(values)) != len(values):
+            raise RuntimeError(f"{context} reused {what}: {values}")
+
+
+def snapshot_directory(store: Path, name: str) -> Path:
+    """Return the directory of the snapshot ``name`` in the named snapshot
+    store ``store``, which spells the name in lowercase hexadecimal."""
+    return store / "snapshots" / name.encode("ascii").hex()
+
+
+def named_snapshot_files(directory: Path) -> dict[str, tuple[str, int]]:
+    """Return the digest and the link count of each file of the named
+    snapshot in ``directory``, by its path there, once the directory holds
+    exactly SNAPSHOT_ENTRIES."""
+    entries = sorted(path.name for path in directory.iterdir())
+    if frozenset(entries) != SNAPSHOT_ENTRIES:
+        raise RuntimeError(
+            f"the named snapshot holds {entries}, expected {sorted(SNAPSHOT_ENTRIES)}"
+        )
+    return {
+        path.relative_to(directory).as_posix(): (
+            sha256_file(path),
+            path.stat().st_nlink,
+        )
+        for path in sorted(directory.rglob("*"))
+        if path.is_file()
+    }
+
+
+def check_restored_report(report: dict[str, Any], backend: str, context: str) -> None:
+    """Check the outcome report of a restored sandbox that `sandbox stop`
+    stopped: a successful restored VM of ``backend``, without a network policy,
+    since the snapshot has no NIC, and a complete teardown."""
+    if report["outcome"] != RESTORED_SUCCESS:
+        raise RuntimeError(f"{context} reported the outcome {report['outcome']!r}")
+    if report["backend"] != backend:
+        raise RuntimeError(f"{context} reported the backend {report['backend']!r}")
+    if report["network_policy"]["status"] != "not-requested":
+        raise RuntimeError(
+            f"{context} reported the network policy {report['network_policy']!r}"
+        )
+    if not all(report["teardown"].values()):
+        raise RuntimeError(
+            f"{context} reported an incomplete teardown: {report['teardown']!r}"
+        )
+
+
+class SnapshotAcceptance(LifecycleAcceptance):
+    """A public snapshot scenario's fixture: a named snapshot store, in which
+    `nvx snapshot capture` captures ``snapshot_name`` with nvx-init as the
+    guest, and the restores of that snapshot, each in a state directory of its
+    own in ``self.state``, which cleanup stops and deprovisions."""
+
+    snapshot_name = "snapshot"
+
+    def __init__(
+        self,
+        backend: str,
+        *,
+        timeout: float,
+        output_dir: Path,
+        artifacts: WorkloadArtifacts,
+        root: Path,
+    ) -> None:
+        super().__init__(
+            backend,
+            timeout=timeout,
+            output_dir=output_dir,
+            artifacts=artifacts,
+            root=root,
+        )
+        self.store = root / "store"
+        # run_acceptance keeps the fixture if cleanup leaves this directory,
+        # which cleanup removes once it has deprovisioned every sandbox in it.
+        self.state = root / "sandboxes"
+        # When the capture ran, by the host's clock.
+        self.captured = (0.0, 0.0)
+        # The files of the named snapshot that the capture published.
+        self.files: dict[str, tuple[str, int]] = {}
+        # When each command ran, by its label.
+        self.timings: dict[str, tuple[float, float]] = {}
+
+    @property
+    def snapshot(self) -> Path:
+        return snapshot_directory(self.store, self.snapshot_name)
+
+    def nvx(
+        self,
+        label: str,
+        *arguments: str,
+        state: Path | None = None,
+        expected: int = 0,
+        code: str | None = None,
+        message: str | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        """Runs `nvx ARGUMENTS`, records its bounded observations, its
+        output, and when it ran, as ``label``, and requires the status
+        ``expected``, and the error ``code`` whose message holds ``message``,
+        when given."""
+        started = time.time()
+        result = subprocess.run(
+            nvx_cli.command_line(arguments),
+            cwd=BuildConstants.REPO_ROOT,
+            capture_output=True,
+            timeout=2 * self.timeout + 30,
+        )
+        self.timings[label] = (started, time.time())
+        self.record(label, result, state=state, expected=expected)
+        self.save_evidence(f"{label}.log", result.stdout + result.stderr)
+        reported = nvx_cli.reported_error(result.stderr)
+        if (
+            result.returncode != expected
+            or (
+                code is not None
+                and (
+                    reported is None
+                    or reported.code != code
+                    or (message is not None and message not in reported.message)
+                )
+            )
+            or (code is None and expected == 0 and reported is not None)
+        ):
+            wanted = "" if code is None else f" with error[{code}]"
+            raise RuntimeError(
+                f"{label}: nvx {' '.join(arguments[:2])} returned "
+                f"{result.returncode}, expected {expected}{wanted}; "
+                f"stdout={bounded_text(result.stdout)!r}; "
+                f"stderr={bounded_text(result.stderr)!r}"
+            )
+        return result
+
+    def capture(self) -> None:
+        """Captures the named snapshot, with a dormant scratch as long as the
+        scratch template, and requires the store to hold exactly the
+        snapshot's SNAPSHOT_ENTRIES, each of whose files has one link, and no
+        directory or OpenVMM process of the capture's VM."""
+        scratch_bytes = self.artifacts.scratch_template.stat().st_size
+        if not scratch_bytes or scratch_bytes % (1 << 20):
+            raise RuntimeError("the scratch template is not a whole number of MiB")
+        result = self.nvx(
+            "capture",
+            "snapshot",
+            "capture",
+            self.snapshot_name,
+            "--store-dir",
+            str(self.store),
+            "--hypervisor",
+            self.backend,
+            "--scratch-mib",
+            str(scratch_bytes >> 20),
+            "--timeout",
+            str(math.ceil(self.timeout)),
+        )
+        self.captured = self.timings["capture"]
+        if _output_lines(result.stdout) != [b"Snapshot captured"]:
+            raise RuntimeError(
+                f"the capture printed {bounded_text(result.stdout)!r}, not that "
+                "it captured the snapshot"
+            )
+        if (self.store / "capture").exists():
+            raise RuntimeError("the capture left its VM's directory in the store")
+        self.files = named_snapshot_files(self.snapshot)
+        if any(links != 1 for _, links in self.files.values()):
+            raise RuntimeError(
+                f"the captured snapshot's files are linked: {self.files}"
+            )
+        self.require_processes((), "after the capture")
+
+    def check_snapshot_unchanged(self, context: str) -> None:
+        """Requires the named snapshot's files to be as the capture published
+        them, each with one link, once no view of a restore holds them."""
+        if named_snapshot_files(self.snapshot) != self.files:
+            raise RuntimeError(
+                f"{context} changed the named snapshot, or left links to its files"
+            )
+
+    def restore_options(
+        self,
+        label: str,
+        image: Path,
+        identity: str,
+        *,
+        image_format: str,
+        upper: str,
+    ) -> list[str]:
+        """Returns the options of a restore of ``image``, whose identity is
+        ``identity``, in the format ``image_format``, over ``upper``: with a
+        new copy of the scratch template, whose upper no root wrote, for a
+        scratch upper."""
+        options = [
+            "--hypervisor",
+            self.backend,
+            "--layer",
+            f"distro,{image},{identity}",
+            "--memory-mib",
+            str(SNAPSHOT_MEMORY_MIB),
+        ]
+        if image_format != "erofs":
+            options += ["--layer-format", image_format]
+        if upper == "ram":
+            return [*options, "--upper", "ram"]
+        scratch = self.root / f"{label}-scratch.ext4"
+        shutil.copyfile(self.artifacts.scratch_template, scratch)
+        return [*options, "--scratch", str(scratch)]
+
+    def one_off(
+        self,
+        label: str,
+        *options: str,
+        timeout: float | None = None,
+        expected: int = 0,
+        code: str | None = None,
+        message: str | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        """Restores the snapshot once with `run --restore-snapshot`, whose
+        sandbox's state directory the run must remove, also after a failure."""
+        state = self.state / label
+        result = self.nvx(
+            label,
+            "run",
+            "--restore-snapshot",
+            self.snapshot_name,
+            "--store-dir",
+            str(self.store),
+            "--state-dir",
+            str(state),
+            "--timeout",
+            str(self.timeout if timeout is None else timeout),
+            *options,
+            state=state,
+            expected=expected,
+            code=code,
+            message=message,
+        )
+        if state.exists():
+            raise RuntimeError(f"the {label} run left its sandbox's state directory")
+        return result
+
+    def restore(
+        self, label: str, *options: str
+    ) -> tuple[Path, subprocess.CompletedProcess[bytes]]:
+        """Restores the snapshot into a new managed sandbox with `snapshot
+        restore`, which leaves it running once its workload has exited with
+        status 0, and records its OpenVMM process for an adversarial
+        campaign."""
+        state = self.state / label
+        result = self.nvx(
+            label,
+            "snapshot",
+            "restore",
+            self.snapshot_name,
+            "--store-dir",
+            str(self.store),
+            "--state-dir",
+            str(state),
+            "--timeout",
+            str(self.timeout),
+            *options,
+            state=state,
+        )
+        record_adversarial_openvmm_pid(
+            recorded_pid(read_runtime(state)), dict(os.environ)
+        )
+        return state, result
+
+    def stop_and_deprovision(self, state: Path) -> None:
+        """Stops a restored sandbox, which must stop cleanly, and deprovisions
+        it, which removes its state and its view of the snapshot."""
+        label = state.name
+        self.nvx(
+            f"{label}-stop",
+            "sandbox",
+            "stop",
+            "--state-dir",
+            str(state),
+            "--timeout",
+            str(self.timeout),
+            state=state,
+        )
+        self.copy_evidence(state / OUTCOME, f"{label}-outcome.json")
+        check_restored_report(
+            _read_outcome_report(state / OUTCOME),
+            self.backend,
+            f"the {label} sandbox",
+        )
+        self.nvx(
+            f"{label}-deprovision",
+            "sandbox",
+            "deprovision",
+            "--state-dir",
+            str(state),
+            "--timeout",
+            str(self.timeout),
+            state=state,
+        )
+        if state.exists():
+            raise RuntimeError(f"deprovision kept the {label} sandbox's state")
+
+    def check_guest(
+        self,
+        report: dict[str, str],
+        label: str,
+        *,
+        host: str,
+        identity: str,
+        layer: str,
+        upper: str,
+        share: str = "none",
+    ) -> None:
+        """Checks what the probe of the restore ``label`` reports: the host
+        name and the identity of the restore, the image's layer ``layer`` as
+        its root's lower directory over ``upper``, the snapshot's block devices,
+        no NIC, the Ubuntu image, and the marker ``share`` of its host share; a
+        clock that reads the host's time while the restore ran; and an uptime
+        that kept the time before the capture and counts the time since, so
+        that the guest booted while the capture ran, by its clock and uptime."""
+        context = f"the {label} restore"
+        expected = {
+            "host": host,
+            "id": identity,
+            "lower": f"/run/nvx/layers/{layer}",
+            "upper": SNAPSHOT_UPPERS[upper],
+            "devices": SNAPSHOT_DEVICES,
+            "net": "lo",
+            "release": "ubuntu",
+            "share": share,
+        }
+        for key, value in expected.items():
+            if report[key] != value:
+                raise RuntimeError(
+                    f"{context}'s guest reports {key}={report[key]}, expected {value}"
+                )
+        try:
+            wall, uptime = float(report["wall"]), float(report["uptime"])
+        except ValueError as error:
+            raise RuntimeError(
+                f"{context}'s guest reports a malformed clock"
+            ) from error
+        tolerance = SNAPSHOT_CLOCK_TOLERANCE_SECONDS
+        before, after = self.timings[label]
+        if not before - tolerance <= wall <= after + tolerance:
+            raise RuntimeError(
+                f"{context}'s guest clock reads {wall}, while the restore ran "
+                f"from {before} to {after}"
+            )
+        captured_before, captured_after = self.captured
+        if (
+            not captured_before - tolerance
+            <= wall - uptime
+            <= captured_after + tolerance
+        ):
+            raise RuntimeError(
+                f"{context}'s guest booted at {wall - uptime} by its clock and "
+                f"uptime, which the capture from {captured_before} to "
+                f"{captured_after} does not hold"
+            )
+
+    def clean_up(self) -> list[Exception]:
+        """Stops and deprovisions the sandboxes that a failed scenario left,
+        ends the capture's VM and every other OpenVMM process of the fixture,
+        and then, unless any of that failed, removes the directory of the
+        sandboxes once it is empty, so that run_acceptance keeps the fixture,
+        with the store's recovery records, for a VM that may have survived."""
+        errors: list[Exception] = []
+        sandboxes = sorted(self.state.iterdir()) if self.state.is_dir() else []
+        for state in sandboxes:
+            try:
+                if (state / RUNTIME).is_file():
+                    runtime = read_runtime(state)
+                    self.run_cli("stop", state=state)
+                    kill_openvmm(runtime, self.timeout, self.root.name)
+            except Exception as error:
+                errors.append(error)
+        # The launch journal of a capture that has not ended names its VM by
+        # the identity that a sandbox's runtime record has, which tells when
+        # its last thread has exited too.
+        journal = self.store / "capture" / CAPTURE_JOURNAL
+        try:
+            if journal.is_file():
+                record = json.loads(journal.read_text(encoding="utf-8"))
+                if record.get("process") is not None:
+                    kill_openvmm(record, self.timeout, self.root.name)
+        except Exception as error:
+            errors.append(error)
+        # Every OpenVMM process whose arguments name the fixture is the
+        # scenario's own, the capture's VM among them.
+        try:
+            for pid in openvmm_processes(self.root.name):
+                with suppress(OSError):
+                    terminate_process(pid)
+            deadline = time.monotonic() + self.timeout
+            while strays := openvmm_processes(self.root.name):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"OpenVMM processes {list(strays)} survived")
+                time.sleep(0.05)
+        except Exception as error:
+            errors.append(error)
+        for state in sandboxes:
+            if not state.exists():
+                continue
+            try:
+                self.copy_evidence(state / LOG, f"{state.name}-openvmm.log")
+                # Deprovision ends a start that was interrupted, and removes a
+                # restore's view of the snapshot under the snapshot's lock.
+                result = self.run_cli("deprovision", state=state)
+                if result.returncode != 0:
+                    raise RuntimeError(
+                        f"cannot deprovision {state}: "
+                        f"{bounded_text(result.stderr).strip()}"
+                    )
+            except Exception as error:
+                errors.append(error)
+        if not errors:
+            with suppress(OSError):
+                self.state.rmdir()
+        return errors
+
+
+# The seconds for which a one-off restore that cannot have the snapshot's lock
+# may wait for it, and for which snapshot-core watches, while one restore holds
+# the lock, for the view of the snapshot of another that must wait for it.
+SNAPSHOT_CORE_BUSY_TIMEOUT_SECONDS = 1
+SNAPSHOT_CORE_EXCLUSION_SECONDS = 2.0
+# How much longer than the capture, with the clocks' tolerance on either side,
+# the downtime before snapshot-core's first restore is.
+SNAPSHOT_CORE_DOWNTIME_MARGIN_SECONDS = 1.0
+# The status with which nvx-init ends the VM of a restore whose root does not
+# assemble over its upper, GUEST_RESTORE_ROOT of nvx::protocol::status, and how
+# the CLI's error ends, with the restore's evidence and its attribution.
+SNAPSHOT_CORE_UNUSABLE_ROOT_STATUS = 54
+SNAPSHOT_CORE_UNUSABLE_ROOT_ATTRIBUTION = ": UnusableRoot, attributed to the request"
+
+
+class SnapshotCoreAcceptance(SnapshotAcceptance):
+    """snapshot-core: a named snapshot that nvx-init's VM captured, restored
+    again and again.
+
+    The capture publishes exactly the snapshot's entries. Two one-off restores
+    of the EROFS layer, in RAM and over a scratch image, with host names and
+    identities of their own, show a guest whose clock reads the host's time,
+    whose uptime counts the time since the capture, and which took fresh
+    random values and a machine ID of its own. A scratch image that the
+    snapshot cannot serve is refused before any VM starts, which leaves the
+    managed sandbox of the restore as provisioned, with an error that names
+    the requested scratch, which attributes the failure to the request;
+    a zeroed scratch image, which the guest cannot mount as its upper, ends
+    its VM before its workload runs, with nvx-init's status of a root that
+    does not assemble, and the CLI reports the guest's exit with the restore's
+    evidence, which attributes the failure to the request.
+    Three managed restores at once, each with a host share of its own, take
+    turns at the snapshot's lock, and a one-off restore that cannot wait for it
+    fails; the three then run at once, each with its own share, machine ID, and
+    upper. No restore changes the snapshot or leaves an OpenVMM process or a
+    link to the snapshot's files.
+    """
+
+    evidence_prefix = "snapshot-core-"
+    snapshot_name = "core"
+
+    def run(self) -> None:
+        self.state.mkdir()
+        self.capture()
+        # A downtime longer than the capture, with the clocks' tolerance on
+        # either side, tells an uptime that counts it from one that does not.
+        before, after = self.captured
+        time.sleep(
+            max(
+                0.0,
+                2 * after
+                - before
+                + 2 * SNAPSHOT_CLOCK_TOLERANCE_SECONDS
+                + SNAPSHOT_CORE_DOWNTIME_MARGIN_SECONDS
+                - time.time(),
+            )
+        )
+        repeated = [
+            self.check_repeated_restore(
+                "repeat-ram", upper="ram", host="core-one", identity="65534:65534"
+            ),
+            self.check_repeated_restore(
+                "repeat-scratch", upper="scratch", host="core-two", identity="1:1"
+            ),
+        ]
+        require_distinct_restores(repeated, "the repeated restores")
+        self.check_failed_restores()
+        concurrent = self.check_concurrent_restores()
+        require_distinct_restores([*repeated, *concurrent], "the restores")
+        self.check_snapshot_unchanged("the restores")
+        self.require_processes((), "after the restores")
+
+    def check_repeated_restore(
+        self, label: str, *, upper: str, host: str, identity: str
+    ) -> dict[str, str]:
+        """Restores the snapshot once with `run --restore-snapshot`, over
+        ``upper``, as ``identity``, with the host name ``host``, and checks
+        what its guest reports."""
+        options = self.restore_options(
+            label,
+            self.artifacts.distro,
+            self.artifacts.layer_uuid,
+            image_format="erofs",
+            upper=upper,
+        )
+        result = self.one_off(
+            label,
+            *options,
+            "--hostname",
+            host,
+            "--workload-user",
+            identity,
+            *snapshot_probe_workload(label),
+        )
+        report = snapshot_probe_report(result.stdout, label)
+        self.check_guest(
+            report, label, host=host, identity=identity, layer="distro", upper=upper
+        )
+        self.check_snapshot_unchanged(f"the {label} restore")
+        self.require_processes((), f"after the {label} restore")
+        return report
+
+    def check_failed_restores(self) -> None:
+        """Checks the failed restores of the snapshot.
+
+        A managed restore over a scratch image of half the dormant scratch's
+        length, which the snapshot cannot serve, is refused before it
+        provisions anything: its error names the lengths of the requested
+        scratch and of the dormant one, which attributes the failure to the
+        request, and it leaves no state directory, where a provision leaves
+        the sandbox's configuration and lock, which every start would then
+        refuse, and a launch OpenVMM's log and outcome report and the view of
+        the snapshot. A one-off restore
+        over a zeroed scratch image of the dormant scratch's length, which the
+        guest cannot mount as its upper, ends its VM before its workload runs,
+        with nvx-init's status of a root that does not assemble,
+        SNAPSHOT_CORE_UNUSABLE_ROOT_STATUS, which the CLI reports as the
+        guest's exit with the restore's evidence of an unusable root, which it
+        attributes to the request; the restores that follow take the
+        snapshot's lock, which it freed.
+        """
+        size = self.artifacts.scratch_template.stat().st_size
+        short, zeroed = "short-scratch", "zeroed-scratch"
+
+        def options(label: str, length: int) -> list[str]:
+            scratch = self.root / f"{label}.raw"
+            with scratch.open("xb") as image:
+                image.truncate(length)
+            return [
+                "--hypervisor",
+                self.backend,
+                "--layer",
+                f"distro,{self.artifacts.distro},{self.artifacts.layer_uuid}",
+                "--memory-mib",
+                str(SNAPSHOT_MEMORY_MIB),
+                "--scratch",
+                str(scratch),
+                *snapshot_probe_workload(label),
+            ]
+
+        state = self.state / short
+        refused = self.nvx(
+            short,
+            "snapshot",
+            "restore",
+            self.snapshot_name,
+            "--store-dir",
+            str(self.store),
+            "--state-dir",
+            str(state),
+            "--timeout",
+            str(self.timeout),
+            *options(short, size // 2),
+            state=state,
+            expected=1,
+            code="unsupported",
+            message="differs from the dormant scratch's",
+        )
+        if SNAPSHOT_PROBE_PREFIX in refused.stdout:
+            raise RuntimeError(f"the {short} restore ran its workload")
+        reported = nvx_cli.reported_error(refused.stderr)
+        assert reported is not None
+        if not all(
+            text in reported.message
+            for text in (
+                "snapshot scratch geometry",
+                f"length: {size // 2},",
+                f"length: {size},",
+            )
+        ):
+            raise RuntimeError(
+                "the refusal of the short scratch image does not name the "
+                f"lengths of both scratches: {reported.message!r}"
+            )
+        if state.exists():
+            entries = sorted(path.name for path in state.iterdir())
+            raise RuntimeError(
+                f"the {short} restore left {entries} in its sandbox's state: it "
+                "provisioned the sandbox before it refused the scratch image"
+            )
+        self.require_processes((), f"after the {short} restore")
+        failed = self.one_off(
+            zeroed,
+            *options(zeroed, size),
+            expected=1,
+            code="exited",
+            message=(
+                "OpenVMM exited during startup: guest-exit status "
+                f"{SNAPSHOT_CORE_UNUSABLE_ROOT_STATUS}; restore failed during "
+            ),
+        )
+        if SNAPSHOT_PROBE_PREFIX in failed.stdout:
+            raise RuntimeError(f"the {zeroed} restore ran its workload")
+        reported = nvx_cli.reported_error(failed.stderr)
+        assert reported is not None
+        if not reported.message.endswith(SNAPSHOT_CORE_UNUSABLE_ROOT_ATTRIBUTION):
+            raise RuntimeError(
+                f"the {zeroed} restore does not attribute its unusable root to the "
+                f"request: {reported.message!r}"
+            )
+        self.require_processes((), f"after the {zeroed} restore")
+
+    def check_concurrent_restores(self) -> list[dict[str, str]]:
+        """Restores the snapshot into three managed sandboxes at once, which
+        take turns at the snapshot's lock, and refuses a one-off restore that
+        cannot wait for it; returns what the three guests reported.
+
+        A restore takes the lock before it links the snapshot's files into its
+        view, and keeps it until its workload has ended, which the workload of
+        each of these restores does only once the scenario creates
+        SNAPSHOT_RELEASE in its share. While the first restore holds the lock,
+        a one-off restore that may wait SNAPSHOT_CORE_BUSY_TIMEOUT_SECONDS for
+        it fails with the CLI's error of a busy snapshot before its workload
+        runs, and neither of the two other restores, which wait for the lock,
+        may link its view. Once the scenario releases the first, one of them
+        takes the lock, and the other may link its view only once the scenario
+        releases that one. Each sandbox has a host share of its own, and the
+        last a scratch upper where the others have theirs in RAM. The three
+        restored sandboxes then run at once, each with its own share, machine
+        ID, and upper, until each stops cleanly and is deprovisioned.
+        """
+        holder = "hold"
+        waiters = ("wait-one", "wait-two")
+        labels = (holder, *waiters)
+        uppers = {holder: "ram", "wait-one": "ram", "wait-two": "scratch"}
+        shares = {label: self.root / f"{label}-share" for label in labels}
+        for label, share in shares.items():
+            share.mkdir()
+            (share / "marker").write_text(label, encoding="ascii")
+
+        def release(label: str) -> None:
+            (shares[label] / SNAPSHOT_RELEASE).touch()
+
+        futures: dict[str, Future[tuple[Path, subprocess.CompletedProcess[bytes]]]]
+        futures = {}
+        with ThreadPoolExecutor(max_workers=len(labels)) as pool:
+            try:
+                for label in labels:
+                    futures[label] = pool.submit(
+                        self.restore,
+                        label,
+                        *self.restore_options(
+                            label,
+                            self.artifacts.distro,
+                            self.artifacts.layer_uuid,
+                            image_format="erofs",
+                            upper=uppers[label],
+                        ),
+                        "--hostname",
+                        label,
+                        "--mount",
+                        f"{SNAPSHOT_SHARE_TARGET},{shares[label]},ro",
+                        *snapshot_probe_workload(label, hold=True),
+                    )
+                    if label == holder:
+                        self.wait_for_view((holder,), futures)
+                # A one-off restore takes no share.
+                try:
+                    refused = self.one_off(
+                        "busy",
+                        *self.restore_options(
+                            "busy",
+                            self.artifacts.distro,
+                            self.artifacts.layer_uuid,
+                            image_format="erofs",
+                            upper="ram",
+                        ),
+                        *snapshot_probe_workload("busy"),
+                        timeout=SNAPSHOT_CORE_BUSY_TIMEOUT_SECONDS,
+                        expected=1,
+                        code="sandbox-busy",
+                        message=(
+                            "another command still holds the lock of the snapshot "
+                            f"{self.snapshot_name}"
+                        ),
+                    )
+                except RuntimeError:
+                    require_holding(holder, futures[holder])
+                    raise
+                if SNAPSHOT_PROBE_PREFIX in refused.stdout:
+                    raise RuntimeError("the busy restore ran its workload")
+                self.require_no_views(waiters, holder, futures[holder])
+                release(holder)
+                first = self.wait_for_view(waiters, futures)
+                (second,) = (label for label in waiters if label != first)
+                self.require_no_views((second,), first, futures[first])
+                release(first)
+                self.wait_for_view((second,), futures)
+                release(second)
+                restored = {label: futures[label].result() for label in labels}
+            finally:
+                # No restore's workload waits for the scenario any longer.
+                for label in labels:
+                    with suppress(OSError):
+                        release(label)
+        reports: dict[str, dict[str, str]] = {}
+        for label, (_, result) in restored.items():
+            reports[label] = snapshot_probe_report(result.stdout, label)
+            self.check_guest(
+                reports[label],
+                label,
+                host=label,
+                identity=SNAPSHOT_IDENTITY,
+                layer="distro",
+                upper=uppers[label],
+                share=label,
+            )
+        pids = tuple(
+            sorted(recorded_pid(read_runtime(state)) for state, _ in restored.values())
+        )
+        self.require_processes(pids, "while the restored sandboxes run")
+        self.check_isolation({label: state for label, (state, _) in restored.items()})
+        for state, _ in restored.values():
+            self.stop_and_deprovision(state)
+        return [reports[label] for label in labels]
+
+    def wait_for_view(
+        self,
+        labels: Sequence[str],
+        futures: Mapping[str, Future[tuple[Path, subprocess.CompletedProcess[bytes]]]],
+    ) -> str:
+        """Waits until one of the restores ``labels``, whose ``futures`` run
+        them, has linked its view of the snapshot, which it does only once it
+        holds the snapshot's lock, and returns its label; fails with the
+        failure of a restore that ends without one, or once each could have
+        failed by itself."""
+        limit = 2 * self.timeout + 30
+        deadline = time.monotonic() + limit
+        while True:
+            for label in labels:
+                if (self.state / label / "openvmm").is_dir():
+                    return label
+                if futures[label].done():
+                    futures[label].result()
+                    if not (self.state / label / "openvmm").is_dir():
+                        raise RuntimeError(
+                            f"the {label} restore ended without a view of the snapshot"
+                        )
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"no restore of {list(labels)} linked a view of the snapshot "
+                    f"within {limit} seconds"
+                )
+            time.sleep(0.05)
+
+    def require_no_views(
+        self,
+        labels: Sequence[str],
+        holder: str,
+        holding: Future[tuple[Path, subprocess.CompletedProcess[bytes]]],
+    ) -> None:
+        """Requires none of the restores ``labels``, which wait for the
+        snapshot's lock, to link its view of the snapshot for
+        SNAPSHOT_CORE_EXCLUSION_SECONDS, while the restore ``holder``, which
+        ``holding`` runs, holds the lock."""
+        deadline = time.monotonic() + SNAPSHOT_CORE_EXCLUSION_SECONDS
+        while True:
+            require_holding(holder, holding)
+            for label in labels:
+                if (self.state / label / "openvmm").exists():
+                    raise RuntimeError(
+                        f"the {label} restore linked its view of the snapshot "
+                        f"while the {holder} restore held the snapshot's lock"
+                    )
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.05)
+
+    def check_isolation(self, sandboxes: dict[str, Path]) -> None:
+        """Has an exec in each of the running ``sandboxes`` write a file of its
+        own in the root's /tmp, in its upper, and then requires each to read
+        the marker of its own share and to find its own file there and no
+        other's."""
+        for label, state in sandboxes.items():
+            self.nvx(
+                f"{label}-write",
+                "sandbox",
+                "exec",
+                "--state-dir",
+                str(state),
+                "--timeout",
+                str(self.timeout),
+                "--entrypoint",
+                "/bin/touch",
+                f"--arg=/tmp/nvx-upper-{label}",
+                state=state,
+            )
+        for label, state in sandboxes.items():
+            viewed = self.nvx(
+                f"{label}-view",
+                "sandbox",
+                "exec",
+                "--state-dir",
+                str(state),
+                "--timeout",
+                str(self.timeout),
+                "--entrypoint",
+                "/bin/sh",
+                "--arg=-c",
+                f"--arg={SNAPSHOT_VIEW_SCRIPT}",
+                state=state,
+            )
+            lines = [
+                line.decode("ascii", "replace") for line in _output_lines(viewed.stdout)
+            ]
+            share = [line[6:] for line in lines if line.startswith("share=")]
+            if share != [label]:
+                raise RuntimeError(
+                    f"the {label} sandbox reads the share markers {share} while the "
+                    "restored sandboxes run, not its own"
+                )
+            found = sorted(line[5:] for line in lines if line.startswith("file="))
+            if found != [f"nvx-upper-{label}"]:
+                raise RuntimeError(
+                    f"the {label} sandbox finds {found} in its upper, not its own "
+                    "file alone"
+                )
+
+
+def require_holding(
+    label: str, future: Future[tuple[Path, subprocess.CompletedProcess[bytes]]]
+) -> None:
+    """Requires the restore ``label``, which ``future`` runs and whose
+    workload waits until the scenario releases it, to be still running, and
+    raises its failure otherwise."""
+    if future.done():
+        future.result()
+        raise RuntimeError(f"the {label} restore ended before the scenario released it")
+
+
+def run_snapshot_core(backend: str, *, timeout: float, output_dir: Path) -> None:
+    """Capture a named snapshot with nvx-init as the guest and restore it, as
+    SnapshotCoreAcceptance describes."""
+    artifacts = load_workload_artifacts()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="nvx-snapshot-core-"))
+    run_acceptance(
+        SnapshotCoreAcceptance(
+            backend,
+            timeout=timeout,
+            output_dir=output_dir,
+            artifacts=artifacts,
+            root=root,
+        )
+    )
+
+
+class SnapshotTiersAcceptance(SnapshotAcceptance):
+    """snapshot-tiers: a named snapshot of the platform tier, whose
+    placeholder image and dormant scratch nvx-init's capture VM had, restored
+    into a managed sandbox of each image format over each upper: the EROFS
+    layer and a GPT disk of its tree, each over a fresh scratch image and in
+    RAM.
+
+    Each restored guest must have the restore's image as its root's lower
+    directory over the upper, and an exec in its sandbox the same root; each
+    sandbox must stop cleanly and be deprovisioned. The restores change
+    neither image nor the snapshot.
+    """
+
+    evidence_prefix = "snapshot-tiers-"
+    snapshot_name = "tiers"
+
+    def __init__(
+        self,
+        backend: str,
+        *,
+        timeout: float,
+        output_dir: Path,
+        artifacts: WorkloadArtifacts,
+        root: Path,
+        executable: Path,
+        kernel: Path,
+        initrd: Path,
+    ) -> None:
+        super().__init__(
+            backend,
+            timeout=timeout,
+            output_dir=output_dir,
+            artifacts=artifacts,
+            root=root,
+        )
+        self.executable = executable
+        self.kernel = kernel
+        self.initrd = initrd
+        self.disk = root / "distro.gpt"
+
+    def run(self) -> None:
+        self.state.mkdir()
+        guid = write_gpt_layer(
+            self.disk,
+            self.artifacts.distro,
+            executable=self.executable,
+            kernel=self.kernel,
+            initrd=self.initrd,
+            backend=self.backend,
+            timeout=self.timeout,
+            log_path=self.output_dir / f"{self.evidence_prefix}disk.log",
+        )
+        # Each image format, with its image, its identity, and the layer of
+        # the image that the guest's root has as its lower directory.
+        images = {
+            "erofs": (self.artifacts.distro, self.artifacts.layer_uuid, "distro"),
+            "gpt": (self.disk, guid, "p2"),
+        }
+        digests = {name: sha256_file(image) for name, (image, _, _) in images.items()}
+        self.capture()
+        for name, (image, identity, layer) in images.items():
+            for upper in ("scratch", "ram"):
+                self.check_restore(name, image, identity, layer=layer, upper=upper)
+        for name, (image, _, _) in images.items():
+            if sha256_file(image) != digests[name]:
+                raise RuntimeError(f"the restores modified the {name} image")
+        self.check_snapshot_unchanged("the restores")
+        self.require_processes((), "after the restores")
+
+    def check_restore(
+        self,
+        image_format: str,
+        image: Path,
+        identity: str,
+        *,
+        layer: str,
+        upper: str,
+    ) -> None:
+        """Restores the snapshot into a managed sandbox of ``image``, in the
+        format ``image_format``, over ``upper``, checks what its guest and an
+        exec in it report, and stops and deprovisions it."""
+        label = f"{image_format}-{upper}"
+        state, result = self.restore(
+            label,
+            *self.restore_options(
+                label, image, identity, image_format=image_format, upper=upper
+            ),
+            *snapshot_probe_workload(label),
+        )
+        report = snapshot_probe_report(result.stdout, label)
+        self.check_guest(
+            report,
+            label,
+            host=SNAPSHOT_HOSTNAME,
+            identity=SNAPSHOT_IDENTITY,
+            layer=layer,
+            upper=upper,
+        )
+        # The restored sandbox runs as a started one does: an exec runs in the
+        # root of the same guest.
+        executed = self.nvx(
+            f"{label}-exec",
+            "sandbox",
+            "exec",
+            "--state-dir",
+            str(state),
+            "--timeout",
+            str(self.timeout),
+            "--entrypoint",
+            "/bin/sh",
+            "--arg=-c",
+            f"--arg={snapshot_probe_script(f'{label}-exec')}",
+            state=state,
+        )
+        view = snapshot_probe_report(executed.stdout, f"{label}-exec")
+        for key in ("machine", "host", "id", "lower", "upper", "devices", "net"):
+            if view[key] != report[key]:
+                raise RuntimeError(
+                    f"an exec in the {label} sandbox reports {key}={view[key]}, "
+                    f"but its restore's workload {key}={report[key]}"
+                )
+        self.stop_and_deprovision(state)
+
+
+def run_snapshot_tiers(
+    executable: Path,
+    kernel: Path,
+    initrd: Path,
+    backend: str,
+    *,
+    timeout: float,
+    output_dir: Path,
+) -> None:
+    """Restore a named snapshot of each image format over each upper, as
+    SnapshotTiersAcceptance describes, with a GPT disk that a guest of
+    ``executable``, ``kernel``, and ``initrd`` writes from the Ubuntu EROFS
+    layer."""
+    artifacts = load_workload_artifacts()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="nvx-snapshot-tiers-"))
+    run_acceptance(
+        SnapshotTiersAcceptance(
+            backend,
+            timeout=timeout,
+            output_dir=output_dir,
+            artifacts=artifacts,
+            root=root,
+            executable=executable,
+            kernel=kernel,
+            initrd=initrd,
+        )
+    )
 
 
 def run_structured_outcome(
@@ -1534,6 +3590,13 @@ def run_console_exit(
     timeout: float,
     output_dir: Path,
 ) -> None:
+    """Check that a guest-requested exit keeps the guest's last output and its
+    exit status.
+
+    Each run restores a guest that writes a payload and a marker to one of its
+    consoles and then exits, while the host delays its reads, so that OpenVMM's
+    relay of that console lags behind the guest. The exit must write the whole
+    output of the boot console and of the byte channel alike."""
     expected = (
         b"x" * CONSOLE_EXIT_PAYLOAD_BYTES
         + b"\n"
@@ -1541,8 +3604,8 @@ def run_console_exit(
         + b"\n"
     )
     with tempfile.TemporaryDirectory(prefix="nvx-console-exit-") as temporary:
-        for exit_code in (0, 37):
-            name = f"console-exit-{processors}vcpu-status-{exit_code}"
+        for exit_code, console in CONSOLE_EXIT_RUNS:
+            name = f"console-exit-{processors}vcpu-{console}-status-{exit_code}"
             snapshot_path = Path(temporary) / f"snapshot-{exit_code}"
             boot_command = workload_boot_command(
                 executable,
@@ -1560,16 +3623,18 @@ def run_console_exit(
                 processors=processors,
                 post_restore_script=_render_script(
                     "console-exit.sh.in",
+                    CONSOLE=f"/dev/{console}",
                     PAYLOAD_BYTES=str(CONSOLE_EXIT_PAYLOAD_BYTES),
                     COMPLETION_MARKER=CONSOLE_EXIT_COMPLETION_MARKER.decode(),
                     EXIT_CODE=str(exit_code),
                 ),
                 log_path=output_dir / f"{name}-capture.log",
             )
+            restore_command = snapshot_restore_command(
+                executable, backend, snapshot_path, processors=processors
+            )
             with OpenvmmProcess(
-                snapshot_restore_command(
-                    executable, backend, snapshot_path, processors=processors
-                ),
+                restore_command,
                 output_dir / f"{name}-restore.log",
                 output_read_delay=CONSOLE_EXIT_READ_DELAY_SECONDS,
             ) as process:
@@ -2060,7 +4125,7 @@ def run_directional_network_policy(
     output_dir: Path,
 ) -> None:
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    listener.bind(("0.0.0.0", 0))
+    listener.bind(("127.0.0.1", 0))
     listener.listen(2)
     listener.settimeout(timeout)
     http_port = int(listener.getsockname()[1])
@@ -2187,13 +4252,15 @@ def run_directional_network_policy(
 def _bind_consecutive_ports(
     socket_type: socket.SocketKind, count: int
 ) -> list[socket.socket]:
+    """Reserve consecutive ports on host loopback, which the guest reaches at
+    its gateway."""
     for base in range(20000, 60000 - count):
         endpoints: list[socket.socket] = []
         try:
             for offset in range(count):
                 endpoint = socket.socket(socket.AF_INET, socket_type)
                 endpoints.append(endpoint)
-                endpoint.bind(("0.0.0.0", base + offset))
+                endpoint.bind(("127.0.0.1", base + offset))
                 if socket_type == socket.SOCK_STREAM:
                     endpoint.listen(1)
             return endpoints
@@ -2340,7 +4407,7 @@ def run_l3_l4_egress_policy(
             policy_file=policy_path,
         )
         command = [
-            *nvx_rs.command_line(("run",)),
+            *nvx_cli.command_line(("run",)),
             "--guest",
             guest,
             "--hypervisor",
@@ -2468,7 +4535,7 @@ def run_l3_l4_egress_policy(
         (output_dir / "l3-l4-egress-policy-results.json").write_text(
             json.dumps(
                 {
-                    "interface": "nvx-rs run",
+                    "interface": "nvx run",
                     "policy_file": policy_path.name,
                     "tcp_ports": {
                         "adjacent_low": tcp_ports[0],
@@ -2542,9 +4609,10 @@ def _egress_protocol_cases(gateway: str, named_port: int) -> tuple[_EgressCase, 
 
 
 def _bind_dual_protocol_ports(
-    count: int, host: str = "0.0.0.0"
+    count: int, host: str = "127.0.0.1"
 ) -> tuple[list[socket.socket], list[socket.socket]]:
-    """Reserve consecutive port numbers that are free for both TCP and UDP."""
+    """Reserve consecutive port numbers that are free for both TCP and UDP, by
+    default on host loopback, which the guest reaches at its gateway."""
     for base in range(20000, 60000 - count):
         tcp: list[socket.socket] = []
         udp: list[socket.socket] = []
@@ -2706,7 +4774,7 @@ def run_l3_l4_egress_protocols(
                 encoding="utf-8",
             )
             command = [
-                *nvx_rs.command_line(("run",)),
+                *nvx_cli.command_line(("run",)),
                 "--guest",
                 guest,
                 "--hypervisor",
@@ -2785,7 +4853,7 @@ def run_l3_l4_egress_protocols(
         (output_dir / "l3-l4-egress-protocols-results.json").write_text(
             json.dumps(
                 {
-                    "interface": "nvx-rs run",
+                    "interface": "nvx run",
                     "ports": {"named": named_port, "other": other_port},
                     "cases": results,
                 },
@@ -2884,7 +4952,7 @@ def run_l3_l4_egress_port_ranges(
             ABOVE_PORT=str(ports["above"]),
         )
         public_run = [
-            *nvx_rs.command_line(("run",)),
+            *nvx_cli.command_line(("run",)),
             "--guest",
             guest,
             "--hypervisor",
@@ -3031,7 +5099,7 @@ def run_l3_l4_egress_port_ranges(
                 timeout=timeout,
                 check=False,
             )
-            reported = nvx_rs.reported_error(rejected_run.stderr)
+            reported = nvx_cli.reported_error(rejected_run.stderr)
             if (
                 rejected_run.returncode == 0
                 or reported is None
@@ -3045,7 +5113,7 @@ def run_l3_l4_egress_port_ranges(
 
         (output_dir / "l3-l4-egress-port-ranges-results.json").write_text(
             json.dumps(
-                {"interface": "nvx-rs run", "ports": ports, "cases": results},
+                {"interface": "nvx run", "ports": ports, "cases": results},
                 indent=2,
             )
             + "\n",
@@ -3347,7 +5415,7 @@ def run_ipv6_egress_policy(
             )
             native = compile_egress_policy(policy_path)
             command = [
-                *nvx_rs.command_line(("run",)),
+                *nvx_cli.command_line(("run",)),
                 "--guest",
                 guest,
                 "--hypervisor",
@@ -3444,7 +5512,7 @@ def run_ipv6_egress_policy(
         (output_dir / "ipv6-egress-policy-results.json").write_text(
             json.dumps(
                 {
-                    "interface": "nvx-rs run",
+                    "interface": "nvx run",
                     "guest_ipv6": (
                         f"{DIRECTIONAL_NETWORK_GUEST_IPV6}/"
                         f"{DIRECTIONAL_NETWORK_IPV6_PREFIX_LENGTH}"
@@ -3595,7 +5663,7 @@ def _bind_tcp_udp_listener_pair(
             try:
                 udp_listener.bind(("127.0.0.1", port))
                 protocol = "tcp"
-                tcp_listener.bind(("0.0.0.0", port))
+                tcp_listener.bind(("127.0.0.1", port))
             except OSError as error:
                 refused.append(f"{port}/{protocol}")
                 last_error = error
@@ -3754,19 +5822,27 @@ def run_host_loopback_policy(
             proxy_server.join(timeout=NETWORK_SERVER_JOIN_TIMEOUT_SECONDS)
 
     allowed_general = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    allowed_general.bind(("0.0.0.0", 0))
+    allowed_general.bind(("127.0.0.1", 0))
     allowed_general.listen(1)
     allowed_general.settimeout(timeout)
     allowed_general_port = int(allowed_general.getsockname()[1])
-    guest_port = _host_loopback_publication_port()
+    # Two draws can return the same port, as can _available_tcp_address,
+    # which releases the ports that it returns, so draw until all five differ.
     while True:
+        guest_port = _host_loopback_publication_port()
         # Busybox's UDP server answers only its first peer, so the guest
         # answers UDP over IPv6 loopback on a port of its own.
         udp_ipv6_guest_port = _host_loopback_publication_port()
         _, host_forward_port = _available_tcp_address()
         _, private_guest_port = _available_tcp_address()
-        ports = {guest_port, udp_ipv6_guest_port, host_forward_port, private_guest_port}
-        if len(ports) == 4:
+        ports = {
+            allowed_general_port,
+            guest_port,
+            udp_ipv6_guest_port,
+            host_forward_port,
+            private_guest_port,
+        }
+        if len(ports) == 5:
             break
     allow_errors: list[Exception] = []
     allow_server = threading.Thread(
@@ -3913,11 +5989,22 @@ def run_host_loopback_policy(
 def _host_loopback_publication_port() -> int:
     """Draw a port that OpenVMM can publish on host loopback for TCP and UDP.
 
-    The port is free on every host address too, which Windows checks before
-    it binds a loopback address.
+    The port is free on the loopback address of each family, where OpenVMM
+    publishes it and the scenarios look for it, and on every host address,
+    which Windows checks before it binds a loopback address. Windows lets a
+    bind of every address share a port that a socket holds on loopback alone,
+    so the draw probes loopback too, with probes of its own, since Linux
+    refuses a loopback bind beside the same process's bind of every address at
+    the port. The probes never listen or read, and close before the port is
+    returned.
     """
     last_error: OSError | None = None
     for port in _host_loopback_port_candidates():
+        try:
+            _probe_loopback(port, (socket.AF_INET, socket.AF_INET6))
+        except OSError as error:
+            last_error = error
+            continue
         with ExitStack() as sockets:
             try:
                 for family, address in (
@@ -3937,6 +6024,19 @@ def _host_loopback_publication_port() -> int:
     raise RuntimeError(
         "failed to find a port free for TCP and UDP on every host address"
     ) from last_error
+
+
+def _probe_loopback(port: int, families: Sequence[socket.AddressFamily]) -> None:
+    """Bind ``port`` for TCP and UDP on the loopback address of each of
+    ``families``, raising the OSError of a bind that a host socket there
+    refuses. The probes never listen or read, and close before returning."""
+    with ExitStack() as sockets:
+        for family in families:
+            for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+                probe = sockets.enter_context(socket.socket(family, kind))
+                if family == socket.AF_INET6:
+                    probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                probe.bind(("::1" if family == socket.AF_INET6 else "127.0.0.1", port))
 
 
 def _holds_loopback(family: int, kind: socket.SocketKind, port: int) -> bool:
@@ -4150,9 +6250,22 @@ def run_host_loopback_rejections(
 
 
 def _private_ingress_port() -> int:
-    """Draw a port that the host can publish for both TCP and UDP."""
+    """Draw a port that the host can publish for both TCP and UDP.
+
+    Private-network ingress listens on every host address, so the probes bind
+    every address to check that the port is free there, but never listen or
+    read, and close before the port is returned. The scenario reaches the
+    published port at 127.0.0.1, which a socket on loopback alone would take
+    from OpenVMM's listener, and Windows lets a bind of every address share a
+    port with such a socket, so the draw probes IPv4 loopback first too.
+    """
     last_error: OSError | None = None
     for port in _host_loopback_port_candidates():
+        try:
+            _probe_loopback(port, (socket.AF_INET,))
+        except OSError as error:
+            last_error = error
+            continue
         with ExitStack() as sockets:
             try:
                 for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
@@ -4168,14 +6281,22 @@ def _private_ingress_port() -> int:
     ) from last_error
 
 
-def _publishes(port: int, kind: socket.SocketKind) -> bool:
-    """Return whether a host socket holds ``port`` on every IPv4 address.
+def _publishes(
+    port: int,
+    kind: socket.SocketKind,
+    family: socket.AddressFamily = socket.AF_INET,
+) -> bool:
+    """Return whether a host socket holds ``port`` on every address of ``family``.
 
     During the scenario, that socket is OpenVMM's listener for the guest port.
+    The probe binds every address to detect it, but never listens or reads,
+    and closes before returning.
     """
-    probe = socket.socket(socket.AF_INET, kind)
+    probe = socket.socket(family, kind)
     try:
-        probe.bind(("0.0.0.0", port))
+        if family == socket.AF_INET6:
+            probe.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        probe.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", port))
     except OSError:
         return True
     finally:
@@ -4214,6 +6335,52 @@ def _udp_client(timeout: float) -> socket.socket:
     client.bind(("127.0.0.1", 0))
     client.settimeout(timeout)
     return client
+
+
+def _verify_refused_connections(
+    address: str,
+    port: int,
+    timeout: float,
+    *,
+    attempts: int = PRIVATE_INGRESS_REFUSED_ATTEMPTS,
+    reset_seconds: float = PRIVATE_INGRESS_RESET_SECONDS,
+    late_resets: int = PRIVATE_INGRESS_LATE_RESETS,
+) -> None:
+    """Verify that a published port resets each of several successive
+    connections from ``address`` that it refuses, at once.
+
+    The host completes the handshake before OpenVMM refuses a connection, so a
+    refused connection connects and then resets, or resets before the connect
+    returns when OpenVMM is quick. Each connection follows the one before it:
+    a listener that waits for an unrelated wakeup after it accepts one resets
+    the connections behind it only when the guest repeats its announcement, so
+    they outlast ``reset_seconds``. The probe tolerates ``late_resets`` of
+    them, for a runner that stalls.
+    """
+    late = 0
+    for _ in range(attempts):
+        try:
+            client = socket.create_connection((address, port), timeout=timeout)
+        except (ConnectionResetError, ConnectionAbortedError):
+            continue
+        with client:
+            client.settimeout(reset_seconds)
+            try:
+                data = client.recv(4096)
+            except (ConnectionResetError, ConnectionAbortedError):
+                continue
+            except TimeoutError:
+                late += 1
+                continue
+            if data:
+                raise RuntimeError(
+                    f"a refused connection from {address} reached the guest: {data!r}"
+                )
+    if late > late_resets:
+        raise RuntimeError(
+            f"OpenVMM did not reset {late} of {attempts} refused connections "
+            f"from {address} to port {port} within {reset_seconds:g}s"
+        )
 
 
 def _private_ingress_command(
@@ -4295,9 +6462,9 @@ def run_private_network_ingress(
     published listeners refuse unless host loopback is allowed. The scenario
     therefore exchanges TCP and UDP with the guest's servers from the host with
     host loopback allowed and egress denied, which also requires the guest's
-    replies to pass; it requires the host's own connections to be refused with
-    host loopback denied, and nothing to be published with ingress denied.
-    Unit tests classify the peers of other hosts.
+    replies to pass; it requires the host's own connections, over IPv4 and IPv6,
+    to be reset at once with host loopback denied, and nothing to be published
+    with ingress denied. Unit tests classify the peers of other hosts.
     """
     port = _private_ingress_port()
     outbound = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -4383,30 +6550,24 @@ def run_private_network_ingress(
     finally:
         outbound.close()
 
-    port = _private_ingress_port()
+    # The guest's servers are dual-stack, so OpenVMM publishes the port at ::
+    # too, where the host's own connections through ::1 are refused as well.
+    port = _host_loopback_publication_port()
 
     def refused() -> None:
         _wait_until(
-            lambda: (
-                _publishes(port, socket.SOCK_STREAM)
-                and _publishes(port, socket.SOCK_DGRAM)
+            lambda: all(
+                _publishes(port, kind, family)
+                for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM)
+                for family in (socket.AF_INET, socket.AF_INET6)
             ),
             timeout,
             f"guest port {port} was not published to the host",
         )
         # The host completes the handshake with the published listener, which
         # then resets connections from the host itself.
-        for address in ["127.0.0.1", *_host_ipv4_addresses()]:
-            with socket.create_connection((address, port), timeout=timeout) as client:
-                client.settimeout(timeout)
-                try:
-                    data = client.recv(4096)
-                except (ConnectionResetError, ConnectionAbortedError):
-                    data = b""
-                if data:
-                    raise RuntimeError(
-                        f"a refused connection from {address} reached the guest: {data!r}"
-                    )
+        for address in ["127.0.0.1", "::1", *_host_ipv4_addresses()]:
+            _verify_refused_connections(address, port, timeout)
         with _udp_client(NETWORK_NEGATIVE_OBSERVATION_TIMEOUT_SECONDS) as client:
             for _ in range(3):
                 client.sendto(PRIVATE_INGRESS_UDP_REQUEST, ("127.0.0.1", port))
@@ -4981,6 +7142,424 @@ def run_sandbox_blocks(
         )
 
 
+def check_virtio_features(output: str) -> None:
+    """Check the report of the virtio-features scenario's guest: one line for
+    each fixed virtio device of MICROVM_VIRTIO_DEVICES, with its device ID and
+    exactly the feature bits that the device offers and Linux negotiates.
+
+    Raises RuntimeError naming each device that is missing, unknown, or
+    reported twice, and each feature bit that a device lacks or has besides
+    its documented ones."""
+    reported: dict[int, tuple[int, frozenset[int]]] = {}
+    problems: list[str] = []
+    for line in output.splitlines():
+        line = line.strip()
+        if not line.startswith(VIRTIO_FEATURES_REPORT_PREFIX):
+            continue
+        try:
+            fields = dict(
+                field.split("=", 1)
+                for field in line[len(VIRTIO_FEATURES_REPORT_PREFIX) :].split()
+            )
+            base = int(fields["base"], 16)
+            device_id = int(fields["device"], 16)
+            bits = fields["features"]
+            if not bits or set(bits) - {"0", "1"}:
+                raise ValueError(f"features {bits!r} are not a bit string")
+        except (KeyError, ValueError) as error:
+            raise RuntimeError(
+                f"malformed virtio device report {line!r}: {error}"
+            ) from error
+        if base in reported:
+            problems.append(f"the device at {base:#x} is reported twice")
+        reported[base] = (
+            device_id,
+            frozenset(bit for bit, value in enumerate(bits) if value == "1"),
+        )
+    for base, (device_id, features) in sorted(reported.items()):
+        expected = MICROVM_VIRTIO_DEVICES.get(base)
+        if expected is None:
+            problems.append(f"an unexpected virtio device {device_id} is at {base:#x}")
+            continue
+        if device_id != expected.device_id:
+            problems.append(
+                f"{expected.name} at {base:#x} is virtio device {device_id}, "
+                f"not {expected.device_id}"
+            )
+        extra = sorted(features - expected.features)
+        missing = sorted(expected.features - features)
+        if extra:
+            problems.append(
+                f"{expected.name} at {base:#x} negotiated feature bits "
+                f"{', '.join(map(str, extra))} besides its documented ones"
+            )
+        if missing:
+            problems.append(
+                f"{expected.name} at {base:#x} lacks feature bits "
+                f"{', '.join(map(str, missing))}"
+            )
+    for base, expected in sorted(MICROVM_VIRTIO_DEVICES.items()):
+        if base not in reported:
+            problems.append(f"no {expected.name} is reported at {base:#x}")
+    if problems:
+        raise RuntimeError(
+            "the guest-visible virtio features differ from the architecture "
+            "guide's Table 2.8: " + "; ".join(problems)
+        )
+
+
+def run_virtio_features(
+    executable: Path,
+    kernel: Path,
+    initrd: Path,
+    backend: str,
+    *,
+    memory_mib: int,
+    timeout: float,
+    log_path: Path,
+) -> None:
+    """Boot a microVM with every fixed virtio device, the NIC, the dormant
+    host filesystem slot, both consoles, and both sandbox blocks, and check
+    the features that the guest negotiated with each."""
+    with tempfile.TemporaryDirectory(prefix="nvx-virtio-features-") as temporary:
+        root = Path(temporary)
+        command = workload_boot_command(
+            executable,
+            backend,
+            kernel,
+            initrd,
+            memory_mib,
+            "quiet loglevel=0",
+            network=VIRTIO_FEATURES_NETWORK,
+        )
+        command.extend(("--microvm-control-console", "none"))
+        for role in ("distro", "scratch"):
+            path = root / f"{role}.img"
+            with path.open("wb") as disk:
+                disk.truncate(SANDBOX_BLOCK_SIZE)
+            read_only = ",ro" if role != "scratch" else ""
+            command.extend(
+                ("--microvm-sandbox-block", f"{role}:file:{path}{read_only}")
+            )
+        result = run_guest_script(
+            command,
+            _read_script("virtio-features.sh"),
+            VIRTIO_FEATURES_COMPLETION_MARKER,
+            timeout=timeout,
+            log_path=log_path,
+        )
+    check_virtio_features(result["output"])
+
+
+class InterruptMapEntry(NamedTuple):
+    """A virtio device's interrupt, as the interrupt-map scenario's guest
+    reports it after a step: the device's name, the interrupt that its driver
+    requested, that interrupt's controller (chip) and input (hwirq), its
+    trigger, its handlers, how many times it fired, and how many of its
+    interrupts lately found no work for any handler (``unhandled`` of
+    /proc/irq/<n>/spurious).
+
+    The scenario reports that last count but does not check it. Linux keeps
+    it to detect a stuck line, and resets it to 1 when 100 ms pass without
+    such an interrupt, so it counts no history. A virtio console's driver
+    waits for its output by polling the used ring, so nearly every interrupt
+    of a console finds no work, and the NIC's polling can leave one such
+    interrupt too, such as after a restore. Each device's single handler, its
+    IOAPIC input, and its count rising with its own traffic catch an
+    interrupt delivered to the wrong line."""
+
+    device: str
+    irq: int
+    chip: str
+    hwirq: int
+    trigger: str
+    actions: str
+    fired: int
+    unhandled: int
+
+
+def parse_interrupt_map(
+    output: str,
+) -> tuple[dict[str, dict[int, InterruptMapEntry]], dict[str, int]]:
+    """Return the interrupt-map scenario's reports in ``output``, by step and
+    by the base of each device's window, and the guest's ERR, MIS, and SPU
+    counts.
+
+    Raises RuntimeError for a malformed line or a device that a step reports
+    twice."""
+    steps: dict[str, dict[int, InterruptMapEntry]] = {}
+    errors: dict[str, int] = {}
+    for line in output.splitlines():
+        line = line.strip()
+        for prefix in (INTERRUPT_MAP_ERRORS_PREFIX, INTERRUPT_MAP_REPORT_PREFIX):
+            if line.startswith(prefix):
+                break
+        else:
+            continue
+        try:
+            fields = dict(field.split("=", 1) for field in line[len(prefix) :].split())
+            if prefix == INTERRUPT_MAP_ERRORS_PREFIX:
+                errors = {
+                    name: int(fields[name]) for name in INTERRUPT_MAP_ERROR_COUNTS
+                }
+                continue
+            step = fields["step"]
+            base = int(fields["base"], 16)
+            entry = InterruptMapEntry(
+                fields["device"],
+                int(fields["irq"]),
+                fields["chip"],
+                int(fields["hwirq"]),
+                fields["type"],
+                fields["actions"],
+                int(fields["count"]),
+                int(fields["unhandled"]),
+            )
+        except (KeyError, ValueError) as error:
+            raise RuntimeError(
+                f"malformed interrupt-map report {line!r}: {error}"
+            ) from error
+        entries = steps.setdefault(step, {})
+        if base in entries:
+            raise RuntimeError(
+                f"the device at {base:#x} is reported twice after step {step}"
+            )
+        entries[base] = entry
+    return steps, errors
+
+
+def check_interrupt_map(
+    steps: dict[str, dict[int, InterruptMapEntry]],
+    errors: dict[str, int],
+    bases: Collection[int],
+    *,
+    before: str,
+    after: str = "traffic",
+) -> None:
+    """Check the interrupt-map scenario's reports against the map of the
+    architecture guide (2.4.2 and Table 2.7): after the steps ``before`` and
+    ``after``, exactly the devices of ``bases`` are present, and each
+    interrupts on the IOAPIC input of its window in MICROVM_VIRTIO_DEVICES,
+    edge-triggered and with no other handler; each interrupt fired after
+    ``before``, with the traffic that the guest drove; and /proc/interrupts
+    counts no APIC error or spurious PIC interrupt (ERR), no misrouted IOAPIC
+    interrupt (MIS), and no spurious APIC interrupt (SPU).
+
+    Raises RuntimeError naming each departure."""
+    problems: list[str] = []
+    for step in (before, after):
+        entries = steps.get(step)
+        if entries is None:
+            problems.append(f"no device is reported after step {step}")
+            continue
+        for base in sorted(set(entries) - set(bases)):
+            problems.append(
+                f"an unexpected device {entries[base].device} at {base:#x} is "
+                f"reported after step {step}"
+            )
+        for base in sorted(bases):
+            expected = MICROVM_VIRTIO_DEVICES[base]
+            entry = entries.get(base)
+            if entry is None:
+                problems.append(
+                    f"no {expected.name} is reported at {base:#x} after step {step}"
+                )
+                continue
+            if entry.irq != expected.irq:
+                problems.append(
+                    f"{expected.name} at {base:#x} interrupts on IRQ {entry.irq}, "
+                    f"not {expected.irq}"
+                )
+            if entry.chip != "IO-APIC" or entry.hwirq != entry.irq:
+                problems.append(
+                    f"{expected.name}'s IRQ {entry.irq} is input {entry.hwirq} of "
+                    f"{entry.chip}, not the IOAPIC input of its number"
+                )
+            if entry.trigger != "edge":
+                problems.append(
+                    f"{expected.name}'s IRQ {entry.irq} is {entry.trigger}-triggered"
+                )
+            if entry.actions != entry.device:
+                problems.append(
+                    f"{expected.name} shares IRQ {entry.irq}, whose handlers are "
+                    f"{entry.actions}"
+                )
+    if not problems:
+        for base in sorted(bases):
+            expected = MICROVM_VIRTIO_DEVICES[base]
+            first, last = steps[before][base], steps[after][base]
+            if last.fired <= first.fired:
+                problems.append(
+                    f"{expected.name}'s IRQ {first.irq} fired {first.fired} times "
+                    f"after step {before} and {last.fired} after step {after}"
+                )
+    if not errors:
+        problems.append("the guest reported no ERR, MIS, and SPU counts")
+    elif any(errors.values()):
+        problems.append(
+            f"/proc/interrupts counts {errors['err']} APIC errors or spurious PIC "
+            f"interrupts (ERR), {errors['mis']} misrouted IOAPIC interrupts "
+            f"(MIS), and {errors['spu']} spurious APIC interrupts (SPU)"
+        )
+    if problems:
+        raise RuntimeError(
+            "the microVM's interrupts differ from the architecture guide's map: "
+            + "; ".join(problems)
+        )
+
+
+def _interrupt_map_script(devices: int, *, capture: str) -> str:
+    """Return the interrupt-map scenario's guest script for a guest with
+    ``devices`` virtio devices, which runs ``capture`` between its boot report
+    and its traffic.
+
+    The script writes INTERRUPT_MAP_GUEST_ATTACH to the control console with
+    printf, whose format gives each of its bytes as an octal escape."""
+    return _render_script(
+        "interrupt-map.sh.in",
+        DEVICES=str(devices),
+        CAPTURE=capture,
+        GUEST_ATTACH="".join(f"\\{byte:03o}" for byte in INTERRUPT_MAP_GUEST_ATTACH),
+    )
+
+
+def run_interrupt_map(
+    executable: Path,
+    kernel: Path,
+    initrd: Path,
+    backend: str,
+    *,
+    memory_mib: int,
+    timeout: float,
+    output_dir: Path,
+) -> None:
+    """Check the interrupt map of the architecture guide (2.4.2 and Table
+    2.7) end to end.
+
+    A microVM with every fixed virtio device, the NIC, the host filesystem
+    with a share, both consoles, and both sandbox blocks, reports the
+    interrupt that each device's driver requested, drives traffic through
+    each, and reports the interrupts again: each must be the IOAPIC input of
+    its window, past the ISA IRQs, edge-triggered, with no other handler, and
+    must have fired, and /proc/interrupts must count no APIC error, misrouted
+    IOAPIC interrupt, or spurious interrupt. A snapshot of a microVM with the
+    NIC, the share, and the boot console then restores with the same
+    interrupts, which fire again after the restore."""
+    with tempfile.TemporaryDirectory(prefix="nvx-interrupt-map-") as temporary:
+        root = Path(temporary)
+        share = root / "share"
+        share.mkdir()
+        (share / "seed").write_text(INTERRUPT_MAP_SHARE_SEED, encoding="utf-8")
+        mount = f"/mnt/share,{share},ro"
+        command = workload_boot_command(
+            executable,
+            backend,
+            kernel,
+            initrd,
+            memory_mib,
+            "quiet loglevel=0",
+            network=INTERRUPT_MAP_NETWORK,
+            mount=mount,
+        )
+        command.extend(("--microvm-control-console", "none"))
+        for role in ("distro", "scratch"):
+            path = root / f"{role}.img"
+            with path.open("wb") as disk:
+                disk.truncate(SANDBOX_BLOCK_SIZE)
+            read_only = ",ro" if role != "scratch" else ""
+            command.extend(
+                ("--microvm-sandbox-block", f"{role}:file:{path}{read_only}")
+            )
+        result = run_guest_script(
+            command,
+            _interrupt_map_script(len(MICROVM_VIRTIO_DEVICES), capture=""),
+            INTERRUPT_MAP_COMPLETION_MARKER,
+            timeout=timeout,
+            log_path=output_dir / "interrupt-map.log",
+        )
+        steps, errors = parse_interrupt_map(result["output"])
+        check_interrupt_map(steps, errors, MICROVM_VIRTIO_DEVICES, before="boot")
+
+        snapshot_path = root / "snapshot"
+        capture_command = [
+            *workload_boot_command(
+                executable,
+                backend,
+                kernel,
+                initrd,
+                memory_mib,
+                "quiet loglevel=0",
+                network=INTERRUPT_MAP_NETWORK,
+                mount=mount,
+            ),
+            "--snapshot-destination",
+            str(snapshot_path),
+        ]
+        capture_marker = INTERRUPT_MAP_CAPTURE_MARKER.decode()
+        with OpenvmmProcess(
+            capture_command,
+            output_dir / "interrupt-map-capture.log",
+        ) as process:
+            process.wait_for(BOOT_MARKER, timeout)
+            _stage_script(
+                process,
+                "/tmp/nvx-interrupt-map",
+                "NVX_INTERRUPT_MAP",
+                _interrupt_map_script(
+                    len(INTERRUPT_MAP_SNAPSHOT_DEVICES),
+                    capture=f"echo {capture_marker}\nnvx-snapshot\nreport restore",
+                ),
+            )
+            source = process.wait(timeout)
+        if source.returncode != 0:
+            raise RuntimeError(
+                f"interrupt-map capture source exited with {source.returncode}"
+            )
+        if _output_lines(source.output).count(INTERRUPT_MAP_CAPTURE_MARKER) != 1:
+            raise RuntimeError(
+                "interrupt-map source did not reach capture exactly once"
+            )
+        captured, _ = parse_interrupt_map(
+            source.output.decode("utf-8", errors="replace")
+        )
+        if set(captured) != {"boot"}:
+            raise RuntimeError("interrupt-map source crossed its capture boundary")
+
+        restore_command = snapshot_restore_command(
+            executable,
+            backend,
+            snapshot_path,
+            network_profile="portable",
+        )
+        restore_command.extend(("--mount", mount))
+        with OpenvmmProcess(
+            restore_command,
+            output_dir / "interrupt-map-restore.log",
+        ) as process:
+            process.wait_for(INTERRUPT_MAP_COMPLETION_MARKER, timeout)
+            restored = process.wait(timeout)
+        if restored.returncode != 0:
+            raise RuntimeError(
+                f"interrupt-map restore exited with {restored.returncode}"
+            )
+    steps, errors = parse_interrupt_map(
+        restored.output.decode("utf-8", errors="replace")
+    )
+    if "boot" in steps:
+        raise RuntimeError("interrupt-map restore replayed the steps before capture")
+    check_interrupt_map(steps, errors, INTERRUPT_MAP_SNAPSHOT_DEVICES, before="restore")
+    for base in INTERRUPT_MAP_SNAPSHOT_DEVICES:
+        before = captured["boot"].get(base)
+        after = steps["restore"][base]
+        if before is None or before._replace(fired=0, unhandled=0) != after._replace(
+            fired=0, unhandled=0
+        ):
+            raise RuntimeError(
+                f"{MICROVM_VIRTIO_DEVICES[base].name}'s interrupt changed across "
+                f"the snapshot: {before} before capture, {after} after restore"
+            )
+
+
 def _measure_restore(
     command: Sequence[str],
     *,
@@ -5227,9 +7806,10 @@ def time_host_correction_script(
     """Return the guest's report of the time-host-correction scenario: its time
     state, then up to ``TIME_HOST_CORRECTION_ATTEMPTS`` pairs of samples
     ``spacing_seconds`` apart until host UTC's disruption counter and the
-    discipline are stable and both samples lie within
-    ``TIME_HOST_CORRECTION_SAMPLE_BOUND_NS``, unless Linux's limit holds its
-    frequency correction."""
+    discipline are stable, both samples lie within
+    ``TIME_HOST_CORRECTION_SAMPLE_BOUND_NS``, and the host's time service did
+    not update host UTC between them, unless Linux's limit holds its frequency
+    correction."""
     return _render_script(
         "time-host-correction.sh.in",
         STATE_PREFIX=TIME_HOST_CORRECTION_STATE_PREFIX,
@@ -5238,6 +7818,7 @@ def time_host_correction_script(
         PHASE_SETTLE_SECONDS=str(settle_seconds),
         ATTEMPTS=str(TIME_HOST_CORRECTION_ATTEMPTS),
         SAMPLE_BOUND_NS=str(TIME_HOST_CORRECTION_SAMPLE_BOUND_NS),
+        MAX_ERROR_GROWTH_US=str(LINUX_MAX_ERROR_GROWTH_US),
     )
 
 
@@ -5274,6 +7855,98 @@ def _failed_sample(sample: dict[str, str]) -> str | None:
     return " ".join(f"{key}={value}" for key, value in sample.items())
 
 
+def _time_service_update(first: dict[str, str], second: dict[str, str]) -> str | None:
+    """Return how two time samples show that the host's time service updated
+    host UTC between them, which may begin a slew of host UTC that neither
+    sample's correction shows, or None if they don't.
+
+    While a time service synchronizes host UTC, Linux grows host UTC's maximum
+    error by ``LINUX_MAX_ERROR_GROWTH_US`` each second, and the service sets it
+    at each update, so the second sample's grew by less over the whole seconds
+    between their host UTC. Windows reports no maximum error, so its samples
+    show no update. The guest's script applies the same rule.
+    """
+    if any(sample.get("status") != "synchronized" for sample in (first, second)):
+        return None
+    try:
+        first_error, second_error = (
+            int(sample["max_error_us"]) for sample in (first, second)
+        )
+        utc_ns = int(second["utc_ns"]) - int(first["utc_ns"])
+    except (KeyError, ValueError):
+        return None
+    seconds = max(0, utc_ns // 1_000_000_000)
+    least = first_error + LINUX_MAX_ERROR_GROWTH_US * seconds
+    if second_error >= least:
+        return None
+    return (
+        "the host's time service updated host UTC between the samples: its "
+        f"maximum error went from {first_error} to {second_error} us in "
+        f"{seconds} whole seconds, not to at least {least} us"
+    )
+
+
+class _HostRate(NamedTuple):
+    """How host UTC ran against the guest TSC between two time samples."""
+
+    # Host UTC's rate against the guest TSC counted at the declared rate.
+    host_ppm: float
+    # The average of the two samples' published corrections.
+    published_ppm: float
+    # How far the rate may be from that average.
+    limit_ppm: float
+    # The guest TSC's seconds between the samples.
+    seconds: float
+
+    def failure(self) -> str | None:
+        """Return how host UTC did not run at its published correction, or
+        None if it did."""
+        if abs(self.host_ppm - self.published_ppm) <= self.limit_ppm:
+            return None
+        return (
+            f"host UTC ran at {self.host_ppm:+.3f} ppm against the guest TSC in "
+            f"{self.seconds:.1f} s, not at its published correction of "
+            f"{self.published_ppm:+.3f} ppm, within {self.limit_ppm:.3f} ppm"
+        )
+
+
+def _host_rate(
+    first: dict[str, str],
+    second: dict[str, str],
+    state: dict[str, str],
+    *,
+    context: str,
+) -> _HostRate:
+    """Return how host UTC, which the samples ``first`` and ``second`` pair with
+    the guest TSC, ran against that TSC counted at ``state``'s declared rate,
+    and how far it may run from the samples' published corrections:
+    ``TIME_HOST_CORRECTION_HOST_PPM`` beyond half the correction's change
+    between them and their pairing bounds."""
+    try:
+        elapsed_ns = (
+            (int(second["tsc"]) - int(first["tsc"])) * 1e9 / int(state["tsc_hz"])
+        )
+        utc_ns = int(second["utc_ns"]) - int(first["utc_ns"])
+        pairing_error_ns = int(first["pairing_ns"]) + int(second["pairing_ns"])
+        first_ppm, second_ppm = (
+            int(sample["correction"]) / 65_536 for sample in (first, second)
+        )
+    except (KeyError, ValueError, ZeroDivisionError) as error:
+        raise RuntimeError(f"{context}: malformed guest report: {error!r}") from error
+    if elapsed_ns <= 0:
+        raise RuntimeError(
+            f"{context}: the guest TSC did not advance between the samples"
+        )
+    return _HostRate(
+        host_ppm=(utc_ns / elapsed_ns - 1) * 1e6,
+        published_ppm=(first_ppm + second_ppm) / 2,
+        limit_ppm=TIME_HOST_CORRECTION_HOST_PPM
+        + abs(second_ppm - first_ppm) / 2
+        + pairing_error_ns / elapsed_ns * 1e6,
+        seconds=elapsed_ns / 1e9,
+    )
+
+
 def _time_host_correction_window(
     states: list[dict[str, str]],
     samples: list[dict[str, str]],
@@ -5286,9 +7959,12 @@ def _time_host_correction_window(
 
     Each window's states must keep the accepted-sample count, held correction,
     and clock-step fields, and its samples the host disruption counter, and
-    each sample must pair within ``TIME_HOST_CORRECTION_SAMPLE_BOUND_NS``.
-    Another window is retried, up to ``TIME_HOST_CORRECTION_ATTEMPTS`` times;
-    the limited phase, which takes one sample, is not.
+    each sample must pair within ``TIME_HOST_CORRECTION_SAMPLE_BOUND_NS``. A
+    window between whose samples the host's time service updated host UTC must
+    also show host UTC running at its published correction: the update may
+    begin a slew that neither sample's correction shows. Another window is
+    retried, up to ``TIME_HOST_CORRECTION_ATTEMPTS`` times; the limited phase,
+    which takes one sample, is not.
     """
     if len(states) % 3:
         raise RuntimeError(
@@ -5382,6 +8058,10 @@ def _time_host_correction_window(
                 f"window {window + 1}: a sample's uncertainty of {uncertainty_ns} ns "
                 f"exceeds the {TIME_HOST_CORRECTION_SAMPLE_BOUND_NS} ns bound"
             )
+        elif (update := _time_service_update(first, second)) is not None and (
+            slewed := _host_rate(first, second, after, context=context).failure()
+        ) is not None:
+            reasons.append(f"window {window + 1}: {update}, and {slewed}")
         else:
             return after, [first, second]
     raise RuntimeError(
@@ -5507,10 +8187,12 @@ def check_time_host_correction(
     """Check the guest's report of the time-host-correction scenario in its
     console ``output``, and return a summary of it.
 
-    The correction that the guest's boot step or restore repair took must be
-    the one that its first sample publishes, give or take the host's own
-    changes, so that it isn't a stale one. With ``limit``, that correction must
-    exceed Linux's limit, and the guest must hold the limit and report it.
+    The correction that the guest's boot step or restore repair took must come
+    from a sample that OpenVMM's hook altered, as the time state's
+    ``host_test_hooks`` reports, so that it isn't a stale one: the capture runs
+    without the hook. Its value isn't compared with a later sample's, which the
+    host's time service may have slewed since. With ``limit``, that correction
+    must exceed Linux's limit, and the guest must hold the limit and report it.
     Otherwise it must lie within the limit, and the guest's frequency
     correction must be it, short of the kernel's kHz rounding of the TSC rate;
     between its two samples, the guest's clock must run at the correction that
@@ -5519,10 +8201,11 @@ def check_time_host_correction(
     correction, and host UTC, which each sample pairs with
     the same TSC, at its published correction, give or take the slews of the
     host's time service, so that the hook skewed both alike. A pair whose
-    disruption counter changes, or whose samples failed to pair or are
-    uncertain beyond the discipline's bound, is discarded in favor of one of
-    the bounded retry windows. Every sample must carry OpenVMM's test-hook
-    flag, so that the hook reached it."""
+    disruption counter changes, whose samples failed to pair or are uncertain
+    beyond the discipline's bound, or between whose samples the host's time
+    service updated host UTC, which then ran off its published correction, is
+    discarded in favor of one of the bounded retry windows. Every sample must
+    carry OpenVMM's test-hook flag, so that the hook reached it."""
     states, samples = _time_host_correction_report(output, context=context)
     state, samples = _time_host_correction_window(
         states, samples, context=context, limit=limit
@@ -5542,24 +8225,19 @@ def check_time_host_correction(
         frequency_ppb = int(state["frequency_ppb"])
         correction_ppb = int(state["host_correction_ppb"])
         limited = state["frequency_limited"] == "1"
-
-        def check_held(sample: dict[str, str]) -> float:
-            published = int(sample["correction"]) / 65_536
-            if abs(correction_ppb / 1000 - published) > TIME_HOST_CORRECTION_HELD_PPM:
+        for held_state in (states[0], state):
+            if held_state["host_test_hooks"] != "1":
                 raise RuntimeError(
                     f"{context}: the guest holds the host's correction of "
-                    f"{correction_ppb} ppb, but its first stable sample publishes "
-                    f"{published:+.3f} ppm, more than "
-                    f"{TIME_HOST_CORRECTION_HELD_PPM} ppm away: its boot step or "
-                    "restore repair kept a stale correction"
+                    f"{held_state['host_correction_ppb']} ppb from a sample that "
+                    f"OpenVMM's hook did not alter "
+                    f"(host_test_hooks={held_state['host_test_hooks']}): its boot "
+                    "step or restore repair kept a stale correction"
                 )
-            return published
-
         tsc_hz = int(state["tsc_hz"])
         required_ppm = time_host_correction_guest_ppm(correction_ppb / 1000, tsc_hz)
         beyond = abs(required_ppm) > LINUX_FREQUENCY_LIMIT_PPB / 1000
         if limit:
-            check_held(samples[0])
             if not beyond:
                 raise RuntimeError(
                     f"{context}: Linux's required correction of "
@@ -5591,7 +8269,6 @@ def check_time_host_correction(
                 "this phase cannot check the guest's rate"
             )
         first, second = samples
-        published_ppm = check_held(first)
         allowance_ppb = time_host_correction_frequency_allowance_ppb(
             tsc_hz, correction_ppb
         )
@@ -5611,16 +8288,13 @@ def check_time_host_correction(
         realtime_error_ns = sum(
             int(sample["epsilon_ns"]) - int(sample["pairing_ns"]) for sample in samples
         )
-        pairing_error_ns = sum(int(sample["pairing_ns"]) for sample in samples)
-        first_ppm, second_ppm = (
-            int(sample["correction"]) / 65_536 for sample in samples
-        )
     except (KeyError, ValueError, ZeroDivisionError) as error:
         raise RuntimeError(f"{context}: malformed guest report: {error!r}") from error
     if elapsed_ns <= 0:
         raise RuntimeError(
             f"{context}: the guest TSC did not advance between the samples"
         )
+    host = _host_rate(first, second, state, context=context)
     seconds = elapsed_ns / 1e9
     held_ppm = correction_ppb / 1000
     guest_ppm = (realtime_ns / elapsed_ns - 1) * 1e6
@@ -5642,23 +8316,12 @@ def check_time_host_correction(
             f"TSC in {seconds:.1f} s, not at the host's correction of "
             f"{held_ppm:+.3f} ppm that it holds, within {guest_limit:.3f} ppm"
         )
-    host_ppm = (utc_ns / elapsed_ns - 1) * 1e6
-    published_ppm = (first_ppm + second_ppm) / 2
-    host_limit = (
-        TIME_HOST_CORRECTION_HOST_PPM
-        + abs(second_ppm - first_ppm) / 2
-        + pairing_error_ns / elapsed_ns * 1e6
-    )
-    if abs(host_ppm - published_ppm) > host_limit:
-        raise RuntimeError(
-            f"{context}: host UTC ran at {host_ppm:+.3f} ppm against the guest TSC "
-            f"in {seconds:.1f} s, not at its published correction of "
-            f"{published_ppm:+.3f} ppm, within {host_limit:.3f} ppm"
-        )
+    if (failure := host.failure()) is not None:
+        raise RuntimeError(f"{context}: {failure}")
     return (
         f"{context}: host_correction_ppb={correction_ppb} frequency_ppb={frequency_ppb} "
-        f"guest_ppm={guest_ppm:+.3f} host_ppm={host_ppm:+.3f} "
-        f"published_ppm={published_ppm:+.3f} in {seconds:.1f} s"
+        f"guest_ppm={guest_ppm:+.3f} host_ppm={host.host_ppm:+.3f} "
+        f"published_ppm={host.published_ppm:+.3f} in {seconds:.1f} s"
     )
 
 
@@ -6630,33 +9293,39 @@ def run_platform_network_policy(
 
 
 def untiered_network_policy_script(
-    *, allowed_port: int, other_port: int, guest_port: int
+    *, allowed_port: int, other_port: int, guest_port: int, timeout: float
 ) -> str:
-    """Return the checks that each restore of the NIC template without a tier
-    runs: it reports the nameservers of its resolver, whether the announcer of
-    its listeners runs, and whether it reaches the host services at
-    ``allowed_port`` and ``other_port`` of the gateway, then serves the host at
-    ``guest_port`` until the host releases it."""
+    """Return the checks that the workload of each restore of the NIC template
+    without a tier runs, as `sh -c SCRIPT NAME EXCHANGES`: they report the
+    nameservers of the guest's resolver, whether the announcer of its
+    listeners runs, and whether it reaches the host services at
+    ``allowed_port`` and ``other_port`` of the gateway, then serve the host at
+    ``guest_port`` until they have exchanged a line with EXCHANGES clients,
+    each of which they wait for up to ``timeout`` seconds, or without one, for
+    UNTIERED_NETWORK_HOLD_SECONDS."""
     return _render_script(
         "untiered-network-policy.sh.in",
         GATEWAY_IPV4=UNTIERED_NETWORK_GATEWAY_IPV4,
         ALLOWED_PORT=str(allowed_port),
         OTHER_PORT=str(other_port),
         GUEST_PORT=str(guest_port),
-        MAX_CLIENTS=str(UNTIERED_NETWORK_MAX_CLIENTS),
         PROBE_TIMEOUT=str(PLATFORM_NETWORK_PROBE_TIMEOUT_SECONDS),
+        CLIENT_TIMEOUT=str(math.ceil(timeout)),
+        HOLD_SECONDS=str(UNTIERED_NETWORK_HOLD_SECONDS),
     )
 
 
 @dataclass(frozen=True)
 class UntieredNetworkRestore:
     """A restore of the NIC template without a tier: the policy that it
-    installs; the DNS server that its guest learns from the restore packet;
-    whether its guest reaches the allowed and the other host service; and how
-    the host reaches the guest's server: through a forward, and through the
-    port that the policy publishes on host loopback, ``host-loopback``, or to
-    the host's private networks, ``private-networks``, for which the guest
-    announces its listeners."""
+    installs; the DNS server that its guest learns from its activation;
+    whether its guest reaches the allowed and the other host service; how the
+    host reaches the guest's server: through a forward, and through the port
+    that the policy publishes on host loopback, ``host-loopback``, or to the
+    host's private networks, ``private-networks``, for which the guest
+    announces its listeners; and whether `nvx run --restore-snapshot`
+    restores it once, ``one_off``, or `nvx snapshot restore` restores a
+    sandbox that runs on, which the scenario stops and deprovisions."""
 
     name: str
     policy: tuple[str, ...]
@@ -6665,18 +9334,13 @@ class UntieredNetworkRestore:
     other: bool
     forward: bool
     publication: str | None
+    one_off: bool
 
     @property
     def announces(self) -> bool:
         """Return whether the guest announces its listeners: whether the
         policy publishes them."""
         return self.publication is not None
-
-    @property
-    def network_settings(self) -> bool:
-        """Return whether the guest's repair applies network settings, after
-        which it reports the restore's completion."""
-        return self.dns_server is not None or self.announces
 
     @property
     def exchanges(self) -> int:
@@ -6693,7 +9357,10 @@ def untiered_network_restores(
     egress rules that admit DNS over IPv4 and the allowed service; explicit
     host loopback with a forward from ``host_port`` to ``guest_port``, under
     egress rules that admit DNS over IPv6 alone; and private-network ingress
-    with allowed egress."""
+    with allowed egress. `snapshot restore` restores the first and the last,
+    whose guests learn a DNS server and an announcer of their listeners or
+    neither, and `run --restore-snapshot` the others, whose guests learn their
+    DNS servers, egress, forwards and published listeners."""
     gateway = UNTIERED_NETWORK_GATEWAY_IPV4
     return (
         UntieredNetworkRestore(
@@ -6704,6 +9371,7 @@ def untiered_network_restores(
             other=False,
             forward=False,
             publication=None,
+            one_off=False,
         ),
         UntieredNetworkRestore(
             "egress-dns",
@@ -6720,6 +9388,7 @@ def untiered_network_restores(
             other=False,
             forward=False,
             publication=None,
+            one_off=True,
         ),
         UntieredNetworkRestore(
             "host-loopback",
@@ -6738,6 +9407,7 @@ def untiered_network_restores(
             other=False,
             forward=True,
             publication="host-loopback",
+            one_off=True,
         ),
         UntieredNetworkRestore(
             "private-ingress",
@@ -6754,6 +9424,7 @@ def untiered_network_restores(
             other=True,
             forward=False,
             publication="private-networks",
+            one_off=False,
         ),
     )
 
@@ -6831,13 +9502,20 @@ def _untiered_network_exchanges(
     """Exchange a line with the guest's server through each way that
     ``restore``'s policy gives the host, and return how many it exchanged.
 
-    The forward binds ``host_port`` on host loopback before the guest runs. A
-    published port is ``guest_port``, which the gateway publishes once the
-    guest's announcer has announced the server: on host loopback alone, which
-    no other host address reaches, or on every host address, through one of
-    which, other than loopback, the host reaches it as a peer on its private
-    networks would. Without an announcer, nothing publishes the guest's port.
+    Without an announcer, nothing publishes the guest's port, which the host
+    checks first, while the server waits for its clients, or without one,
+    holds the port, as _check_untiered_network_hold then checks. The forward
+    binds ``host_port`` on host loopback before the guest runs. A published
+    port is ``guest_port``, which the gateway publishes once the guest's
+    announcer has announced the server: on host loopback alone, which no other
+    host address reaches, or on every host address, through one of which,
+    other than loopback, the host reaches it as a peer on its private networks
+    would.
     """
+    if restore.publication is None and _holds_loopback(
+        socket.AF_INET, socket.SOCK_STREAM, guest_port
+    ):
+        raise RuntimeError(f"guest port {guest_port} was published without ingress")
     exchanges = 0
     if restore.forward:
         _host_loopback_tcp_exchange("127.0.0.1", host_port, timeout)
@@ -6873,9 +9551,39 @@ def _untiered_network_exchanges(
         )
         _host_loopback_tcp_exchange(addresses[0], guest_port, timeout)
         exchanges += 1
-    elif _holds_loopback(socket.AF_INET, socket.SOCK_STREAM, guest_port):
-        raise RuntimeError(f"guest port {guest_port} was published without ingress")
     return exchanges
+
+
+def _check_untiered_network_hold(
+    guest_port: int, *, listening: float, checked: float, held: float
+) -> None:
+    """Check that the host checked that nothing publishes ``guest_port``
+    while the guest held the port, as far as the host can tell from the
+    monotonic times at which it saw the guest's markers.
+
+    The host cannot tell the guest that it has checked, as a restored
+    workload takes no input and the template's deny-all policy has no way
+    in, and a marker that reaches the host late can let the guest's hold end
+    before the check, which would then miss a port that the hold published.
+    So the host must have checked by ``checked``, within a third of
+    UNTIERED_NETWORK_HOLD_SECONDS after it saw the guest listen, at
+    ``listening``, and must have seen the hold end, at ``held``, at least a
+    third of it later: the check then misses the hold only if both markers
+    reached the host seconds late.
+    """
+    margin = UNTIERED_NETWORK_HOLD_SECONDS / 3
+    if checked - listening > margin:
+        raise RuntimeError(
+            f"the host checked guest port {guest_port} {checked - listening:.1f}s "
+            "after it saw the guest listen, too late to fall within the guest's "
+            f"{UNTIERED_NETWORK_HOLD_SECONDS}s hold"
+        )
+    if held - checked < margin:
+        raise RuntimeError(
+            f"the host saw the guest's hold of port {guest_port} end "
+            f"{held - checked:.1f}s after its check, too soon to show that the "
+            "check fell within the hold"
+        )
 
 
 def _run_untiered_network_restore(
@@ -6889,52 +9597,59 @@ def _run_untiered_network_restore(
     log_path: Path,
 ) -> None:
     """Restore the NIC template with ``command``, which installs
-    ``restore``'s policy, exchange lines with its guest's server while the
-    guest serves the host, and check what the guest reports, whether its
-    repair applied network settings, and the requests that the allowed and the
+    ``restore``'s policy and runs the scenario's checks as its workload,
+    exchange lines with the workload's server while it serves the host, and
+    check what the workload reports and the requests that the allowed and the
     other host service in ``services`` received."""
     context = f"untiered network policy restore {restore.name}"
-    try:
-        with OpenvmmProcess(command, log_path) as process:
-            process.wait_for_line(UNTIERED_NETWORK_LISTENING_MARKER, timeout)
-            exchanges = _untiered_network_exchanges(
-                restore, host_port=host_port, guest_port=guest_port, timeout=timeout
-            )
-            process.send_line(f"{UNTIERED_NETWORK_CHECKED.decode()} {exchanges}")
-            result = process.wait(timeout)
-    except Exception as error:
-        failures = [
+
+    def failure() -> str:
+        lines = [
             line.decode("utf-8", "replace")
             for line in _output_lines(
                 log_path.read_bytes() if log_path.is_file() else b""
             )
             if line.startswith(UNTIERED_NETWORK_FAILURE_MARKER)
         ]
+        return f": {lines[0]}" if lines else ""
+
+    try:
+        with OpenvmmProcess(command, log_path) as process:
+            process.wait_for_line(UNTIERED_NETWORK_LISTENING_MARKER, timeout)
+            listening = time.monotonic()
+            _untiered_network_exchanges(
+                restore, host_port=host_port, guest_port=guest_port, timeout=timeout
+            )
+            if not restore.exchanges:
+                # A server without a client holds its port until the guest
+                # reports that it received no line.
+                checked = time.monotonic()
+                process.wait_for_line(UNTIERED_NETWORK_INBOUND_PREFIX + b"0", timeout)
+                _check_untiered_network_hold(
+                    guest_port,
+                    listening=listening,
+                    checked=checked,
+                    held=time.monotonic(),
+                )
+            result = process.wait(timeout)
+    except Exception as error:
+        cause = next(
+            (line for line in str(error).splitlines() if line.strip()),
+            type(error).__name__,
+        )
         raise RuntimeError(
-            f"{context} failed{f': {failures[0]}' if failures else ''}; see {log_path}"
+            f"{context} failed{failure()} ({cause}); see {log_path}"
         ) from error
     if result.returncode != 0:
-        raise RuntimeError(f"{context} exited with {result.returncode}")
+        raise RuntimeError(
+            f"{context} exited with {result.returncode}{failure()}; see {log_path}"
+        )
     _check_untiered_network_report(
         restore, _untiered_network_report(result.output, context), context
     )
-    for marker in (
-        UNTIERED_NETWORK_INBOUND_PREFIX + str(restore.exchanges).encode(),
-        RESTORE_MARKER,
-    ):
-        if not contains_output_line(result.output, marker):
-            raise RuntimeError(f"{context} did not report {marker.decode()!r}")
-    # A restore without network settings to apply finishes quietly, as a plain
-    # restore without a tier does.
-    if (
-        contains_output_line(result.output, UNTIERED_POST_RESTORE_MARKER)
-        != restore.network_settings
-    ):
-        raise RuntimeError(
-            f"{context}: the guest's repair "
-            f"{'did not report' if restore.network_settings else 'reported'} "
-            f"{UNTIERED_POST_RESTORE_MARKER.decode()!r}"
-        )
+    inbound = UNTIERED_NETWORK_INBOUND_PREFIX + str(restore.exchanges).encode()
+    if not contains_output_line(result.output, inbound):
+        raise RuntimeError(f"{context} did not report {inbound.decode()!r}")
     requests = tuple(service.take_requests() for service in services)
     expected = (int(restore.allowed), int(restore.other))
     if requests != expected:
@@ -6944,26 +9659,169 @@ def _run_untiered_network_restore(
         )
 
 
+def _untiered_network_cli(
+    arguments: Sequence[str], *, timeout: float
+) -> subprocess.CompletedProcess[bytes]:
+    """Run `nvx ARGUMENTS` on the artifacts of this checkout, within twice
+    ``timeout`` and half a minute, and return its status and output."""
+    return subprocess.run(
+        nvx_cli.command_line(arguments),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        timeout=2 * timeout + 30,
+        check=False,
+    )
+
+
+def _check_untiered_network_cli(
+    arguments: Sequence[str], *, timeout: float, log_path: Path, context: str
+) -> None:
+    """Run `nvx ARGUMENTS` as _untiered_network_cli does, keep its output
+    at ``log_path``, and fail unless it succeeds."""
+    result = _untiered_network_cli(arguments, timeout=timeout)
+    log_path.write_bytes(result.stdout + result.stderr)
+    if result.returncode != 0:
+        reported = nvx_cli.reported_error(result.stderr)
+        error = (
+            "" if reported is None else f": error[{reported.code}]: {reported.message}"
+        )
+        raise RuntimeError(
+            f"{context} exited with {result.returncode}{error}; see {log_path}"
+        )
+
+
+def _untiered_network_sandbox_options(
+    *, backend: str, store: Path, state: Path, layer: str, timeout: float
+) -> tuple[str, ...]:
+    """Return the options with which a restore of the NIC template of
+    ``store`` provisions its sandbox at ``state``: the distro layer ``layer``
+    over a RAM upper, with ``timeout`` seconds for each wait."""
+    return (
+        "--store-dir",
+        os.fspath(store),
+        "--state-dir",
+        os.fspath(state),
+        "--hypervisor",
+        backend,
+        "--layer",
+        layer,
+        "--upper",
+        "ram",
+        "--timeout",
+        str(timeout),
+    )
+
+
+def _untiered_network_restore_command(
+    restore: UntieredNetworkRestore, *, script: str, sandbox: Sequence[str]
+) -> list[str]:
+    """Return the command that restores the NIC template with ``restore``'s
+    policy into a sandbox of the options ``sandbox``, and runs ``script`` with
+    the number of the host's exchanges as its workload: `nvx run
+    --restore-snapshot` for a one-off, and `nvx snapshot restore`
+    otherwise. A restore sends its workload as an exec request, so the script
+    is one argument, whitespace and all."""
+    command = (
+        ("run", "--restore-snapshot") if restore.one_off else ("snapshot", "restore")
+    )
+    return nvx_cli.command_line(
+        (
+            *command,
+            UNTIERED_NETWORK_SNAPSHOT,
+            *sandbox,
+            "--network-profile",
+            "portable",
+            *restore.policy,
+            "--entrypoint",
+            "/bin/sh",
+            "--arg=-c",
+            f"--arg={script}",
+            "--arg=untiered-network-policy",
+            f"--arg={restore.exchanges}",
+        )
+    )
+
+
+def _clean_up_untiered_network_policy(
+    root: Path, timeout: float, output_dir: Path
+) -> list[Exception]:
+    """Stop each sandbox that a failed run left in ``root``, end each OpenVMM
+    process that names ``root``, keep each sandbox's VM log in
+    ``output_dir``, and then deprovision the sandboxes, as the sandbox
+    lifecycle acceptance cleans up; return the failures."""
+    errors: list[Exception] = []
+    states = sorted(
+        path for path in root.iterdir() if path.is_dir() and path.name != "store"
+    )
+
+    def sandbox(operation: str, state: Path) -> subprocess.CompletedProcess[bytes]:
+        return _untiered_network_cli(
+            (
+                "sandbox",
+                operation,
+                "--state-dir",
+                os.fspath(state),
+                "--timeout",
+                str(timeout),
+            ),
+            timeout=timeout,
+        )
+
+    for state in states:
+        try:
+            sandbox("stop", state)
+        except Exception as error:
+            errors.append(error)
+    # Every OpenVMM process whose arguments name the fixture is the scenario's,
+    # even one that a stop could not end.
+    try:
+        for pid in openvmm_processes(root.name):
+            with suppress(OSError):
+                terminate_process(pid)
+        deadline = time.monotonic() + timeout
+        while strays := openvmm_processes(root.name):
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"OpenVMM processes {list(strays)} survived")
+            time.sleep(0.05)
+    except Exception as error:
+        errors.append(error)
+    for state in states:
+        try:
+            log = state / LOG
+            if log.is_file():
+                shutil.copyfile(
+                    log,
+                    output_dir / f"untiered-network-policy-{state.name}-openvmm.log",
+                )
+            # A deprovision ends an unfinished start, clears the runtime record
+            # of an OpenVMM that exited, and removes the sandbox.
+            result = sandbox("deprovision", state)
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"cannot deprovision {state}: {bounded_text(result.stderr).strip()}"
+                )
+        except Exception as error:
+            errors.append(error)
+    return errors
+
+
 def run_untiered_network_policy(
-    executable: Path,
-    kernel: Path,
-    initrd: Path,
-    backend: str,
-    *,
-    memory_mib: int,
-    timeout: float,
-    output_dir: Path,
+    backend: str, *, timeout: float, output_dir: Path
 ) -> None:
     """Restore one NIC template without a tier with four network policies.
 
-    The template is a snapshot without sandbox blocks, as the non-sandbox
-    mode captures one, whose NIC was captured with a complete deny-all
-    policy, so its guest learned no DNS server and announces no listeners.
-    Each restore installs another policy with ``--restore-network-policy``:
-    the template's deny-all; egress rules that admit DNS over IPv4 and one
-    host service; explicit host loopback with a forward, under egress rules
-    that admit DNS over IPv6 alone; and private-network ingress with allowed
-    egress. Each restore's guest must name the DNS server of its policy in its
+    The template is a named snapshot that `nvx snapshot capture --net`
+    captures, of a blockless VM whose NIC has the complete deny-all policy,
+    so its guest learned no DNS server and announces no listeners. Each
+    restore installs another policy, the network options of a sandbox of the
+    Ubuntu layer over a RAM upper, at the NIC's captured address, and runs the
+    scenario's checks as its workload: the template's deny-all and
+    private-network ingress with allowed egress through `nvx snapshot
+    restore`, whose sandboxes the scenario then stops and deprovisions, and
+    egress rules that admit DNS over IPv4 and one host service, and explicit
+    host loopback with a forward, under egress rules that admit DNS over IPv6
+    alone, through `nvx run --restore-snapshot`, which removes its
+    sandbox. Each restored guest must name the DNS server of its policy in its
     resolver, and no gateway without one, run the announcer of its listeners
     exactly when its policy publishes them, and reach exactly the host
     services that its policy admits, which must receive no other request. The
@@ -6971,11 +9829,52 @@ def run_untiered_network_policy(
     port that the policy publishes: on host loopback alone, which no other
     host address reaches, or to the host's private networks, through a host
     address other than loopback. It must find the server on no host loopback
-    port without a publication. OpenVMM must refuse, before the guest runs, a
-    restore that keeps the template's policy but passes another, and one that
-    passes private-network ingress without the option. No restore may change
-    the template.
+    port without a publication, while the guest holds the server's port, as
+    far as the host can tell. Before it provisions anything, the CLI must
+    refuse a restore of the template without `--network-profile`, and one
+    that names the NIC's address with `--net`. No restore may change the
+    template, or leave its sandbox or an OpenVMM process behind; a failed run
+    keeps the VM log of each sandbox that it leaves in ``output_dir``.
     """
+    artifacts = load_workload_artifacts()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    root = Path(tempfile.mkdtemp(prefix="nvx-untiered-network-"))
+    try:
+        _run_untiered_network_policy(
+            backend,
+            layer=f"distro,{artifacts.distro},{artifacts.layer_uuid}",
+            root=root,
+            timeout=timeout,
+            output_dir=output_dir,
+        )
+    except BaseException as error:
+        errors = _clean_up_untiered_network_policy(root, timeout, output_dir)
+        if any(path.name != "store" for path in root.iterdir()):
+            errors.append(RuntimeError(f"fixture preserved for recovery: {root}"))
+        else:
+            shutil.rmtree(root, ignore_errors=True)
+        if errors and isinstance(error, Exception):
+            raise RuntimeError(f"{error}; cleanup: {format_errors(errors)}") from error
+        raise
+    shutil.rmtree(root)
+
+
+def _run_untiered_network_policy(
+    backend: str, *, layer: str, root: Path, timeout: float, output_dir: Path
+) -> None:
+    """Run the untiered-network-policy scenario in ``root``, whose sandboxes
+    run the distro layer ``layer``, as run_untiered_network_policy says."""
+    store = root / "store"
+
+    def sandbox(state: str) -> tuple[str, ...]:
+        return _untiered_network_sandbox_options(
+            backend=backend,
+            store=store,
+            state=root / state,
+            layer=layer,
+            timeout=timeout,
+        )
+
     with ExitStack() as stack:
         services = (
             _HostLoopbackService("allowed", timeout),
@@ -6991,46 +9890,34 @@ def run_untiered_network_policy(
         restores = untiered_network_restores(
             allowed_port=allowed.port, host_port=host_port, guest_port=guest_port
         )
-        root = Path(
-            stack.enter_context(
-                tempfile.TemporaryDirectory(prefix="nvx-untiered-network-policy-")
-            )
-        )
-        template = root / "template"
-        capture_snapshot(
-            [
-                *workload_boot_command(
-                    executable,
-                    backend,
-                    kernel,
-                    initrd,
-                    memory_mib,
-                    "",
-                    network=UNTIERED_NETWORK_CIDR,
-                ),
-                *PLATFORM_NETWORK_TEMPLATE_POLICY,
-                "--snapshot-destination",
-                str(template),
-            ],
-            template,
+        script = untiered_network_policy_script(
+            allowed_port=allowed.port,
+            other_port=other.port,
+            guest_port=guest_port,
             timeout=timeout,
-            processors=1,
-            post_restore_script=untiered_network_policy_script(
-                allowed_port=allowed.port,
-                other_port=other.port,
-                guest_port=guest_port,
+        )
+        _check_untiered_network_cli(
+            (
+                "snapshot",
+                "capture",
+                UNTIERED_NETWORK_SNAPSHOT,
+                "--store-dir",
+                os.fspath(store),
+                "--hypervisor",
+                backend,
+                "--net",
+                UNTIERED_NETWORK_CIDR,
+                "--timeout",
+                str(math.ceil(timeout)),
             ),
+            timeout=timeout,
             log_path=output_dir / "untiered-network-policy-capture.log",
+            context="the capture of the NIC template",
+        )
+        template = (
+            store / "snapshots" / UNTIERED_NETWORK_SNAPSHOT.encode().hex() / "openvmm"
         )
         fingerprint = _snapshot_fingerprint(template)
-
-        def restore_command(*arguments: str) -> list[str]:
-            return [
-                *snapshot_restore_command(
-                    executable, backend, template, network_profile="portable"
-                ),
-                *arguments,
-            ]
 
         def check_template(context: str) -> None:
             if _snapshot_fingerprint(template) != fingerprint:
@@ -7038,14 +9925,22 @@ def run_untiered_network_policy(
             errors = [error for service in services for error in service.errors]
             if errors:
                 raise RuntimeError(f"a host service failed by {context}") from errors[0]
+            processes = openvmm_processes(root.name)
+            if processes:
+                raise RuntimeError(
+                    f"OpenVMM processes {list(processes)} outlived {context}"
+                )
 
         check_template("the capture")
         # The template's guest probed nothing before its capture.
         if any(service.take_requests() for service in services):
             raise RuntimeError("the NIC template's capture reached a host service")
         for restore in restores:
+            state = root / restore.name
             _run_untiered_network_restore(
-                restore_command("--restore-network-policy", *restore.policy),
+                _untiered_network_restore_command(
+                    restore, script=script, sandbox=sandbox(restore.name)
+                ),
                 restore,
                 services=services,
                 host_port=host_port,
@@ -7053,22 +9948,55 @@ def run_untiered_network_policy(
                 timeout=timeout,
                 log_path=output_dir / f"untiered-network-policy-{restore.name}.log",
             )
+            # The sandbox of `snapshot restore` runs on once its workload has
+            # exited, until the scenario stops it.
+            if not restore.one_off:
+                for operation in ("stop", "deprovision"):
+                    _check_untiered_network_cli(
+                        (
+                            "sandbox",
+                            operation,
+                            "--state-dir",
+                            os.fspath(state),
+                            "--timeout",
+                            str(timeout),
+                        ),
+                        timeout=timeout,
+                        log_path=output_dir
+                        / f"untiered-network-policy-{restore.name}-{operation}.log",
+                        context=f"sandbox {operation} after restore {restore.name}",
+                    )
+            if state.exists():
+                raise RuntimeError(f"restore {restore.name} left its sandbox {state}")
             check_template(f"restore {restore.name}")
 
-        rejected_commands = {
-            "kept-policy": restore_command("--network-egress", "allow"),
-            "ingress": restore_command(
-                *PLATFORM_NETWORK_TEMPLATE_POLICY, "--network-ingress", "allow"
-            ),
-        }
-        for name, reason in UNTIERED_NETWORK_REJECTED:
-            _expect_process_failure(
-                rejected_commands[name],
-                output_dir / f"untiered-network-policy-rejected-{name}.log",
-                timeout,
-                reason,
-                forbidden_markers=UNTIERED_NETWORK_GUEST_MARKERS,
+        for name, command, options, message in UNTIERED_NETWORK_REJECTED:
+            log_path = output_dir / f"untiered-network-policy-rejected-{name}.log"
+            result = _untiered_network_cli(
+                (
+                    *command,
+                    UNTIERED_NETWORK_SNAPSHOT,
+                    *sandbox(name),
+                    *options,
+                    "--entrypoint",
+                    "/bin/true",
+                ),
+                timeout=timeout,
             )
+            log_path.write_bytes(result.stdout + result.stderr)
+            reported = nvx_cli.reported_error(result.stderr)
+            if (
+                result.returncode != 1
+                or reported is None
+                or reported.code != "unsupported"
+                or message not in reported.message
+            ):
+                raise RuntimeError(
+                    f"the CLI did not refuse restore {name} with {message!r}: "
+                    f"status {result.returncode}; see {log_path}"
+                )
+            if (root / name).exists():
+                raise RuntimeError(f"the refused restore {name} provisioned a sandbox")
         check_template("a refused restore")
         if any(service.take_requests() for service in services):
             raise RuntimeError("a refused restore reached a host service")
@@ -7374,11 +10302,17 @@ def run_restore_downtime(
     timeout: float,
     output_dir: Path,
 ) -> None:
-    """Restore snapshots after a downtime longer than the RCU stall timeout.
+    """Restore snapshots after a downtime longer than the RCU stall timeout,
+    and again after a simulated year.
 
     Every snapshot is captured first, so one shared downtime window covers
     them all. The restored guest must finish its time ABI restore, report no
-    RCU stall, and show that monotonic time advanced by the downtime.
+    RCU stall, and show that monotonic time advanced by the downtime. Each
+    snapshot is then restored once more with OpenVMM's downtime-add-s hook,
+    whose downtime ends just below the time ABI's 365-day bound, as
+    :func:`check_simulated_year` checks, and the first once with the bound
+    plus one second, which OpenVMM must refuse with E_DOWNTIME_EXCESSIVE
+    before the guest runs.
     """
     cases = [
         (processors, expedited)
@@ -7390,9 +10324,13 @@ def run_restore_downtime(
         SETTLE_SECONDS=str(RESTORE_DOWNTIME_SETTLE_SECONDS),
         MIN_UPTIME_SECONDS=str(int(RESTORE_DOWNTIME_SECONDS)),
     )
+    year_preparation = _read_script("restore-year-capture.sh")
+    year_report = _render_script(
+        "restore-year.sh.in", SETTLE_SECONDS=str(RESTORE_DOWNTIME_SETTLE_SECONDS)
+    )
     environment = {"OPENVMM_LOG": TIME_ABI_RESTORE_LOG_FILTER}
     with tempfile.TemporaryDirectory(prefix="nvx-restore-downtime-") as temporary:
-        snapshots: list[tuple[str, int, Path]] = []
+        snapshots: list[tuple[str, int, bool, Path, float]] = []
         for processors, expedited in cases:
             name = f"{processors}-vcpu" + ("-expedited" if expedited else "")
             cmdline = "quiet loglevel=0" + (
@@ -7408,23 +10346,34 @@ def run_restore_downtime(
                 cmdline,
                 processors=processors,
             )
+            # The real downtime of a restore is at most the time since this.
+            started = time.monotonic()
             # The restored guest keeps running after the restore marker so the
             # harness can stage its downtime check; the post-restore status
             # query waits for the restore to finish first.
             capture_snapshot(
-                [*boot_command, "--snapshot-destination", str(snapshot_path)],
+                [
+                    *boot_command,
+                    *time_host_correction_hook(RESTORE_YEAR_HOST_PPM),
+                    "--snapshot-destination",
+                    str(snapshot_path),
+                ],
                 snapshot_path,
                 timeout=timeout,
                 processors=processors,
                 teardown_mode="host-terminate",
+                pre_capture_script=year_preparation,
+                pre_capture_seconds=RESTORE_YEAR_PREPARATION_SECONDS,
                 post_restore_script=post_restore_checks(),
                 log_path=output_dir / f"restore-downtime-{name}-capture.log",
             )
-            snapshots.append((name, processors, snapshot_path))
+            snapshots.append((name, processors, expedited, snapshot_path, started))
         restore_after = time.monotonic() + RESTORE_DOWNTIME_SECONDS
-        for name, processors, snapshot_path in snapshots:
+        ready: dict[str, float] = {}
+        for name, processors, _, snapshot_path, _ in snapshots:
             time.sleep(max(0.0, restore_after - time.monotonic()))
             context = f"{name} restore after a {RESTORE_DOWNTIME_SECONDS:g} s downtime"
+            launched = time.monotonic()
             with OpenvmmProcess(
                 snapshot_restore_command(
                     executable,
@@ -7436,6 +10385,7 @@ def run_restore_downtime(
                 environment=environment,
             ) as process:
                 process.wait_for_line(RESTORE_MARKER, timeout)
+                ready[name] = time.monotonic() - launched
                 process.wait_for_time_abi("restore", TIME_ABI_RESTORE_FINISH_SECONDS)
                 _stage_script(
                     process, RESTORE_DOWNTIME_PATH, "NVX_RESTORE_DOWNTIME", check
@@ -7453,6 +10403,287 @@ def run_restore_downtime(
                 )
             except TimeAbiFailure as error:
                 raise RuntimeError(f"{context}: {error}") from error
+        # The expedited cases simulate a reboot, so that the downtime comes
+        # from UTC, at both processor counts.
+        for name, processors, expedited, snapshot_path, started in snapshots:
+            _restore_simulated_year(
+                executable,
+                backend,
+                snapshot_path,
+                name=name,
+                processors=processors,
+                utc=expedited,
+                started=started,
+                baseline_ready=ready[name],
+                report=year_report,
+                timeout=timeout,
+                output_dir=output_dir,
+            )
+        name, processors, _, snapshot_path, _ = snapshots[0]
+        _expect_process_failure(
+            [
+                *snapshot_restore_command(
+                    executable, backend, snapshot_path, processors=processors
+                ),
+                "--x-time-abi-test-hook",
+                f"downtime-add-s={MAX_DOWNTIME_SECONDS + 1}",
+            ],
+            output_dir / f"restore-downtime-{name}-excessive.log",
+            timeout,
+            b"fatal error: [E_DOWNTIME_EXCESSIVE]",
+            forbidden_markers=(RESTORE_MARKER,),
+        )
+
+
+def _restore_simulated_year(
+    executable: Path,
+    backend: str,
+    snapshot_path: Path,
+    *,
+    name: str,
+    processors: int,
+    utc: bool,
+    started: float,
+    baseline_ready: float,
+    report: str,
+    timeout: float,
+    output_dir: Path,
+) -> None:
+    """Restore ``snapshot_path``, whose capture started at ``started``, after a
+    simulated downtime just below the time ABI's bound, from UTC with ``utc``
+    and otherwise from the same boot's monotonic clock, and check the guest's
+    report as :func:`check_simulated_year` does, and that the restore printed
+    its marker at most RESTORE_YEAR_READY_ALLOWANCE_SECONDS later than its
+    restore after the real downtime did, ``baseline_ready`` seconds after it
+    started."""
+    simulated = (
+        MAX_DOWNTIME_SECONDS
+        - math.ceil(time.monotonic() - started)
+        - RESTORE_YEAR_MARGIN_SECONDS
+    )
+    source = "utc" if utc else "monotonic"
+    context = f"{name} restore after a simulated {simulated} s downtime from {source}"
+    command = [
+        *snapshot_restore_command(
+            executable, backend, snapshot_path, processors=processors
+        ),
+        "--x-time-abi-test-hook",
+        f"downtime-add-s={simulated}",
+    ]
+    if utc:
+        command.extend(("--x-time-abi-test-hook", "boot-id-mismatch"))
+    launched = time.monotonic()
+    with OpenvmmProcess(
+        command,
+        output_dir / f"restore-downtime-{name}-year.log",
+        environment={"OPENVMM_LOG": TIME_ABI_RESTORE_LOG_FILTER},
+    ) as process:
+        process.wait_for_line(RESTORE_MARKER, timeout)
+        ready = time.monotonic() - launched
+        process.wait_for_time_abi("restore", TIME_ABI_RESTORE_FINISH_SECONDS)
+        _stage_script(process, RESTORE_YEAR_PATH, "NVX_RESTORE_YEAR", report)
+        process.wait_for_line(RESTORE_YEAR_COMPLETION_MARKER, timeout)
+        host_utc_ns = time.time_ns()
+        result = process.wait(timeout)
+    if result.returncode != 0:
+        error = process.time_abi.exit_error(result.returncode)
+        raise RuntimeError(f"{context}: {error}")
+    _check_restore_warp(result.output, processors=processors, context=context)
+    try:
+        process.time_abi.require_status(context)
+        process.time_abi.require_restore(
+            context, online_cpus=processors, generation=RESTORED_GENERATION
+        )
+        summary = check_simulated_year(
+            simulated_year_report(result.output),
+            simulated_seconds=simulated,
+            source=source,
+            host_utc_ns=host_utc_ns,
+        )
+    except (TimeAbiFailure, RuntimeError) as error:
+        raise RuntimeError(f"{context}: {error}") from error
+    print(
+        f"{context}: {summary}; ready {ready:.1f} s after its start, "
+        f"{baseline_ready:.1f} s after a {RESTORE_DOWNTIME_SECONDS:g} s downtime",
+        flush=True,
+    )
+    if ready > baseline_ready + RESTORE_YEAR_READY_ALLOWANCE_SECONDS:
+        raise RuntimeError(
+            f"{context}: the restore printed its marker {ready:.1f} s after its "
+            f"start, {ready - baseline_ready:.1f} s later than after a "
+            f"{RESTORE_DOWNTIME_SECONDS:g} s downtime"
+        )
+
+
+def simulated_year_report(output: bytes) -> dict[str, str]:
+    """Return the fields of the simulated one-year restore's report line."""
+    for line in _output_lines(output):
+        text = line.decode("utf-8", "replace")
+        if text.startswith(RESTORE_YEAR_REPORT_PREFIX):
+            try:
+                return parse_fields(text.removeprefix(RESTORE_YEAR_REPORT_PREFIX))
+            except ValueError as error:
+                raise RuntimeError(
+                    f"the simulated one-year restore's report is malformed: {error}"
+                ) from error
+    raise RuntimeError("the guest printed no simulated one-year restore report")
+
+
+def _clock_ns(value: str) -> int:
+    """Return a clock reading of whole and fractional seconds in nanoseconds."""
+    seconds, _, fraction = value.partition(".")
+    if not seconds.isdecimal() or not fraction.isdecimal() or len(fraction) > 9:
+        raise ValueError(f"malformed clock reading {value!r}")
+    return int(seconds) * 1_000_000_000 + int(fraction.ljust(9, "0"))
+
+
+def check_simulated_year(
+    report: dict[str, str],
+    *,
+    simulated_seconds: int,
+    source: str,
+    host_utc_ns: int,
+) -> str:
+    """Check the report of a restore after a simulated year (doc/ci.md), and
+    return a summary of its downtime, clocks, timer, and frozen workload.
+
+    The guest must report no RCU stall and no kernel warning since the
+    capture; a downtime from ``source`` of at least the ``simulated_seconds``
+    that the hook added and at most the time ABI's bound; clocks that
+    advanced by the simulated downtime more than its realtime clock, which
+    stands on host UTC, ``host_utc_ns`` once the report arrived: its raw
+    monotonic clock by the TSC's advance at the declared rate, as the kernel
+    counts it to the kHz, and its monotonic and boot-time clocks by the
+    downtime itself, whatever frequency correction the guest held before the
+    capture, since it held the declared rate through the capture; the
+    one-hour timer that it armed before the capture fired within
+    RESTORE_YEAR_TIMER_DELAY_SECONDS of the restore's clock step, before or
+    after it; a frozen workload that gained no CPU time or cgroup usage while
+    it stayed frozen across the restore, and about a second's when it ran for
+    one; and a requester that the kernel did not charge the downtime either.
+    """
+    second = 1_000_000_000
+    simulated = simulated_seconds * second
+    problems: list[str] = []
+    summary: list[str] = []
+    try:
+        if report["stalls"] != "0":
+            problems.append(f"rcu_stall_count is {report['stalls']}")
+        if report["kernel_warnings"] != "0":
+            problems.append(
+                f"the kernel logged {report['kernel_warnings']} warnings since "
+                "the capture"
+            )
+        if report["downtime_source"] != source:
+            problems.append(
+                f"the downtime came from {report['downtime_source']}, not {source}"
+            )
+        downtime = int(report["downtime_ns"])
+        if not simulated <= downtime <= MAX_DOWNTIME_SECONDS * second:
+            problems.append(
+                f"the downtime is {downtime} ns, not from the simulated "
+                f"{simulated} ns to the {MAX_DOWNTIME_SECONDS} s bound"
+            )
+        summary.append(f"downtime {downtime} ns")
+        clocks = ("realtime", "monotonic", "monotonic_raw", "boottime")
+        before = {clock: _clock_ns(report[f"{clock}_before"]) for clock in clocks}
+        after = {clock: _clock_ns(report[f"{clock}_after"]) for clock in clocks}
+        real = after["realtime"] - before["realtime"]
+        # The restore advanced the TSC by the downtime at the declared rate,
+        # which the kernel counts to the kHz in its raw clock. The guest held
+        # its frequency correction at that rate across the capture, so the
+        # kernel counts the advance in its monotonic and boot-time clocks at
+        # it too: they advance by the downtime.
+        tsc_hz = int(report["tsc_hz"])
+        kernel_hz = tsc_hz // 1000 * 1000
+        frequency_ppb = int(report["frequency_ppb"])
+        raw = simulated * tsc_hz // kernel_hz
+        allowances = {
+            "monotonic_raw": RESTORE_YEAR_CLOCK_TOLERANCE_SECONDS * second
+            + simulated * RESTORE_YEAR_MULTIPLIER_PPB // second,
+            "monotonic": RESTORE_YEAR_CLOCK_TOLERANCE_SECONDS * second
+            + simulated * RESTORE_YEAR_MONOTONIC_PPB // second,
+        }
+        allowances["boottime"] = allowances["monotonic"]
+        gains: list[str] = []
+        for clock, expected in (
+            ("monotonic_raw", raw),
+            ("monotonic", simulated),
+            ("boottime", simulated),
+        ):
+            gained = after[clock] - before[clock] - real
+            gains.append(f"{clock} {gained - simulated:+d} ns")
+            if abs(gained - expected) > allowances[clock]:
+                problems.append(
+                    f"{clock} time advanced {gained} ns more than realtime, not "
+                    f"the {expected} ns that the simulated downtime gives it"
+                )
+        summary.append(
+            "beyond the simulated downtime, "
+            + ", ".join(gains)
+            + f" at {tsc_hz} Hz, after {frequency_ppb} ppb before the capture"
+        )
+        lag = host_utc_ns - after["realtime"]
+        if abs(lag) > RESTORE_YEAR_REALTIME_TOLERANCE_SECONDS * second:
+            problems.append(f"realtime stands {lag} ns behind host UTC")
+        if report["timer_s"] == "none":
+            problems.append("the timer armed before the capture never fired")
+        else:
+            fired = _clock_ns(report["timer_s"])
+            stepped = after["boottime"] - (
+                after["realtime"] - int(report["step_realtime_ns"])
+            )
+            delay = fired - stepped
+            summary.append(f"timer {delay:+d} ns after the step")
+            if abs(delay) > RESTORE_YEAR_TIMER_DELAY_SECONDS * second:
+                when = "after" if delay > 0 else "before"
+                problems.append(
+                    f"the timer fired {abs(delay)} ns {when} the restore's step"
+                )
+        frozen_ticks = int(report["ticks_frozen"]) - int(report["ticks_before"])
+        frozen_usage = int(report["usage_frozen"]) - int(report["usage_before"])
+        if (
+            frozen_ticks > RESTORE_YEAR_FROZEN_TICKS
+            or frozen_usage > RESTORE_YEAR_FROZEN_USAGE_USEC
+        ):
+            problems.append(
+                f"the frozen workload gained {frozen_ticks} ticks of CPU time and "
+                f"{frozen_usage} us of cgroup usage across the restore"
+            )
+        ran_ticks = int(report["ticks_thawed"]) - int(report["ticks_frozen"])
+        ran_usage = int(report["usage_thawed"]) - int(report["usage_frozen"])
+        if not (
+            RESTORE_YEAR_THAWED_MIN_TICKS <= ran_ticks <= RESTORE_YEAR_THAWED_MAX_TICKS
+            and RESTORE_YEAR_THAWED_MIN_USAGE_USEC
+            <= ran_usage
+            <= RESTORE_YEAR_THAWED_MAX_USAGE_USEC
+        ):
+            problems.append(
+                f"the thawed workload gained {ran_ticks} ticks of CPU time and "
+                f"{ran_usage} us of cgroup usage in a second"
+            )
+        summary.append(
+            f"frozen workload +{frozen_ticks} ticks and +{frozen_usage} us, then "
+            f"+{ran_ticks} ticks and +{ran_usage} us in a second"
+        )
+        # The guest kernel charges a running task at most a second of one
+        # runtime update, so the requester, which ran at the capture, is not
+        # charged the downtime either.
+        reaped = int(report["reaped_ticks"])
+        summary.append(
+            f"the console shell's reaped children, among them the capture's "
+            f"requester, {reaped} ticks"
+        )
+        if reaped > RESTORE_YEAR_REAPED_MAX_TICKS:
+            problems.append(
+                f"the console shell's reaped children, among them the capture's "
+                f"requester, used {reaped} ticks of CPU time"
+            )
+    except (KeyError, ValueError) as error:
+        problems.append(f"the report is malformed: {error}")
+    if problems:
+        raise RuntimeError("simulated one-year restore failed: " + "; ".join(problems))
+    return "; ".join(summary)
 
 
 def run_restore_memory(
@@ -7550,7 +10781,12 @@ def canceled_capture_checks() -> str:
     )
 
 
-def check_canceled_capture(output: bytes, command: Sequence[str]) -> None:
+def check_canceled_capture(
+    output: bytes,
+    command: Sequence[str],
+    *,
+    context: str = "after the released snapshot request",
+) -> None:
     """Check that a released snapshot request left the source as it was.
 
     The snapshot agent saves and overrides the stall detectors' settings
@@ -7559,7 +10795,6 @@ def check_canceled_capture(output: bytes, command: Sequence[str]) -> None:
     source then reports a passing status at generation 0 with no restore, and
     RCU stall detection is no longer suppressed.
     """
-    context = "after the released snapshot request"
     monitor = TimeAbiMonitor(command)
     try:
         monitor.feed(output)
@@ -7585,7 +10820,42 @@ def check_canceled_capture(output: bytes, command: Sequence[str]) -> None:
         )
 
 
-def run_snapshot_core(
+SNAPSHOT_ROLLBACK_STATUS_PREFIX = b"NVX-SNAPSHOT-ROLLBACK-STATUS-"
+SNAPSHOT_ROLLBACK_CONTINUED_MARKER = b"NVX-SNAPSHOT-ROLLBACK-CONTINUED"
+SNAPSHOT_ROLLBACK_RESTORED_STATUS_PREFIX = b"NVX-SNAPSHOT-ROLLBACK-RESTORED-STATUS-"
+SNAPSHOT_ROLLBACK_RESTORED_MARKER = b"NVX-SNAPSHOT-ROLLBACK-RESTORED"
+CAPTURE_PROFILE_PHASE = re.compile(
+    rb"OPENVMM_SNAPSHOT_PROFILE_V1 operation=capture phase=([a-z_]+) "
+)
+
+
+def snapshot_request_line(status_prefix: bytes, done_marker: bytes) -> str:
+    """Return a console line that requests a snapshot, then prints
+    ``status_prefix`` with the request's exit status and, on a line of its
+    own, ``done_marker``.
+
+    A quote pair splits each marker, so the console's echo of the line, which
+    the tty may wrap, never contains it.
+    """
+    status = status_prefix.decode()
+    done = done_marker.decode()
+    return (
+        f'nvx-snapshot; echo "{status[:4]}""{status[4:]}$?"; '
+        f'echo "{done[:4]}""{done[4:]}"'
+    )
+
+
+def capture_profile_phases(output: bytes) -> list[str]:
+    """Return the phases of the capture profile records in ``output``, in the
+    order in which OpenVMM wrote them.
+
+    OpenVMM writes a record and its newline separately, so console output can
+    share its line; the records are found wherever they are.
+    """
+    return [match.group(1).decode() for match in CAPTURE_PROFILE_PHASE.finditer(output)]
+
+
+def run_snapshot_rollback(
     executable: Path,
     kernel: Path,
     initrd: Path,
@@ -7595,39 +10865,22 @@ def run_snapshot_core(
     timeout: float,
     output_dir: Path,
 ) -> None:
-    no_destination_command = workload_boot_command(
-        executable,
-        backend,
-        kernel,
-        initrd,
-        memory_mib,
-        "quiet loglevel=0",
-    )
-    no_destination_marker = b"NVX-SNAPSHOT-NO-DESTINATION-OK"
-    with OpenvmmProcess(
-        no_destination_command,
-        output_dir / "snapshot-core-no-destination.log",
-    ) as process:
-        process.wait_for(BOOT_MARKER, timeout)
-        process.send_line("nvx-snapshot; echo NVX-SNAPSHOT-NO-DESTINATION-OK")
-        process.wait_for_line(no_destination_marker, timeout)
-        checks_start = len(process.output)
-        process.send_bytes(canceled_capture_checks().encode())
-        process.wait_for_line(
-            CANCELED_CAPTURE_DONE_MARKER, max(timeout, STATUS_TIMEOUT_SECONDS)
-        )
-        check_canceled_capture(process.output[checks_start:], no_destination_command)
-        process.send_line("nvx-exit 0")
-        result = process.wait(timeout)
-    if result.returncode != 0:
-        raise RuntimeError(f"no-destination OpenVMM exited with {result.returncode}")
-    if _output_lines(result.output).count(no_destination_marker) != 1:
-        raise RuntimeError(
-            "snapshot request without a destination did not continue once"
-        )
+    """Fail a capture after a complete quiesce, and check that the source
+    resumes and can capture again.
 
-    with tempfile.TemporaryDirectory(prefix="nvx-snapshot-core-") as temporary:
-        snapshot_path = Path(temporary) / "snapshot"
+    The snapshot destination's parent disappears after boot, so the capture
+    quiesces and saves the VM, and then fails to publish, which rolls it back:
+    the guest's request returns in the source, as one that OpenVMM releases
+    for want of a destination does, and the capture's profile records show the
+    quiesce and the save, but no publication. Once the parent is back, a
+    second request of the same source publishes a snapshot, whose restore
+    continues past that request.
+    """
+    with tempfile.TemporaryDirectory(prefix="nvx-snapshot-rollback-") as temporary:
+        root = Path(temporary)
+        parent = root / "parent"
+        snapshot_path = parent / "snapshot"
+        parent.mkdir()
         capture_command = [
             *workload_boot_command(
                 executable,
@@ -7640,135 +10893,157 @@ def run_snapshot_core(
             "--snapshot-destination",
             str(snapshot_path),
         ]
+        # OpenVMM's own RAM backing would live in the destination's parent and
+        # keep it from going away, so the RAM has a file of its own.
+        memory = capture_command.index("--memory") + 1
+        capture_command[memory] = f"size={memory_mib}M,file={root / 'memory.bin'}"
         with OpenvmmProcess(
             capture_command,
-            output_dir / "snapshot-core-capture.log",
+            output_dir / "snapshot-rollback-capture.log",
+            environment={SNAPSHOT_PROFILE_ENV: "1"},
         ) as process:
             process.wait_for(BOOT_MARKER, timeout)
-            _stage_script(
-                process,
-                "/tmp/nvx-snapshot-core",
-                "NVX_SNAPSHOT_CORE",
-                _read_script("snapshot-core.sh"),
+            parent.rmdir()
+            process.send_line(
+                snapshot_request_line(
+                    SNAPSHOT_ROLLBACK_STATUS_PREFIX, SNAPSHOT_ROLLBACK_CONTINUED_MARKER
+                )
+            )
+            process.wait_for_line(SNAPSHOT_ROLLBACK_CONTINUED_MARKER, timeout)
+            failed = process.output
+            status = _single_marker_value(failed, SNAPSHOT_ROLLBACK_STATUS_PREFIX)
+            if status != b"0":
+                raise RuntimeError(
+                    "the snapshot request that OpenVMM rolled back exited with "
+                    f"{status.decode(errors='replace')}"
+                )
+            phases = capture_profile_phases(failed)
+            if phases.count("quiesce") != 1 or phases.count("save_state") != 1:
+                raise RuntimeError(
+                    "the failed capture did not quiesce and save the VM once "
+                    f"before it returned: capture phases {phases}"
+                )
+            if "publication" in phases or "publication_commit" in phases:
+                raise RuntimeError(
+                    f"the failed capture published a snapshot: capture phases {phases}"
+                )
+            if parent.exists():
+                raise RuntimeError("the failed capture recreated its parent directory")
+            checks_start = len(process.output)
+            process.send_bytes(canceled_capture_checks().encode())
+            process.wait_for_line(
+                CANCELED_CAPTURE_DONE_MARKER, max(timeout, STATUS_TIMEOUT_SECONDS)
+            )
+            check_canceled_capture(
+                process.output[checks_start:],
+                capture_command,
+                context="after the rolled-back capture",
+            )
+            parent.mkdir()
+            process.send_line(
+                snapshot_request_line(
+                    SNAPSHOT_ROLLBACK_RESTORED_STATUS_PREFIX,
+                    SNAPSHOT_ROLLBACK_RESTORED_MARKER,
+                )
+                + "; nvx-exit 0"
             )
             source = process.wait(timeout)
         if source.returncode != 0:
             raise RuntimeError(
                 f"snapshot source OpenVMM exited with {source.returncode}"
             )
-        if SNAPSHOT_CORE_CONTINUED_MARKER in _output_lines(source.output):
+        if SNAPSHOT_ROLLBACK_RESTORED_MARKER in _output_lines(source.output):
             raise RuntimeError("snapshot source crossed its terminal capture boundary")
-        fingerprint = _snapshot_fingerprint(snapshot_path)
-        capture_wall_time = time.time()
-        rng_hashes: list[bytes] = []
-        generation_ids: list[bytes] = []
-        uuids: list[bytes] = []
-        temp_ids: list[bytes] = []
-
-        for restore_index in range(2):
-            time.sleep(5)
-            minimum_downtime_centiseconds = int((time.time() - capture_wall_time) * 100)
-            with OpenvmmProcess(
-                snapshot_restore_command(executable, backend, snapshot_path),
-                output_dir / f"snapshot-core-restore-{restore_index}.log",
-            ) as process:
-                process.wait_for(SNAPSHOT_CORE_COMPLETION_MARKER, timeout)
-                restored = process.wait(timeout)
-            if restored.returncode != 0:
-                raise RuntimeError(
-                    f"snapshot restore {restore_index} exited with {restored.returncode}"
-                )
-            lines = _output_lines(restored.output)
-            if lines.count(SNAPSHOT_CORE_CONTINUED_MARKER) != 1:
-                raise RuntimeError(
-                    f"snapshot restore {restore_index} did not continue exactly once"
-                )
-            timer_wait = int(
-                _single_marker_value(restored.output, b"NVX-SNAPSHOT-TIMER-WAIT-")
-            )
-            if timer_wait > 1:
-                raise RuntimeError(
-                    f"snapshot restore {restore_index} waited {timer_wait}s for an expired timer"
-                )
-            wall_delta, uptime_delta = _parse_marker_pair(
-                restored.output,
-                b"NVX-SNAPSHOT-DOWNTIME-",
-            )
-            if max(wall_delta, uptime_delta) < 4 or abs(wall_delta - uptime_delta) > 1:
-                raise RuntimeError(
-                    f"snapshot restore {restore_index} clock mismatch: "
-                    f"wall={wall_delta}s uptime={uptime_delta}s"
-                )
-            uptime_centiseconds = int(
-                _single_marker_value(restored.output, b"NVX-SNAPSHOT-UPTIME-CS-")
-            )
-            if uptime_centiseconds + 5 < minimum_downtime_centiseconds:
-                raise RuntimeError(
-                    f"snapshot restore {restore_index} discarded captured uptime: "
-                    f"guest={uptime_centiseconds}cs host={minimum_downtime_centiseconds}cs"
-                )
-            process_cpu, thread_cpu = _parse_marker_pair(
-                restored.output,
-                b"NVX-SNAPSHOT-CPU-",
-            )
-            if process_cpu != 0 or thread_cpu != 0:
-                raise RuntimeError(
-                    f"snapshot restore {restore_index} advanced sleeping-task CPU clocks"
-                )
-            rng_hash = _single_marker_value(restored.output, b"NVX-SNAPSHOT-RNG-")
-            if len(rng_hash) != 64 or not all(
-                byte in b"0123456789abcdefABCDEF" for byte in rng_hash
-            ):
-                raise RuntimeError(
-                    f"snapshot restore {restore_index} emitted a malformed RNG digest"
-                )
-            rng_hashes.append(rng_hash)
-            generation_id = _single_marker_value(
-                restored.output, b"NVX-SNAPSHOT-GENERATION-ID-"
-            )
-            if len(generation_id) != 32 or not all(
-                byte in b"0123456789abcdefABCDEF" for byte in generation_id
-            ):
-                raise RuntimeError(
-                    f"snapshot restore {restore_index} emitted a malformed generation ID"
-                )
-            generation_ids.append(generation_id)
-            restored_uuid = _single_marker_value(restored.output, b"NVX-SNAPSHOT-UUID-")
-            try:
-                uuid.UUID(restored_uuid.decode("ascii"))
-            except (UnicodeDecodeError, ValueError) as error:
-                raise RuntimeError(
-                    f"snapshot restore {restore_index} emitted a malformed UUID"
-                ) from error
-            uuids.append(restored_uuid)
-            temp_id = _single_marker_value(restored.output, b"NVX-SNAPSHOT-TEMP-ID-")
-            if not temp_id or any(byte in b" \t\r\n/" for byte in temp_id):
-                raise RuntimeError(
-                    f"snapshot restore {restore_index} emitted a malformed temp ID"
-                )
-            temp_ids.append(temp_id)
-            port_access = _single_marker_value(
-                restored.output, b"NVX-SNAPSHOT-PORT-ACCESS-"
-            )
-            if port_access != b"denied":
-                raise RuntimeError(
-                    f"snapshot restore {restore_index} started a process that reached "
-                    f"OpenVMM's ports: {port_access.decode(errors='replace')}"
-                )
-            if _snapshot_fingerprint(snapshot_path) != fingerprint:
-                raise RuntimeError(
-                    f"snapshot restore {restore_index} modified snapshot artifacts"
-                )
-        if rng_hashes[0] == rng_hashes[1]:
+        phases = capture_profile_phases(source.output)
+        if phases.count("quiesce") != 2 or phases.count("publication_commit") != 1:
             raise RuntimeError(
-                "fresh restore entropy did not diversify guest RNG output"
+                "the source did not quiesce twice and publish once: "
+                f"capture phases {phases}"
             )
-        if generation_ids[0] == generation_ids[1]:
-            raise RuntimeError("restored clones reused the VM generation ID")
-        if uuids[0] == uuids[1]:
-            raise RuntimeError("restored clones reused a kernel UUID")
-        if temp_ids[0] == temp_ids[1]:
-            raise RuntimeError("restored clones reused a temporary-file ID")
+        if list(parent.iterdir()) != [snapshot_path]:
+            raise RuntimeError(
+                "the snapshot's parent holds more than the snapshot: "
+                f"{sorted(path.name for path in parent.iterdir())}"
+            )
+        with OpenvmmProcess(
+            snapshot_restore_command(executable, backend, snapshot_path),
+            output_dir / "snapshot-rollback-restore.log",
+        ) as process:
+            process.wait_for_line(SNAPSHOT_ROLLBACK_RESTORED_MARKER, timeout)
+            restored = process.wait(timeout)
+        if restored.returncode != 0:
+            raise RuntimeError(f"snapshot restore exited with {restored.returncode}")
+        status = _single_marker_value(
+            restored.output, SNAPSHOT_ROLLBACK_RESTORED_STATUS_PREFIX
+        )
+        if status != b"0":
+            raise RuntimeError(
+                "the restored snapshot request exited with "
+                f"{status.decode(errors='replace')}"
+            )
+        if _output_lines(restored.output).count(SNAPSHOT_ROLLBACK_RESTORED_MARKER) != 1:
+            raise RuntimeError("snapshot restore did not continue exactly once")
+
+
+# The stable fragment of OpenVMM's refusal of a boot console on TCP.
+CONSOLE_TCP_REFUSED = b"microVM consoles do not accept TCP endpoints"
+# How long OpenVMM may take to refuse a boot console, which it does before it
+# opens any host resource.
+CONSOLE_TCP_REFUSAL_TIMEOUT_SECONDS = 30.0
+
+
+def check_tcp_boot_console_refused(
+    executable: Path,
+    kernel: Path,
+    initrd: Path,
+    backend: str,
+    *,
+    memory_mib: int,
+    timeout: float,
+    output_dir: Path,
+) -> None:
+    """Check that OpenVMM refuses a boot console on TCP before it boots a guest.
+
+    Unless host loopback is denied, a guest's gateway maps the guest's TCP
+    flows onto host loopback, so the guest could connect to a loopback TCP
+    listener, its own console's or another VM's, and drive the shell on it,
+    or to the listener that a client console connects to (microsoft/nvx#551).
+    OpenVMM refuses both, with a network and without one.
+    """
+    _, port = _available_tcp_address()
+    for name, network, endpoint in (
+        ("listen", None, f"listen=tcp:127.0.0.1:{port}"),
+        (
+            "networked-listen",
+            DIRECTIONAL_NETWORK_CIDR,
+            f"listen=tcp:127.0.0.1:{port}",
+        ),
+        (
+            "networked-connect",
+            DIRECTIONAL_NETWORK_CIDR,
+            f"connect=tcp:127.0.0.1:{port}",
+        ),
+    ):
+        command = [
+            *workload_boot_command(
+                executable,
+                backend,
+                kernel,
+                initrd,
+                memory_mib,
+                "quiet loglevel=0",
+                network=network,
+                boot_console=False,
+            ),
+            "--virtio-console",
+            endpoint,
+        ]
+        with OpenvmmProcess(
+            command, output_dir / f"console-tcp-{name}-refused.log"
+        ) as process:
+            result = process.wait(min(timeout, CONSOLE_TCP_REFUSAL_TIMEOUT_SECONDS))
+        if result.returncode == 0 or CONSOLE_TCP_REFUSED not in result.output:
+            raise RuntimeError(f"OpenVMM did not refuse the boot console {endpoint}")
 
 
 def run_console_snapshot(
@@ -7781,10 +11056,20 @@ def run_console_snapshot(
     timeout: float,
     output_dir: Path,
 ) -> None:
-    address = _available_tcp_address()
+    check_tcp_boot_console_refused(
+        executable,
+        kernel,
+        initrd,
+        backend,
+        memory_mib=memory_mib,
+        timeout=timeout,
+        output_dir=output_dir,
+    )
     script, tx_count, queued_rx = _console_snapshot_script(backend)
     with tempfile.TemporaryDirectory(prefix="nvx-console-snapshot-") as temporary:
         snapshot_path = Path(temporary) / "snapshot"
+        # A listener's socket is beside the snapshot that records it.
+        endpoint = _console_endpoint(Path(temporary))
         capture_command = [
             *workload_boot_command(
                 executable,
@@ -7793,11 +11078,12 @@ def run_console_snapshot(
                 initrd,
                 memory_mib,
                 "quiet loglevel=0",
+                boot_console=False,
             ),
             "--snapshot-destination",
             str(snapshot_path),
             "--virtio-console",
-            f"listen=tcp:{address[0]}:{address[1]}",
+            f"listen={endpoint}",
         ]
         capture_console_log = output_dir / "console-snapshot-capture-console.log"
         source_console = b""
@@ -7809,8 +11095,8 @@ def run_console_snapshot(
             try:
                 # The guest's shell is on this virtio console, so it answers
                 # the cold boot's status query there.
-                console = TcpConsole.connect(
-                    address,
+                console = BootConsole.connect(
+                    endpoint,
                     timeout,
                     monitor=TimeAbiMonitor(capture_command),
                     time_abi_status=True,
@@ -7823,8 +11109,7 @@ def run_console_snapshot(
                     + b"NVX_CONSOLE_SNAPSHOT\nsh /tmp/nvx-console-snapshot\n"
                 )
                 console.wait_for_line(CONSOLE_RX_READY_MARKER, timeout)
-                _send_console_rx_and_wait_until_queued(console, queued_rx, timeout)
-                process.send_bytes(b"\x01")
+                _queue_console_rx_and_request_snapshot(console, queued_rx, timeout)
                 source = process.wait(timeout)
                 source_console = console.finish()
                 console = None
@@ -7857,15 +11142,15 @@ def run_console_snapshot(
             restored_console = b""
             console = None
             restore_command = snapshot_restore_command(
-                executable, backend, snapshot_path
+                executable, backend, snapshot_path, boot_console=False
             )
             with OpenvmmProcess(
                 restore_command,
                 output_dir / f"console-snapshot-restore-{restore_index}-process.log",
             ) as process:
                 try:
-                    console = TcpConsole.connect(
-                        address, timeout, monitor=TimeAbiMonitor(restore_command)
+                    console = BootConsole.connect(
+                        endpoint, timeout, monitor=TimeAbiMonitor(restore_command)
                     )
                     if backend != "mshv":
                         console.wait_for_line(CONSOLE_RX_RESTORED_MARKER, timeout)
@@ -8035,7 +11320,7 @@ def run_network_snapshot(
     output_dir: Path,
 ) -> None:
     tcp_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    tcp_listener.bind(("0.0.0.0", 0))
+    tcp_listener.bind(("127.0.0.1", 0))
     tcp_listener.listen(3)
     tcp_listener.settimeout(timeout)
     http_port = int(tcp_listener.getsockname()[1])
@@ -9130,10 +12415,10 @@ def run_filesystem_comma_paths(
     output_dir: Path,
     guest: str = "alpine",
 ) -> None:
-    """Share host directories whose paths contain commas through `nvx-rs run`:
+    """Share host directories whose paths contain commas through `nvx run`:
     a read-write `alpha,beta` and a read-only `2026, final`, each with a
-    denied subdirectory, first each alone, as OpenVMM's `--mount`, and then
-    both, as the children of an aggregate. The guest must find each exact
+    denied subdirectory, first each alone and then both through the checked
+    export plan's aggregate and guest binds. The guest must find each exact
     directory, rather than the one beside it that the text before the last
     comma of its path names, with its mode, which OpenVMM enforces, and
     without its denied subdirectory."""
@@ -9159,7 +12444,7 @@ def run_filesystem_comma_paths(
             ("aggregate", (alpha, reports)),
         ):
             command = [
-                *nvx_rs.command_line(("run",)),
+                *nvx_cli.command_line(("run",)),
                 "--guest",
                 guest,
                 "--hypervisor",
@@ -9178,7 +12463,11 @@ def run_filesystem_comma_paths(
                 command,
                 _render_script(
                     "filesystem-comma-paths.sh.in",
-                    AGGREGATE="1" if len(attached) > 1 else "0",
+                    EXPORT_MODE=(
+                        "rw"
+                        if any(shares[share][1] == "rw" for share in attached)
+                        else "ro"
+                    ),
                     SHARES=" ".join(":".join(shares[share]) for share in attached),
                 ),
                 FILESYSTEM_COMMA_PATHS_MARKER,
@@ -9228,7 +12517,7 @@ def run_scratch_snapshot(
         wrong_layer = root / "wrong-distro.erofs"
         source_scratch = root / "source-scratch.raw"
         _write_pattern(layer, 1024 * 1024, 0x3C)
-        _write_pattern(wrong_layer, 1024 * 1024, 0xC3)
+        _write_pattern(wrong_layer, 2 * 1024 * 1024, 0x3C)
         _write_pattern(source_scratch, 8 * 1024 * 1024, 0xA5)
 
         paired_snapshot = root / "paired-snapshot"
@@ -9245,6 +12534,8 @@ def run_scratch_snapshot(
             str(paired_snapshot),
             "--snapshot-tier",
             "workload-start",
+            "--snapshot-generation-id",
+            SCRATCH_PAIRED_GENERATION,
             "--microvm-sandbox-block",
             _block_arg("distro", layer, read_only=True),
             "--microvm-sandbox-block",
@@ -9277,7 +12568,10 @@ def run_scratch_snapshot(
         )
         paired_fingerprint = _scratch_snapshot_fingerprint(paired_snapshot)
 
-        def paired_restore_command(selected_layer: Path) -> list[str]:
+        def paired_restore_command(
+            selected_layer: Path,
+            generation: str | None = SCRATCH_PAIRED_GENERATION,
+        ) -> list[str]:
             command = snapshot_restore_command(executable, backend, paired_snapshot)
             command.extend(
                 (
@@ -9285,6 +12579,8 @@ def run_scratch_snapshot(
                     _block_arg("distro", selected_layer, read_only=True),
                 )
             )
+            if generation is not None:
+                command.extend(("--restore-generation-id", generation))
             return command
 
         for restore_index in range(2):
@@ -9311,10 +12607,19 @@ def run_scratch_snapshot(
             SCRATCH_PAIRED_POST_MARKER,
             SCRATCH_PAIRED_RESTORED_MARKER,
         )
+        for name, generation, rejection in SCRATCH_PAIRED_GENERATION_REJECTIONS:
+            _expect_process_failure(
+                paired_restore_command(layer, generation),
+                output_dir / f"scratch-paired-{name}-generation.log",
+                timeout,
+                rejection,
+                forbidden_markers=forbidden_paired,
+            )
         _expect_process_failure(
             paired_restore_command(wrong_layer),
             output_dir / "scratch-paired-wrong-layer.log",
             timeout,
+            SCRATCH_PAIRED_WRONG_LAYER_REJECTION,
             forbidden_markers=forbidden_paired,
         )
         # Only a platform snapshot's fresh scratch may be absent.
@@ -9336,14 +12641,15 @@ def run_scratch_snapshot(
             )
         finally:
             published_scratch.write_bytes(scratch_bytes)
-        corrupt = bytearray(scratch_bytes)
-        corrupt[0] ^= 0xFF
-        published_scratch.write_bytes(corrupt)
+        with published_scratch.open("ab") as scratch_file:
+            scratch_file.write(bytes(512))
         try:
             _expect_process_failure(
                 paired_restore_command(layer),
-                output_dir / "scratch-paired-corrupt.log",
+                output_dir / "scratch-paired-extended.log",
                 timeout,
+                f"scratch.img size ({len(scratch_bytes) + 512} bytes) doesn't match "
+                f"manifest ({len(scratch_bytes)} bytes)".encode(),
                 forbidden_markers=forbidden_paired,
             )
         finally:
@@ -9467,440 +12773,6 @@ def run_scratch_snapshot(
         )
 
 
-def _snapshot_tier_kinds(tier: str) -> tuple[bool, bool, bool]:
-    if tier not in ("platform", "workload-start", "instance-checkpoint"):
-        raise ValueError(f"unsupported snapshot tier {tier!r}")
-    return tier == "platform", tier == "workload-start", tier == "instance-checkpoint"
-
-
-def _snapshot_tier_script(tier: str) -> str:
-    platform, workload_start, instance_checkpoint = _snapshot_tier_kinds(tier)
-    prefix = f"NVX-TIER-{tier.upper()}"
-    workload_marker = f"{prefix}-WORKLOAD-RAN"
-    paired_setup = ""
-    if not platform:
-        paired_setup = f"""mkdir -p /run/nvx/scratch /sys/fs/cgroup
-mountpoint -q /sys/fs/cgroup || mount -t cgroup2 none /sys/fs/cgroup
-mkdir -p /sys/fs/cgroup/container
-mkfs.ext4 -F /dev/vdb >/dev/null
-mount -t ext4 /dev/vdb /run/nvx/scratch
-printf 'captured-workload-id\\n' >/run/nvx/workload-machine-id
-barrier=/run/nvx/test-container-start
-mkfifo "$barrier"
-(IFS= read -r start <"$barrier"
-[ "$start" = start ]
-exec unshare --mount --uts --fork --kill-child sh -c 'mount --make-rprivate /; mkdir -p /etc; : >/etc/machine-id; mount --bind /run/nvx/workload-machine-id /etc/machine-id; hostname captured-workload; while [ ! -e /run/nvx/restore-active ]; do sleep 0.01; done; echo {workload_marker}; : >/run/nvx/workload-ran; while :; do sleep 60; done') &
-workload_pid=$!
-echo "$workload_pid" >/sys/fs/cgroup/container/cgroup.procs
-printf 'start\\n' >"$barrier"
-rm -f "$barrier"
-echo "$workload_pid" >/run/nvx/container.pid
-tries=0
-while [ "$(nsenter -t "$workload_pid" -u hostname 2>/dev/null || true)" != captured-workload ] && [ "$tries" -lt 200 ]; do
-    sleep 0.01
-    tries=$((tries + 1))
-done
-[ "$tries" -lt 200 ] || {{ nvx-exit 67; exit 67; }}"""
-
-    repair_marker = f"{prefix}-REPAIR"
-    premature_marker = f"{prefix}-PREMATURE-INPUT"
-    runtime_hook = ":"
-    if platform:
-        runtime_hook = f"""cat >/run/nvx/runtime-post-restore <<'NVX_TIER_HOOK'
-#!/bin/sh
-set -eu
-case "${{NVX_VM_GENERATION_ID:-}}" in
-    '' | *[!0-9a-f]*) exit 71 ;;
-esac
-[ "${{#NVX_VM_GENERATION_ID}}" -eq 32 ] || exit 71
-echo {repair_marker}
-sleep 1
-[ "$(date -u +%Y)" -ge 2025 ]
-grep -Eq '^[0-9a-f]{{32}}$' /etc/machine-id
-[ "$(hostname)" = nvx-sandbox ]
-if ! kill -0 "$(cat /run/nvx/gate-reader.pid)" 2>/dev/null; then
-    echo {premature_marker}
-    exit 1
-fi
-NVX_TIER_HOOK
-chmod +x /run/nvx/runtime-post-restore"""
-    elif workload_start:
-        runtime_hook = f"""cat >/run/nvx/runtime-post-restore <<'NVX_TIER_HOOK'
-#!/bin/sh
-set -eu
-case "${{NVX_VM_GENERATION_ID:-}}" in
-    '' | *[!0-9a-f]*) exit 71 ;;
-esac
-[ "${{#NVX_VM_GENERATION_ID}}" -eq 32 ] || exit 71
-: >/run/nvx/restore-active
-echo {repair_marker}
-sleep 1
-grep -Eq '^[0-9a-f]{{32}}$' /etc/machine-id
-[ "$(cat /run/nvx/workload-machine-id)" = "$(cat /etc/machine-id)" ]
-[ "$(nsenter -t "$(cat /run/nvx/container.pid)" -m -r cat /etc/machine-id)" = "$(cat /etc/machine-id)" ]
-[ "$(nsenter -t "$(cat /run/nvx/container.pid)" -u hostname)" = restored-workload-start ]
-if ! kill -0 "$(cat /run/nvx/gate-reader.pid)" 2>/dev/null; then
-    echo {premature_marker}
-    exit 1
-fi
-NVX_TIER_HOOK
-chmod +x /run/nvx/runtime-post-restore"""
-
-    repair_action = ":"
-    if workload_start:
-        repair_action = """tries=0
-while [ ! -e /run/nvx/workload-ran ] && [ "$tries" -lt 200 ]; do
-    sleep 0.01
-    tries=$((tries + 1))
-done
-[ -e /run/nvx/workload-ran ] || { nvx-exit 70; exit 70; }"""
-    elif instance_checkpoint:
-        repair_action = f"""[ "$(cat /etc/machine-id)" = captured-machine-id ]
-[ "$(cat /run/nvx/workload-machine-id)" = captured-workload-id ]
-[ "$(nsenter -t "$(cat /run/nvx/container.pid)" -m -r cat /etc/machine-id)" = captured-workload-id ]
-[ "$(nsenter -t "$(cat /run/nvx/container.pid)" -u hostname)" = captured-workload ]
-printf 'restored-direct-claimed\\n' >/run/nvx/scratch/direct-claimed
-sync
-echo {repair_marker}"""
-
-    pre_capture_action = (
-        "date -u -s 200001010000.00 >/dev/null\n"
-        "printf 'captured-machine-id\\n' >/etc/machine-id"
-        if platform
-        else "hostname captured-host\nprintf 'captured-machine-id\\n' >/etc/machine-id"
-    )
-    capture_action = (
-        "/sbin/nvx-snapshot"
-        if instance_checkpoint
-        else f"/sbin/nvx-snapshot --tier {tier}"
-    )
-    return _render_script(
-        "snapshot-tier.sh.in",
-        MISMATCHED_TIER="workload-start" if platform else "platform",
-        MISMATCH_MARKER=f"{prefix}-MISMATCH-REJECTED",
-        PAIRED_SETUP=paired_setup,
-        SETUP_MARKER=f"{prefix}-SETUP-READY",
-        RUNTIME_HOOK=runtime_hook,
-        HOOK_MARKER=f"{prefix}-HOOK-READY",
-        PRE_CAPTURE_ACTION=pre_capture_action,
-        INPUT_MARKER=f"{prefix}-INPUT",
-        CAPTURE_MARKER=f"{prefix}-CAPTURE",
-        CAPTURE_ACTION=capture_action,
-        REPAIR_ACTION=repair_action,
-        RELEASED_MARKER=f"{prefix}-RELEASED",
-        LAYER_MARKER=f"{prefix}-LAYER-",
-        # After the tier's assertions, the restored guest asks nvx-time status,
-        # which waits for the restore's deferred checks, the debug kernel's
-        # watchdogs among them, and prints the restore line; the script turns
-        # off set -e first, so a failing status still reports its exit status.
-        # It then waits for one byte from the host before nvx-exit, so the
-        # query's lines reach the virtio console before the VM stops.
-        STATUS_QUERY=status_script().rstrip("\n"),
-    )
-
-
-def _snapshot_storage_policy(tier: str) -> tuple[str, ...]:
-    if tier == "platform":
-        return ()
-    if tier == "workload-start":
-        generation = "00112233445566778899aabbccddee01"
-        restore_mode = "private-copy"
-    elif tier == "instance-checkpoint":
-        generation = "00112233445566778899aabbccddee02"
-        restore_mode = "direct-claimed"
-    else:
-        raise ValueError(f"unsupported snapshot tier {tier!r}")
-    return (
-        "--snapshot-block-identity",
-        "generation",
-        "--snapshot-generation-id",
-        generation,
-        "--snapshot-scratch-restore-mode",
-        restore_mode,
-    )
-
-
-def _run_snapshot_tier(
-    tier: str,
-    executable: Path,
-    kernel: Path,
-    initrd: Path,
-    backend: str,
-    *,
-    memory_mib: int,
-    timeout: float,
-    output_dir: Path,
-) -> None:
-    platform, workload_start, instance_checkpoint = _snapshot_tier_kinds(tier)
-
-    prefix = f"NVX-TIER-{tier.upper()}"
-    capture_marker = f"{prefix}-CAPTURE".encode()
-    repair_marker = f"{prefix}-REPAIR".encode()
-    input_marker = f"{prefix}-INPUT".encode()
-    released_marker = f"{prefix}-RELEASED".encode()
-    premature_marker = f"{prefix}-PREMATURE-INPUT".encode()
-    mismatch_marker = f"{prefix}-MISMATCH-REJECTED".encode()
-    workload_marker = f"{prefix}-WORKLOAD-RAN".encode()
-    layer_marker = f"{prefix}-LAYER-".encode()
-
-    with tempfile.TemporaryDirectory(prefix=f"nvx-snapshot-tier-{tier}-") as temporary:
-        root = Path(temporary)
-        snapshot = root / "snapshot"
-        source_layer = root / "source.erofs"
-        replacement_layer = root / "replacement.erofs"
-        source_scratch = root / "source-scratch.raw"
-        restore_scratch = root / "restore-scratch.raw"
-        _write_pattern(source_layer, 1024 * 1024, 0x3C)
-        _write_pattern(replacement_layer, 1024 * 1024, 0xC3)
-        _write_pattern(source_scratch, 1024 * 1024, 0xA5)
-        _write_pattern(restore_scratch, 1024 * 1024, 0x5A)
-        address = _available_tcp_address()
-
-        capture_command = workload_boot_command(
-            executable,
-            backend,
-            kernel,
-            initrd,
-            memory_mib,
-            "" if platform else f"nvx_hostname=restored-{tier}",
-            network="10.0.0.2/24",
-        )
-        capture_command.extend(
-            (
-                "--allow-host",
-                "10.0.0.1",
-                "--virtio-console",
-                f"listen=tcp:{address[0]}:{address[1]}",
-                "--snapshot-destination",
-                str(snapshot),
-                "--snapshot-tier",
-                tier,
-                *_snapshot_storage_policy(tier),
-                "--microvm-sandbox-block",
-                _block_arg("distro", source_layer, read_only=True),
-                "--microvm-sandbox-block",
-                _block_arg("scratch", source_scratch, read_only=False),
-            )
-        )
-
-        source_console_path = output_dir / f"snapshot-tier-{tier}-capture-console.log"
-        source_console = b""
-        console: TcpConsole | None = None
-        with OpenvmmProcess(
-            capture_command,
-            output_dir / f"snapshot-tier-{tier}-capture-process.log",
-        ) as process:
-            try:
-                # The guest's shell is on this virtio console, so it answers
-                # the cold boot's status query there.
-                console = TcpConsole.connect(
-                    address,
-                    timeout,
-                    monitor=TimeAbiMonitor(capture_command),
-                    time_abi_status=True,
-                )
-                console.wait_for(BOOT_MARKER, timeout)
-                script = _snapshot_tier_script(tier)
-                console.send_bytes(
-                    b"cat >/tmp/nvx-snapshot-tier <<'NVX_SNAPSHOT_TIER'\n"
-                    + script.encode()
-                    + b"NVX_SNAPSHOT_TIER\nsh /tmp/nvx-snapshot-tier\n"
-                )
-                console.wait_for(capture_marker, timeout)
-                source = process.wait(timeout)
-                source_console = console.finish()
-                console = None
-            finally:
-                source_console = _persist_console_log(
-                    console,
-                    source_console,
-                    source_console_path,
-                )
-        if source.returncode != 0:
-            raise RuntimeError(
-                f"{tier} snapshot capture exited with {source.returncode}"
-            )
-        source_lines = _output_lines(source_console)
-        if source_lines.count(mismatch_marker) != 1 or any(
-            marker in source_lines
-            for marker in (repair_marker, input_marker, released_marker)
-        ):
-            raise RuntimeError(f"{tier} source crossed its terminal capture boundary")
-        fingerprint = _scratch_snapshot_fingerprint(snapshot)
-
-        restore_layer = replacement_layer if platform else source_layer
-        restore_command = snapshot_restore_command(
-            executable,
-            backend,
-            snapshot,
-            network_profile="portable",
-        )
-        restore_command.extend(
-            (
-                "--allow-host",
-                "10.0.0.1",
-                "--microvm-sandbox-block",
-                _block_arg("distro", restore_layer, read_only=True),
-            )
-        )
-        if platform:
-            restore_command.extend(
-                (
-                    "--microvm-sandbox-block",
-                    _block_arg("scratch", restore_scratch, read_only=False),
-                )
-            )
-
-        if instance_checkpoint:
-            wrong_profile = [
-                str(executable),
-                "--single-process",
-                "--hypervisor",
-                backend,
-                "--restore-snapshot",
-                str(snapshot),
-            ]
-            _expect_process_failure(
-                wrong_profile,
-                output_dir / f"snapshot-tier-{tier}-wrong-profile.log",
-                timeout,
-                b"microVM snapshot restore requires --machine microvm",
-            )
-            if (snapshot / "resume.claim").exists():
-                raise RuntimeError("wrong-profile restore consumed instance checkpoint")
-
-        expected_layer = layer_marker + (b"195" if platform else b"60")
-        restore_console_path = output_dir / f"snapshot-tier-{tier}-restore-console.log"
-        restore_console = b""
-        console = None
-        with OpenvmmProcess(
-            restore_command,
-            output_dir / f"snapshot-tier-{tier}-restore-process.log",
-        ) as process:
-            try:
-                console = TcpConsole.connect(
-                    address, timeout, monitor=TimeAbiMonitor(restore_command)
-                )
-                # A status query that one of the milestone reads below consumes
-                # must still count for the wait after them.
-                status_baseline = console.status_queries
-                console.send_bytes(b"Z")
-                console.wait_for(repair_marker, timeout)
-                if workload_start:
-                    console.wait_for(workload_marker, timeout)
-                console.wait_for(released_marker, timeout)
-                console.wait_for(expected_layer, timeout)
-                # The guest's status query waits for the restore's deferred
-                # checks. It then waits for one byte from here before nvx-exit,
-                # so the query's lines reach the console before the VM stops.
-                console.wait_for_time_abi_status(
-                    STATUS_TIMEOUT_SECONDS, since=status_baseline
-                )
-                console.send_bytes(b"Z")
-                restored = process.wait(timeout)
-                restore_console = console.finish()
-                console = None
-            finally:
-                restore_console = _persist_console_log(
-                    console,
-                    restore_console,
-                    restore_console_path,
-                )
-        if restored.returncode != 0:
-            raise RuntimeError(f"{tier} restore exited with {restored.returncode}")
-        restore_lines = _output_lines(restore_console)
-        if restore_lines.count(input_marker) != 1 or premature_marker in restore_lines:
-            raise RuntimeError(f"{tier} input crossed the restore gate")
-        if restore_lines.count(expected_layer) != 1:
-            raise RuntimeError(f"{tier} restore observed the wrong layer binding")
-        # The restored guest's status query, after the tier's assertions, must
-        # report a passing restore line, so the deferred restore checks ran.
-        _check_restore_status(
-            restore_console,
-            restore_command,
-            processors=int(restore_command[restore_command.index("--processors") + 1]),
-            context=f"{tier} restore",
-        )
-        restored_fingerprint = _scratch_snapshot_fingerprint(snapshot)
-        if restored_fingerprint[:3] != fingerprint[:3]:
-            raise RuntimeError(f"{tier} restore modified snapshot payloads")
-        if instance_checkpoint:
-            if restored_fingerprint[3] == fingerprint[3]:
-                raise RuntimeError(
-                    "instance-checkpoint restore did not modify direct-claimed scratch"
-                )
-        elif restored_fingerprint != fingerprint:
-            raise RuntimeError(f"{tier} restore modified reusable snapshot scratch")
-
-        if workload_start:
-            timeout_command = [
-                *restore_command,
-                "--restore-gate-timeout-ms",
-                "500",
-            ]
-            timeout_console: TcpConsole | None = None
-            timeout_console_path = (
-                output_dir / f"snapshot-tier-{tier}-timeout-console.log"
-            )
-            timeout_output = b""
-            with OpenvmmProcess(
-                timeout_command,
-                output_dir / f"snapshot-tier-{tier}-timeout-process.log",
-            ) as process:
-                try:
-                    timeout_console = TcpConsole.connect(
-                        address, timeout, monitor=TimeAbiMonitor(timeout_command)
-                    )
-                    timeout_console.send_bytes(b"Z")
-                    timed_out = process.wait(timeout)
-                    timeout_output = timeout_console.finish()
-                    timeout_console = None
-                finally:
-                    timeout_output = _persist_console_log(
-                        timeout_console,
-                        timeout_output,
-                        timeout_console_path,
-                    )
-            timeout_lines = _output_lines(timeout_output)
-            if timed_out.returncode == 0 or any(
-                marker in timeout_lines
-                for marker in (input_marker, released_marker, workload_marker)
-            ):
-                raise RuntimeError("workload-start timeout released gated guest state")
-
-        if instance_checkpoint:
-            _expect_process_failure(
-                restore_command,
-                output_dir / f"snapshot-tier-{tier}-duplicate.log",
-                timeout,
-                b"resume snapshot has already been claimed",
-            )
-
-
-def run_snapshot_tiers(
-    executable: Path,
-    kernel: Path,
-    initrd: Path,
-    backend: str,
-    *,
-    memory_mib: int,
-    timeout: float,
-    output_dir: Path,
-    tiers: tuple[str, ...] = ("platform", "workload-start", "instance-checkpoint"),
-) -> None:
-    for tier in tiers:
-        _run_snapshot_tier(
-            tier,
-            executable,
-            kernel,
-            initrd,
-            backend,
-            memory_mib=memory_mib,
-            timeout=timeout,
-            output_dir=output_dir,
-        )
-
-
 def require_debug_kernel(config: Path) -> None:
     """Fail unless a kernel config enables the debug kernel's detectors.
 
@@ -9998,7 +12870,7 @@ def run(args: argparse.Namespace) -> int:
                 f"{error}; {', '.join(public)} "
                 f"{'reads' if len(public) == 1 else 'read'} the Ubuntu distro "
                 "layer and the sandbox scratch template: install them with "
-                "`nvx-rs download` or build them with `build-guest --guest "
+                "`nvx download` or build them with `build-guest --guest "
                 "all`, format the template alone with `build-scratch-template` "
                 "on Linux, or name other scenarios with --scenario"
             ) from error
@@ -10172,7 +13044,7 @@ def _run_scenarios(
     if "filesystem-comma-paths" in scenarios:
         report.start(
             "filesystem-comma-paths",
-            "Running public nvx-rs shares of host paths with commas "
+            "Running public nvx shares of host paths with commas "
             f"on OpenVMM/{args.backend}",
         )
         run_filesystem_comma_paths(
@@ -10252,6 +13124,32 @@ def _run_scenarios(
             f"Running public RAM-upper sandboxes on OpenVMM/{args.backend}",
         )
         run_sandbox_ram_upper(args.backend, timeout=args.timeout, output_dir=output_dir)
+    if "sandbox-gpt-layer" in scenarios:
+        report.start(
+            "sandbox-gpt-layer",
+            f"Running public GPT-layer sandboxes on OpenVMM/{args.backend}",
+        )
+        run_sandbox_gpt_layer(
+            executable,
+            kernel,
+            initrd,
+            args.backend,
+            timeout=args.timeout,
+            output_dir=output_dir,
+        )
+    if "vm-lifecycle" in scenarios:
+        report.start(
+            "vm-lifecycle",
+            f"Running the public API's cold VM lifecycle on OpenVMM/{args.backend}",
+        )
+        run_vm_lifecycle(
+            executable,
+            kernel,
+            initrd,
+            args.backend,
+            timeout=args.timeout,
+            output_dir=output_dir,
+        )
     if "managed-lifecycle" in scenarios:
         report.start(
             "managed-lifecycle",
@@ -10283,7 +13181,7 @@ def _run_scenarios(
     if "l3-l4-egress-policy" in scenarios:
         report.start(
             "l3-l4-egress-policy",
-            "Running public nvx-rs L3/L4 egress policy acceptance "
+            "Running public nvx L3/L4 egress policy acceptance "
             f"on OpenVMM/{args.backend}",
         )
         run_l3_l4_egress_policy(
@@ -10299,7 +13197,7 @@ def _run_scenarios(
     if "l3-l4-egress-protocols" in scenarios:
         report.start(
             "l3-l4-egress-protocols",
-            "Running public nvx-rs L3/L4 egress protocol acceptance "
+            "Running public nvx L3/L4 egress protocol acceptance "
             f"on OpenVMM/{args.backend}",
         )
         run_l3_l4_egress_protocols(
@@ -10315,7 +13213,7 @@ def _run_scenarios(
     if "l3-l4-egress-port-ranges" in scenarios:
         report.start(
             "l3-l4-egress-port-ranges",
-            "Running public nvx-rs L3/L4 egress port-range acceptance "
+            "Running public nvx L3/L4 egress port-range acceptance "
             f"on OpenVMM/{args.backend}",
         )
         run_l3_l4_egress_port_ranges(
@@ -10331,7 +13229,7 @@ def _run_scenarios(
     if "ipv6-egress-policy" in scenarios:
         report.start(
             "ipv6-egress-policy",
-            "Running public nvx-rs IPv6 egress policy acceptance "
+            "Running public nvx IPv6 egress policy acceptance "
             f"on OpenVMM/{args.backend}",
         )
         run_ipv6_egress_policy(
@@ -10549,17 +13447,11 @@ def _run_scenarios(
     if "untiered-network-policy" in scenarios:
         report.start(
             "untiered-network-policy",
-            "Running microVM untiered-snapshot network policy replacement on "
+            "Running public nvx network policies of named snapshot restores on "
             f"OpenVMM/{args.backend}",
         )
         run_untiered_network_policy(
-            executable,
-            kernel,
-            initrd,
-            args.backend,
-            memory_mib=args.memory_mib,
-            timeout=args.timeout,
-            output_dir=output_dir,
+            args.backend, timeout=args.timeout, output_dir=output_dir
         )
     if "platform-filesystem" in scenarios:
         report.start(
@@ -10622,9 +13514,15 @@ def _run_scenarios(
     if "snapshot-core" in scenarios:
         report.start(
             "snapshot-core",
-            f"Running microVM snapshot-core correctness on OpenVMM/{args.backend}",
+            f"Running public named snapshot restores on OpenVMM/{args.backend}",
         )
-        run_snapshot_core(
+        run_snapshot_core(args.backend, timeout=args.timeout, output_dir=output_dir)
+    if "snapshot-rollback" in scenarios:
+        report.start(
+            "snapshot-rollback",
+            f"Running microVM snapshot rollback correctness on OpenVMM/{args.backend}",
+        )
+        run_snapshot_rollback(
             executable,
             kernel,
             initrd,
@@ -10636,14 +13534,14 @@ def _run_scenarios(
     if "snapshot-tiers" in scenarios:
         report.start(
             "snapshot-tiers",
-            f"Running microVM snapshot-tier correctness on OpenVMM/{args.backend}",
+            "Running public named snapshot restores of each image and upper "
+            f"on OpenVMM/{args.backend}",
         )
         run_snapshot_tiers(
             executable,
             kernel,
             initrd,
             args.backend,
-            memory_mib=args.memory_mib,
             timeout=args.timeout,
             output_dir=output_dir,
         )
@@ -10706,6 +13604,35 @@ def _run_scenarios(
             memory_mib=args.memory_mib,
             timeout=args.timeout,
             log_path=output_dir / "virtio-net.log",
+        )
+    if "virtio-features" in scenarios:
+        report.start(
+            "virtio-features",
+            "Running microVM guest-visible virtio feature correctness on "
+            f"OpenVMM/{args.backend}",
+        )
+        run_virtio_features(
+            executable,
+            kernel,
+            initrd,
+            args.backend,
+            memory_mib=args.memory_mib,
+            timeout=args.timeout,
+            log_path=output_dir / "virtio-features.log",
+        )
+    if "interrupt-map" in scenarios:
+        report.start(
+            "interrupt-map",
+            f"Running the microVM interrupt map on OpenVMM/{args.backend}",
+        )
+        run_interrupt_map(
+            executable,
+            kernel,
+            initrd,
+            args.backend,
+            memory_mib=args.memory_mib,
+            timeout=args.timeout,
+            output_dir=output_dir,
         )
     if "command-line-limit" in scenarios:
         report.start(

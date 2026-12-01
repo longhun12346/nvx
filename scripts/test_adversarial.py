@@ -76,7 +76,11 @@ from nvx_tools.adversarial_oracles import (
     run_bounded_process,
     terminate_process_tree,
 )
-from nvx_tools.benchmark import InteractiveProcess, run_guest_script
+from nvx_tools.benchmark import (
+    InteractiveProcess,
+    _wait_for_windows_process,
+    run_guest_script,
+)
 from nvx_tools.build_constants import (
     AlpineBuildConstants,
     InitramfsBuildConstants,
@@ -85,7 +89,7 @@ from nvx_tools.build_constants import (
     ReleaseBuildConstants,
 )
 from nvx_tools.common import ScriptError
-from nvx_tools.nvx_rs import find_binary as find_nvx_rs
+from nvx_tools.nvx_cli import find_binary as find_nvx
 
 
 def _executor_result(
@@ -235,8 +239,8 @@ def _fake_executor_client_type(
                             "openvmm",
                             "kernel_provenance",
                             "openvmm_provenance",
-                            "nvx_rs",
-                            "nvx_rs_provenance",
+                            "nvx",
+                            "nvx_provenance",
                         )
                     },
                     "verify": {
@@ -332,6 +336,21 @@ def _process_exited(pid: int) -> bool:
     if sys.platform.startswith("linux"):
         return _linux_process_exited(pid)
     return not _process_running(pid)
+
+
+def _wait_for_descendant(pid_path: Path, process: subprocess.Popen[bytes]) -> None:
+    """Waits, for at most a minute, until a test's process has written the ID
+    of the descendant that it starts to `pid_path`, or has exited.
+
+    A Python process may take longer to start than a test's timeout, as when a
+    coverage measurement starts with it, so a test whose timeout must end a
+    process that has started its descendant starts the timeout only then.
+    """
+    deadline = time.monotonic() + 60.0
+    while (
+        not pid_path.exists() and process.poll() is None and time.monotonic() < deadline
+    ):
+        time.sleep(0.01)
 
 
 class AdversarialBrokerTests(unittest.TestCase):
@@ -861,12 +880,38 @@ class AdversarialOracleTests(unittest.TestCase):
                     "import pathlib,subprocess,sys,time; "
                     "child=subprocess.Popen([sys.executable,'-c',"
                     "'import time; time.sleep(60)']); "
+                    "print('ALPINE-MICROVM-BOOT-OK',flush=True); "
                     "pathlib.Path(sys.argv[1]).write_text(str(child.pid)); "
-                    "print('ALPINE-MICROVM-BOOT-OK',flush=True); time.sleep(60)"
+                    "time.sleep(60)"
                 ),
                 str(child_pid_path),
             ]
-            with self.assertRaisesRegex(RuntimeError, "did not finish"):
+
+            class BootedGuest(InteractiveProcess):
+                """Returns once the guest has started its descendant and
+                printed its boot marker, so that the runner's timeout counts
+                from then."""
+
+                def __init__(
+                    self,
+                    command: Sequence[str],
+                    environment: dict[str, str],
+                    *,
+                    contain_process_tree: bool = False,
+                    separate_stderr: bool = False,
+                ) -> None:
+                    super().__init__(
+                        command,
+                        environment,
+                        contain_process_tree=contain_process_tree,
+                        separate_stderr=separate_stderr,
+                    )
+                    _wait_for_descendant(child_pid_path, self.process)
+
+            with (
+                patch("nvx_tools.benchmark.InteractiveProcess", BootedGuest),
+                self.assertRaisesRegex(RuntimeError, "did not finish"),
+            ):
                 run_guest_script(
                     command,
                     "exit\n",
@@ -927,25 +972,38 @@ class AdversarialOracleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             child_pid_path = root / "child.pid"
-            result = run_bounded_process(
-                [
-                    sys.executable,
-                    "-c",
-                    (
-                        "import pathlib,subprocess,sys,time; "
-                        "child=subprocess.Popen([sys.executable,'-c',"
-                        "'import time; time.sleep(60)']); "
-                        "pathlib.Path(sys.argv[1]).write_text(str(child.pid)); "
-                        "time.sleep(60)"
-                    ),
-                    str(child_pid_path),
-                ],
-                cwd=Path.cwd(),
-                output_dir=root / "process",
-                timeout=1.0,
-                environment=os.environ,
-                contained_by_parent=True,
-            )
+
+            class StartedTree(ProcessTreeContainment):
+                """Returns from attaching to the process, which resumes it on
+                Windows, once it has started its descendant, so that the run's
+                timeout counts from then."""
+
+                def attach(self, process: subprocess.Popen[bytes]) -> None:
+                    super().attach(process)
+                    _wait_for_descendant(child_pid_path, process)
+
+            with patch(
+                "nvx_tools.adversarial_oracles.ProcessTreeContainment", StartedTree
+            ):
+                result = run_bounded_process(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import pathlib,subprocess,sys,time; "
+                            "child=subprocess.Popen([sys.executable,'-c',"
+                            "'import time; time.sleep(60)']); "
+                            "pathlib.Path(sys.argv[1]).write_text(str(child.pid)); "
+                            "time.sleep(60)"
+                        ),
+                        str(child_pid_path),
+                    ],
+                    cwd=Path.cwd(),
+                    output_dir=root / "process",
+                    timeout=1.0,
+                    environment=os.environ,
+                    contained_by_parent=True,
+                )
             child_pid = int(child_pid_path.read_text(encoding="utf-8"))
             deadline = time.monotonic() + 2.0
             while _process_running(child_pid) and time.monotonic() < deadline:
@@ -2526,8 +2584,8 @@ class CopilotContainmentTests(unittest.TestCase):
         self.assertNotIn("SSH_AUTH_SOCK", environment)
         self.assertNotIn("UNRELATED_SECRET", environment)
 
-    def test_executor_environment_locates_nvx_rs_and_the_rust_toolchain(self) -> None:
-        # Scenarios run NVX_RS, or build nvx-rs and run the managed-lifecycle
+    def test_executor_environment_locates_nvx_and_the_rust_toolchain(self) -> None:
+        # Scenarios run NVX, or build nvx and run the managed-lifecycle
         # test with the toolchain that CARGO_HOME and RUSTUP_HOME locate.
         # rust-toolchain.toml still selects the Rust release, and no other
         # Cargo setting or credential passes.
@@ -2535,7 +2593,7 @@ class CopilotContainmentTests(unittest.TestCase):
             os.environ,
             {
                 "PATH": "test-path",
-                "NVX_RS": "test-nvx-rs",
+                "NVX": "test-nvx",
                 "CARGO_HOME": "test-cargo-home",
                 "RUSTUP_HOME": "test-rustup-home",
                 "RUSTUP_TOOLCHAIN": "nightly",
@@ -2550,30 +2608,30 @@ class CopilotContainmentTests(unittest.TestCase):
             environment,
             {
                 "PATH": "test-path",
-                "NVX_RS": str(Path("test-nvx-rs").absolute()),
+                "NVX": str(Path("test-nvx").absolute()),
                 "CARGO_HOME": "test-cargo-home",
                 "RUSTUP_HOME": "test-rustup-home",
                 "PYTHONUNBUFFERED": "1",
             },
         )
 
-    def test_scenarios_run_the_relative_nvx_rs_that_the_executor_validated(
+    def test_scenarios_run_the_relative_nvx_that_the_executor_validated(
         self,
     ) -> None:
-        # The executor validates a relative NVX_RS in its own working
+        # The executor validates a relative NVX in its own working
         # directory, and the scenarios run in another, the repository root,
         # so the environment that they inherit names that executable.
         previous = Path.cwd()
         self.addCleanup(os.chdir, previous)
         with tempfile.TemporaryDirectory() as temporary:
             executor_directory = Path(temporary)
-            executable = executor_directory / "bin" / "nvx-rs"
+            executable = executor_directory / "bin" / "nvx"
             executable.parent.mkdir()
             executable.write_bytes(b"")
             os.chdir(executor_directory)
             try:
-                with patch.dict(os.environ, {"NVX_RS": os.path.join("bin", "nvx-rs")}):
-                    validated = find_nvx_rs()
+                with patch.dict(os.environ, {"NVX": os.path.join("bin", "nvx")}):
+                    validated = find_nvx()
                     environment = sanitized_environment()
             finally:
                 os.chdir(previous)
@@ -2581,7 +2639,7 @@ class CopilotContainmentTests(unittest.TestCase):
                 [
                     sys.executable,
                     "-c",
-                    "from nvx_tools import nvx_rs; print(nvx_rs.find_binary())",
+                    "from nvx_tools import nvx_cli; print(nvx_cli.find_binary())",
                 ],
                 cwd=Path(__file__).resolve().parent,
                 env=environment,
@@ -2593,17 +2651,17 @@ class CopilotContainmentTests(unittest.TestCase):
         self.assertEqual(validated, executable.absolute())
         self.assertEqual(completed.stdout.strip(), str(validated))
 
-    def test_scenarios_find_nvx_rs_with_the_executor_environment(self) -> None:
+    def test_scenarios_find_nvx_with_the_executor_environment(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
-            nvx_rs = Path(temporary) / "nvx-rs"
-            nvx_rs.write_bytes(b"")
-            with patch.dict(os.environ, {"NVX_RS": str(nvx_rs)}):
+            nvx_cli = Path(temporary) / "nvx"
+            nvx_cli.write_bytes(b"")
+            with patch.dict(os.environ, {"NVX": str(nvx_cli)}):
                 environment = sanitized_environment()
             completed = subprocess.run(
                 [
                     sys.executable,
                     "-c",
-                    "from nvx_tools import nvx_rs; print(nvx_rs.find_binary())",
+                    "from nvx_tools import nvx_cli; print(nvx_cli.find_binary())",
                 ],
                 cwd=Path(__file__).resolve().parent,
                 env=environment,
@@ -2612,15 +2670,15 @@ class CopilotContainmentTests(unittest.TestCase):
                 check=False,
             )
         self.assertEqual(completed.returncode, 0, completed.stderr)
-        self.assertEqual(completed.stdout.strip(), str(nvx_rs.absolute()))
+        self.assertEqual(completed.stdout.strip(), str(nvx_cli.absolute()))
 
     def test_executor_resolves_build_artifacts_with_shared_helper(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             openvmm = root / OpenVMMBuildConstants.BINARY_NAME
             openvmm.write_bytes(b"openvmm")
-            nvx_rs_executable = root / "nvx-rs"
-            nvx_rs_executable.write_bytes(b"nvx-rs")
+            nvx_executable = root / "nvx"
+            nvx_executable.write_bytes(b"nvx")
 
             def artifact_path(name: str) -> Path:
                 path = root / name
@@ -2636,10 +2694,10 @@ class CopilotContainmentTests(unittest.TestCase):
                     "nvx_tools.adversarial_executor.openvmm_binary_path",
                     return_value=openvmm,
                 ),
-                # The nvx-rs that nvx.py runs, which NVX_RS may name.
+                # The nvx that nvx.py runs, which NVX may name.
                 patch(
-                    "nvx_tools.adversarial_executor.nvx_rs.find_binary",
-                    return_value=nvx_rs_executable,
+                    "nvx_tools.adversarial_executor.nvx_cli.find_binary",
+                    return_value=nvx_executable,
                 ),
                 patch(
                     "nvx_tools.adversarial_executor.validate_runtime_artifact_provenance"
@@ -2649,7 +2707,7 @@ class CopilotContainmentTests(unittest.TestCase):
 
             validate.assert_called_once_with()
             _validate_artifact_evidence(artifacts)
-            for name in ("nvx_rs", "nvx_rs_provenance"):
+            for name in ("nvx", "nvx_provenance"):
                 incomplete = artifacts.copy()
                 incomplete.pop(name)
                 with (
@@ -2660,16 +2718,16 @@ class CopilotContainmentTests(unittest.TestCase):
                 ):
                     _validate_artifact_evidence(incomplete)
             self.assertEqual(
-                artifacts["nvx_rs"],
+                artifacts["nvx"],
                 {
-                    "path": str(nvx_rs_executable),
-                    "sha256": hashlib.sha256(b"nvx-rs").hexdigest(),
-                    "size": len(b"nvx-rs"),
+                    "path": str(nvx_executable),
+                    "sha256": hashlib.sha256(b"nvx").hexdigest(),
+                    "size": len(b"nvx"),
                 },
             )
             self.assertEqual(
-                cast(dict[str, object], artifacts["nvx_rs_provenance"])["path"],
-                str(root / "nvx-rs.provenance.json"),
+                cast(dict[str, object], artifacts["nvx_provenance"])["path"],
+                str(root / "nvx.provenance.json"),
             )
 
         self.assertEqual(
@@ -2681,12 +2739,12 @@ class CopilotContainmentTests(unittest.TestCase):
                 InitramfsBuildConstants.PROVENANCE_NAME,
                 KernelBuildConstants.PROVENANCE_NAME,
                 OpenVMMBuildConstants.PROVENANCE_NAME,
-                "nvx-rs.provenance.json",
+                "nvx.provenance.json",
             ],
         )
 
-    def test_executor_requires_the_nvx_rs_that_the_scenarios_run(self) -> None:
-        # Without NVX_RS, the scenarios run nvx-rs/target/release/nvx-rs,
+    def test_executor_requires_the_nvx_that_the_scenarios_run(self) -> None:
+        # Without NVX, the scenarios run nvx/target/release/nvx,
         # which nvx.py would otherwise build during a scenario's timeout.
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -2696,7 +2754,7 @@ class CopilotContainmentTests(unittest.TestCase):
                 path.write_bytes(name.encode())
                 return path
 
-            missing = root / "missing" / "nvx-rs"
+            missing = root / "missing" / "nvx"
             with (
                 patch(
                     "nvx_tools.adversarial_executor.artifact_path",
@@ -2707,18 +2765,18 @@ class CopilotContainmentTests(unittest.TestCase):
                     return_value=artifact_path("openvmm"),
                 ),
                 patch(
-                    "nvx_tools.adversarial_executor.nvx_rs.find_binary",
+                    "nvx_tools.adversarial_executor.nvx_cli.find_binary",
                     return_value=None,
                 ),
                 patch(
-                    "nvx_tools.adversarial_executor.nvx_rs.binary_path",
+                    "nvx_tools.adversarial_executor.nvx_cli.binary_path",
                     return_value=missing,
                 ),
                 patch(
                     "nvx_tools.adversarial_executor.validate_runtime_artifact_provenance"
                 ) as validate,
                 self.assertRaisesRegex(
-                    ScriptError, f"nvx-rs executable not found: .*{missing.name}"
+                    ScriptError, f"nvx executable not found: .*{missing.name}"
                 ),
             ):
                 _artifact_metadata()
@@ -3208,6 +3266,12 @@ class ExecutorCloseTests(unittest.TestCase):
                             ["taskkill.exe", "/PID", pid, "/T", "/F"],
                             check=False,
                             capture_output=True,
+                        )
+                        self.assertTrue(
+                            _wait_for_windows_process(
+                                int(pid), max(0.0, deadline - time.monotonic())
+                            ),
+                            f"surviving child {pid} did not exit after taskkill",
                         )
                     else:
                         os.kill(int(pid), signal.SIGKILL)

@@ -461,10 +461,10 @@ export NVX_VM_GENERATION_ID="$generation_id"
 entropy=$runtime/restore-entropy
 
 # Guest repair steps 4 to 7 (doc/design/5.5-restore-protocol.md). nvx-time
-# capture has already read the restore packet, version 5 or 6, checked its
+# capture has already read the restore packet, version 1, checked its
 # generation, set the wall clock from a time sample, and written the entropy.
 # Its metadata is FLAGS, ONLINE_VP_COUNT, RANGE_COUNT, the new generation ID,
-# the DNS server of a version 6 packet's network settings, or "-" for none,
+# the DNS server of the packet's network settings, or "-" for none,
 # and 1 if they ask the guest to announce its listeners, or else 0, followed
 # by START and LENGTH for each memory range.
 post_restore() {
@@ -610,7 +610,7 @@ trap 'exit 143' TERM
 
 has_scratch=false
 case " $(cat /proc/cmdline) " in
-    *" virtio_mmio.device=0x1000@0xd0006000:11 "*) has_scratch=true ;;
+    *" virtio_mmio.device=0x1000@0xd0006000:22 "*) has_scratch=true ;;
 esac
 scratch_mounted=false
 mountpoint -q "$scratch_mount" && scratch_mounted=true
@@ -631,7 +631,7 @@ if [ "$has_scratch" = true ]; then
         exit 1
     fi
 elif [ "$scratch_policy" = fresh ]; then
-    echo "nvx-snapshot: fresh-scratch capture requires an ABI-v2 scratch device" >&2
+    echo "nvx-snapshot: fresh-scratch capture requires an ABI-v3 scratch device" >&2
     exit 1
 fi
 

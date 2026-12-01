@@ -30,11 +30,11 @@ python3 scripts/nvx.py init
 ## Prerequisites
 
 Git is required on every platform, and Python 3.10 or newer to build, test,
-benchmark, or package NVX. Building `nvx-rs`, OpenVMM, or the other Rust crates
+benchmark, or package NVX. Building `nvx`, OpenVMM, or the other Rust crates
 requires [rustup](https://rustup.rs/), which installs the Rust release that
 [`rust-toolchain.toml`](../rust-toolchain.toml) pins on first use. NVX runs its
-microVMs and sandboxes with `nvx-rs`, which Cargo builds; see
-[Usage](usage.md#nvx-rs). Its [`download`](usage.md#download) of a release, and
+microVMs and sandboxes with `nvx`, which Cargo builds; see
+[Usage](usage.md#nvx). Its [`download`](usage.md#download) of a release, and
 the download of a checkout's first run, use the host's `curl` and `tar`, which
 Windows 10 and later include.
 
@@ -44,7 +44,8 @@ generations and AMD's EPYC Milan, Genoa, and Turin, on a hypervisor that
 supports that profile. On another Intel or AMD CPU, `--cpu-profile auto`, the
 default, falls back to a development profile derived from the host and warns
 at every cold boot, asking for the CPU's fingerprint so that a built-in
-profile can serve it; `nvx-rs run --cpu-profile host` selects that profile
+profile can serve it; `--cpu-profile host` of `nvx run`, and of
+`nvx sandbox run` and `nvx sandbox provision`, selects that profile
 explicitly, for example where the hypervisor does not support the built-in
 profile (`E_PROFILE_UNSUPPORTED`, whose message names this option). OpenVMM
 verifies a host profile as it verifies a built-in profile: the cold boot
@@ -173,7 +174,7 @@ only `hosts`; do not add a `version` field.
 
 Edit each profile in `.nvx-hosts.json`:
 
-- The profile name is the name supplied to the `nvx-host-connect` skill.
+- The profile name is the name supplied to the `nvx-prepare-host` skill.
 - `ssh_target` is one destination or alias configured in the developer's SSH configuration.
 - `backend` is exactly one of `kvm`, `mshv`, or `whp`.
 - `host_type` is required, identifies the server itself, and is exactly one of
@@ -188,17 +189,38 @@ private keys, passphrases, or SSH options in `.nvx-hosts.json`. The file is igno
 List and validate the configured profiles on Linux with:
 
 ```bash
-python3 .github/skills/nvx-host-connect/scripts/hosts.py
+python3 scripts/nvx_hosts.py
 ```
 
 On Windows PowerShell, use:
 
 ```powershell
-python .github\skills\nvx-host-connect\scripts\hosts.py
+python scripts\nvx_hosts.py
 ```
 
 If the inventory is absent or contains no hosts, the resolver disables remote access and reports
-that only local NVX development is enabled.
+that only local NVX development is enabled. A linked worktree has no copy of the ignored inventory,
+so the resolver reads the main worktree's. `nvx_hosts.py show PROFILE` resolves one profile;
+`nvx_hosts.py select BACKEND` chooses where to run a backend: the first profile for it, in the
+order that the inventory declares them, that accepts a non-interactive SSH session within one
+20-second connection attempt, whatever retries the SSH configuration sets, and completes it within
+60 seconds, checking them concurrently. When none does, or none is configured, it falls back to
+this workstation: natively for WHP on Windows when the Windows Hypervisor Platform API reports a
+hypervisor, and for KVM or MSHV on Linux when the user can read and write its device, and for KVM
+on Windows to the default WSL 2 distribution when that exposes a readable and writable `/dev/kvm`
+and `python3` within 2 minutes. Linux Git cannot open a linked worktree that Git for Windows
+created, so the [nvx-prepare-host](../.github/skills/nvx-prepare-host/SKILL.md#wsl) skill tests the
+commit of such a worktree in a clone in the WSL file system.
+`--host-type` keeps only the profiles of that host type and rules out the fallbacks, whose host
+type is unknown. It prints the choice as JSON, whose `execution` is `ssh`, `local`, `wsl`, or
+`null`, and exits with status 1 when nothing can run the backend. `exec` and `run` run a command or
+a script in the host's checkout over SSH, and `probe`,
+`worktree`, and `benchmark` run this checkout's `host_probe.py`, `host_worktree.py`, and
+`benchmark_series.py` against that checkout, which can predate them. None of them prompts for
+secrets. `run` turns the CRLF line endings of a script for a Linux host into LF and leaves those of
+a script for a Windows host as they are, whatever the workstation's operating system.
+`run` accepts `--file` and `--cwd` after `SCRIPT`; place script arguments after `--` to separate
+them from host-tool options. This works on the supported Python 3.10 and newer.
 
 ## Development
 
@@ -208,6 +230,10 @@ Install the pinned Python development tools:
 python3 -m pip install --requirement requirements-dev.txt
 ```
 
+With Python 3.11 or later, this also installs coverage.py, with which
+[scripts coverage](ci.md#scripts-coverage) measures the unit tests of
+`scripts/`.
+
 Install ShellCheck 0.11.0 and shfmt 3.12.0 using the platform package manager
 to match the versions enforced in CI.
 
@@ -216,12 +242,8 @@ Run all lint and formatting checks before submitting a change:
 ```bash
 python3 -m ruff check scripts .github/specula
 shellcheck --shell=sh \
-  guest/common/init guest/alpine/nvx-container-enter \
-  guest/alpine/nvx-container-launch \
+  guest/common/init \
   guest/common/nvx-hostmount guest/common/nvx-identity-probe \
-  guest/common/nvx-init-agent \
-  guest/common/nvx-container-enter-azurelinux \
-  guest/common/nvx-container-launch-azurelinux \
   guest/common/nvx-sandbox-smoke \
   guest/common/nvx-snapshot guest/common/nvx-virtio-restore-probe \
   scripts/setup/setup-linux.sh
@@ -231,22 +253,20 @@ python3 -m pyright --pythonplatform Linux
 python3 -m pyright --pythonplatform Windows
 python3 -m ruff format --check scripts .github/specula
 shfmt -d -ln posix -i 4 -ci \
-  guest/common/init guest/alpine/nvx-container-enter \
-  guest/alpine/nvx-container-launch \
+  guest/common/init \
   guest/common/nvx-hostmount guest/common/nvx-identity-probe \
-  guest/common/nvx-init-agent \
-  guest/common/nvx-container-enter-azurelinux \
-  guest/common/nvx-container-launch-azurelinux \
   guest/common/nvx-sandbox-smoke \
   guest/common/nvx-snapshot guest/common/nvx-virtio-restore-probe \
   scripts/setup/setup-linux.sh
 shfmt -d -ln bash -i 4 -ci \
   .github/specula/setup-runner.sh guest/ubuntu/nvx-bashrc
 python3 scripts/check_markdown_links.py
+python3 scripts/check_test_layout.py
 ```
 
 Pyright runs in strict mode for both Linux and Windows platform APIs. The link
-check reads the files that Git tracks, so stage a new file before you run it.
+and test layout checks read the files that Git tracks, so stage a new file
+before you run them.
 
 ### Adversarial campaign controller
 
@@ -270,19 +290,15 @@ executor wrapper that provisions a separate disposable target and forwards
 the bounded executor protocol. See
 [Copilot-driven adversarial testing](adversarial-testing.md)
 for the containment and credential requirements, and for the Rust toolchain
-and nvx-rs that the target needs.
+and nvx that the target needs.
 
 Apply the configured Python and POSIX shell formatters with:
 
 ```bash
 python3 -m ruff format scripts .github/specula
 shfmt -w -ln posix -i 4 -ci \
-  guest/common/init guest/alpine/nvx-container-enter \
-  guest/alpine/nvx-container-launch \
+  guest/common/init \
   guest/common/nvx-hostmount guest/common/nvx-identity-probe \
-  guest/common/nvx-init-agent \
-  guest/common/nvx-container-enter-azurelinux \
-  guest/common/nvx-container-launch-azurelinux \
   guest/common/nvx-sandbox-smoke \
   guest/common/nvx-snapshot guest/common/nvx-virtio-restore-probe \
   scripts/setup/setup-linux.sh

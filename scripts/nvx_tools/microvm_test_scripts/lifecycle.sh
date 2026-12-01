@@ -18,7 +18,23 @@ uptime_before="$(awk '{ print int($1); exit }' /proc/uptime)"
 sleep 1
 uptime_after="$(awk '{ print int($1); exit }' /proc/uptime)"
 [ $((uptime_after - uptime_before)) -ge 1 ] || fail 43
-# The last byte ends the debug port's line, so that the marker starts one.
+# earlycon=xe9 starts the early console on the byte channel, and the kernel
+# console, the boot console hvc1 here and hvc0 without one, replaces it. The
+# kernel knows earlycon=, so it does not pass it to user space with the
+# parameters that it does not know.
+check_early_console() {
+    log="$(dmesg)"
+    case "$log" in *'bootconsole [earlyxe90] enabled'*) ;; *) fail 44 ;; esac
+    case "$log" in *'bootconsole [earlyxe90] disabled'*) ;; *) fail 45 ;; esac
+    if printf '%s\n' "$log" | grep -F 'Unknown kernel command line parameters' |
+        grep -qF 'earlycon='; then
+        fail 46
+    fi
+}
+check_early_console
+# OpenVMM relays the byte channel to its stderr beside the boot console, where
+# the scenario requires these bytes unchanged and in order. The last one ends
+# their line in the scenario's log, which interleaves stderr and the console.
 for octal in 000 015 012 177 377 012; do
     printf "\\$octal" | dd of=/dev/port bs=1 seek=233 count=1 conv=notrunc 2>/dev/null
 done

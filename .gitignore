@@ -7,9 +7,8 @@
 /.venv/
 /.ruff_cache/
 /.nvx-hosts.json
-/nvx-rs/target/
+/nvx/target/
 /tools/nvxd/target/
-/tests/runtime-adapter/target/
 __pycache__/
 *.py[cod]
 *.log

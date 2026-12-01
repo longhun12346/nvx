@@ -56,9 +56,9 @@ use nvx::protocol::cmdline::{self, Parameter};
 ///
 /// It is OpenVMM's own check, `platform_command_line_token_is_invariant` of
 /// `openvmm_helpers::snapshot::microvm`, compiled from the excerpts of OpenVMM's sources that
-/// `nvx-rs/tests/vectors/openvmm/` keeps, of the OpenVMM revision that NVX pins. NVX's tests check
+/// `nvx/tests/vectors/openvmm/` keeps, of the OpenVMM revision that NVX pins. NVX's tests check
 /// each token of a template's kernel command line with the same excerpts, and an ignored test of
-/// `nvx-rs/tests/openvmm_vectors.rs` compares them with the OpenVMM submodule. OpenVMM checks
+/// `nvx/tests/openvmm_vectors.rs` compares them with the OpenVMM submodule. OpenVMM checks
 /// tokens as text, so a token that is not UTF-8 is not on the allowlist, and it compares names
 /// exactly, though the kernel takes a dash in a parameter's name for an underscore.
 pub fn is_platform_token(token: &[u8]) -> bool {
@@ -66,18 +66,18 @@ pub fn is_platform_token(token: &[u8]) -> bool {
 }
 
 /// OpenVMM's allowlist of the kernel command-line tokens of its platform snapshot tier, compiled
-/// from the excerpts of its sources in `nvx-rs/tests/vectors/openvmm/`, unchanged.
+/// from the excerpts of its sources in `nvx/tests/vectors/openvmm/`, unchanged.
 #[allow(unreachable_pub)]
 mod openvmm {
     /// OpenVMM's `openvmm_defs` crate, of which the allowlist reads one constant.
     mod openvmm_defs {
         /// OpenVMM's `openvmm_defs::microvm`.
         pub(super) mod microvm {
-            include!("../../../nvx-rs/tests/vectors/openvmm/microvm_control_tty_command_line.rs");
+            include!("../../../nvx/tests/vectors/openvmm/microvm_control_tty_command_line.rs");
         }
     }
 
-    include!("../../../nvx-rs/tests/vectors/openvmm/platform_command_line_token_is_invariant.rs");
+    include!("../../../nvx/tests/vectors/openvmm/platform_command_line_token_is_invariant.rs");
 
     /// Returns whether OpenVMM's platform allowlist admits `token`.
     pub(super) fn admits(token: &str) -> bool {

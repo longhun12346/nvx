@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(error.0, REASON_MEMORY_UNSUPPORTED);
     }
 
-    /// Messages are the ones NVX really produces (nvx-rs `Artifacts::probe`, `Instance::start`,
+    /// Messages are the ones NVX really produces (nvx `Artifacts::probe`, `Instance::start`,
     /// `probe_hypervisor`); a reworded message degrades to the generic code, never to a wrong one.
     #[test]
     fn boot_failures_are_told_apart() {

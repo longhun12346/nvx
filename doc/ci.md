@@ -16,21 +16,22 @@ platform job also checks that its runner is still the host that the series'
 history comes from (see
 [Expected benchmark hosts](benchmarks.md#expected-benchmark-hosts)). CI runs
 none of OpenVMM's own tests: OpenVMM's checkin gates test the pinned revision
-of `feature/microvm/dev`, on each pull request into the branch and on each push
-to it, on OpenVMM's own runners, and the GitHub-hosted `openvmm-ci` job checks
+of `feature/microvm/dev`, on the pull requests into the branch that are ready
+for review and on the pushes to it, on OpenVMM's own runners, and the
+GitHub-hosted `openvmm-ci` job checks
 that they passed the jobs that cover NVX's use of OpenVMM; see
 [OpenVMM CI](#openvmm-ci).
 Two jobs per backend exercise Linux, SMP, virtio, sandbox, and snapshot
 behavior through the public OpenVMM CLI, on the NVX Linux kernel plus the
 selected Alpine, Ubuntu, or Azure Linux initramfs. Both run on the backend's
-`general` runners, with the same OpenVMM and `nvx-rs` builds. The
+`general` runners, with the same OpenVMM and `nvx` builds. The
 `nvx-microvm-tests-{kvm,mshv,whp}` jobs run the default suite on the Alpine
 initramfs, each in shards of about equal duration that run in parallel, one
 runner each (see [MicroVM test shards](#microvm-test-shards)). Beside them,
 the `nvx-microvm-guests-{kvm,mshv,whp}` jobs run the
 guest smoke and sandbox steps, which need no result of that suite: the public
 managed sandbox acceptance, the Ubuntu guest tests, the one-vCPU Azure Linux
-smoke set, the Ubuntu sandbox steps, and the runtime adapter scenarios. Only
+smoke set, and the Ubuntu sandbox steps. Only
 those steps read the Ubuntu and Azure
 Linux artifacts, so only the guest and sandbox jobs wait for them (see
 [Guest artifact handoff](#guest-artifact-handoff)). Every guest runs under the
@@ -51,7 +52,8 @@ where `<kernel>` is `default` or `debug`, the guest and sandbox jobs add
 own.
 Every harness launch, in the tests and the benchmarks, scans the OpenVMM
 console for the guest's [time ABI](design/3.2-clock-and-time.md) output, and the tests
-scan every virtio console they read over TCP the same way, to its end. An
+scan every boot console that they read, on a Unix socket or a named pipe, the
+same way, to its end. An
 `NVX-TIME-ABI-VIOLATION` event or a failed `NVX-TIME-ABI` conformance line
 fails the scenario at once with the guest's code and detail. Guests keep the
 console quiet, because every console byte costs a port exit. Only the initial
@@ -61,12 +63,12 @@ middle of a scenario. A guest prints one `NVX-TIME-ABI` line per recorded
 check phase (boot, then capture and restore after a restore) and a runtime
 line only when `/sbin/nvx-time status` asks, after waiting up to 30 s for
 pending checks. The test runners ask after every cold boot whose shell is on
-a console the harness reads, the OpenVMM console or a virtio console over
-TCP, before any other input, and wait for the query to exit, so the console's
-echo of later input cannot split its lines. Cold boots with no shell there are
-only scanned: one-shot workloads, and the managed lifecycle, where init starts
-the managed agent instead of a shell. A failing boot check still powers them
-off with status 193, which fails the run. The query must
+a console the harness reads, the OpenVMM console or a boot console that it
+connects to, before any other input, and wait for the query to exit, so the
+console's echo of later input cannot split its lines. Cold boots with no shell
+there are only scanned: one-shot workloads, and the managed lifecycle, where
+init starts the managed agent instead of a shell. A failing boot check still
+powers them off with status 193, which fails the run. The query must
 exit 0 with a passing `NVX-TIME-ABI` boot line, which reports ABI version 1,
 generation 0, a plausible TSC rate, and the backend's LAPIC rate; a missing
 line means the guest image or OpenVMM does not implement the ABI, a check
@@ -86,6 +88,15 @@ the script's output, that line first prints `NVX-GUEST-SCRIPT-START` and then
 sources the script into the shell, and the scenario reads only what follows.
 A staged script that waits for a line from the host turns the terminal's
 echo off before it announces that it waits.
+OpenVMM relays the byte channel to its stderr while the boot console is the
+guest's console, with no order against the console on its stdout, so where
+the test runners read stderr on the console's stream, a byte channel write can
+land inside a console line (#1290). The `lifecycle` scenario, whose script
+writes six bytes to the byte channel just before it prints its marker, reads
+stderr through a pipe of its own: it matches its markers only on the console,
+requires the six bytes on stderr, in order, and checks both streams for
+kernel log lines, which the early console prints on the byte channel. Its log
+interleaves the two streams by whole lines.
 The `smp`, `smp-snapshot`, and `restore-processors` scenarios run the guest
 warp probe, `/sbin/nvx-time-probe warp --bound-ns 1000`, over every pair of
 online CPUs after each boot or restore, in two rounds with all vCPUs halted
@@ -135,6 +146,51 @@ harness stages its check, report `/sys/kernel/rcu_stall_count` as 0 two
 seconds later, and show an uptime of at least 30 s, which proves that
 monotonic time advanced by the downtime. The captures share one downtime
 window, so the scenario adds about a minute per backend.
+Before each capture, the guest starts a CPU-bound workload in a cgroup of its
+own and freezes it, as guest preparation freezes the workload for paired
+scratch, arms a one-hour timer, records its clocks, its frequency correction,
+the workload's CPU time and cgroup usage, and the length of its kernel log, and
+leaves a slew of its clock in flight: an adjtime of 5 ms, which the kernel
+slews at 500 ppm for 10 s, and whose rate it caches in its tick length from the
+next second on, which a second's wait lets pass. Each capture's OpenVMM boots
+with the `host-rate-offset-ppm` test hook at 100 ppm, so that the guest holds a
+large frequency correction, which the host's own, at most 250 ppm on a
+qualified host, composes with under Linux's 500 ppm limit, and the capture
+allows this preparation 15 s beyond the scenario's timeout. The
+scenario then restores each snapshot again after a simulated year: OpenVMM's
+`downtime-add-s` test hook adds what brings the downtime to 60 s below the
+time ABI's
+[365-day bound](design/3.2-clock-and-time.md#328-downtime-and-continuity),
+from the same boot's monotonic clock without expedited grace periods, and from
+UTC with them, through the `boot-id-mismatch` hook, which simulates a reboot
+or another host. Each guest must pass the warp probe and its restore checks,
+report no RCU stall and no kernel warning since the capture, and record the
+downtime from the expected source. Against its realtime clock, which must
+stand within 10 s of host UTC, its raw monotonic clock must have advanced by
+the simulated downtime at the declared TSC rate, to the kHz, within 1 s plus
+0.5 ppm for the kernel's rounded clocksource multiplier, and its monotonic and
+boot-time clocks by the simulated downtime itself, within 1 s plus 1 ppm,
+whatever frequency correction and slew it held before the capture, since the
+capture holds the declared rate: clocks that kept the 100 ppm and the slew,
+about 555 ppm, would stand some 17,000 s beyond it. The timer must
+fire within 10 s of the restore's clock step, before or after it, the frozen
+workload must gain no CPU time or cgroup usage across the restore and about a
+second's in the second that it then runs, and the restore must print its
+marker at most 10 s later than the snapshot's restore after the 30 s downtime
+did: Linux accumulates the year's TSC advance in its first tick after the
+restore, 128 ticks per step with interrupts off, which took up to about 3 s on
+8 vCPUs in qualification.
+The harness prints a summary of each restore, and the CPU time of the console
+shell's reaped children, among them the capture's requester, which ran at the
+capture, must stay below ten minutes: the guest kernel's
+[scheduler patch](../kernel/patches/0005-sched-charge-at-most-a-second-at-once.patch)
+charges a running task at most a second of one runtime update, where Linux
+would charge the requester the year and could overflow its scheduler's
+arithmetic: about one restore in twenty then dereferenced NULL in
+`pick_task_fair()` and left its processor spinning on the runqueue lock. Last,
+OpenVMM must refuse a restore of the first snapshot with the bound plus one
+second, with `E_DOWNTIME_EXCESSIVE`, before the guest runs. The simulated
+restores add about a minute per backend.
 The `time-abi-conformance` scenario boots the largest requested vCPU count and
 runs the guest's exhaustive CI check, `/sbin/nvx-time exhaustive`, which the
 boot check leaves to CI. On every online CPU it checks every leaf
@@ -175,11 +231,23 @@ count,
 held correction, clock-step state, or sample disruption counter discards and
 retries the window, as does a sample that fails to pair or whose uncertainty
 exceeds the 100 µs that the guest's discipline accepts, since `nvx-time sample`
-reports one beyond it too. Every sample must carry the test-hook
+reports one beyond it too. The script also retries a window between whose
+samples the host's time service updated host UTC, since the update may begin
+a slew that neither sample shows. Linux grows host UTC's maximum error by
+500 µs a second while a time service synchronizes host UTC, and the service
+sets it at each update, so a second sample whose maximum error grew by less
+over the whole seconds between the samples' host UTC follows an update;
+Windows reports no maximum error. A chronyd that updates host UTC every 8 s,
+as on NVX's Linux runners, does so in most windows, so the checker still uses
+such a window when host UTC ran at its published correction. Every
+sample must carry the test-hook
 flag. The correction that the guest's boot
-step or restore repair took must lie within 75 ppm, half the 150 ppm of the
-smallest hook, of the one that the first stable sample publishes, so that it
-isn't a stale one. Between the stable pair, which pairs host UTC and
+step or restore repair took must come from a sample that the hook altered, as
+the guest's time state reports with `host_test_hooks=1`: the capture runs
+without the hook, so a restore whose repair kept the snapshot's correction
+holds one without it. The check doesn't compare that correction with a later
+sample's, since the host's time service may slew host UTC, and so change its
+correction, in between. Between the stable pair, which pairs host UTC and
 the guest's clock with the guest TSC, both must run at their corrections
 against the TSC counted at the declared rate. The guest's clock must run at the
 one that it holds, within 1 ppm beyond the uncertainty of its pairings; a guest
@@ -188,9 +256,13 @@ allowance, at most 41 ppm for two samples 5 s apart within the bound, must stay
 below half the held correction, or the check fails as inconclusive. Host
 UTC must run at its published one, within 75 ppm beyond half that correction's
 change and the pairing bounds, so that the hook skewed both alike: 75 ppm is
-half the 150 ppm that a hook that skewed only one of them would leave, and the
-host's time service may slew host UTC between two samples, by up to 25 ppm on
-the test VMs measured so far. The 900 ppm restore exceeds Linux's limit
+half the 150 ppm that a hook that skewed only one of them would leave. A slew
+that the host's time service began before the first sample shows in that
+sample's correction, which half the change covers if the slew ends before the
+second, and one that it begins between the samples follows an update, after
+which a window whose host UTC ran off its correction is retried. A hook that
+skewed host UTC or its correction alone fails every window. The 900 ppm
+restore exceeds Linux's limit
 whatever the host's own correction, and the guest must hold the limit and
 report `frequency_limited=1`. Both restores must also pass the warp probe and
 their restore checks.
@@ -204,14 +276,21 @@ a cold boot that declares that profile, and passing boot checks. It then
 captures the guest and restores it with `auto` and no hook: the restore must
 take the snapshot's host profile without another warning, and pass the warp
 probe and its restore checks.
-The `snapshot-core` scenario first sends a snapshot request to a guest that
-OpenVMM launched without a snapshot destination. OpenVMM releases the request,
-so it returns in the source, which must continue exactly once. Before the
-request, the guest's snapshot agent saved and overrode the stall detectors'
-settings, and it must restore them when the request returns
-(`nvx-time cancel-capture`). Afterwards, `nvx-time status` must exit 0 with a
-passing boot line at generation 0 and no restore line, and
-`/sys/module/rcupdate/parameters/rcu_cpu_stall_suppress` must read 0.
+The `snapshot-rollback` scenario fails a capture after its quiesce. The
+guest's RAM has a file of its own, so the snapshot destination's parent holds
+nothing, and it disappears after boot: the capture quiesces and saves the VM,
+then fails to publish, and OpenVMM rolls it back. The request must return in
+the source with status 0, after OpenVMM's capture profile records exactly one
+quiesce and one save but no publication, and the source must pass the checks
+of a released request. Before the request, the guest's snapshot agent saved
+and overrode the stall detectors' settings, and it must restore them when the
+request returns (`nvx-time cancel-capture`): `nvx-time status` must then exit 0
+with a passing boot line at generation 0 and no restore line, and
+`/sys/module/rcupdate/parameters/rcu_cpu_stall_suppress` must read 0. Once the
+parent is back,
+a second request of the same source must publish a snapshot and end the
+source with status 0, leaving only the snapshot in the parent, and the
+snapshot's restore must continue past that request exactly once.
 The `platform-zero-fill` scenario covers a platform restore whose `distro`
 image is shorter than the snapshot's and whose fresh scratch is absent. It
 captures a platform snapshot with a 1 MiB `distro` placeholder and a 1 MiB
@@ -239,32 +318,40 @@ admits, which must receive no other request, and serve the host through the
 forward only when its policy has one. Before the guest runs, OpenVMM must
 refuse a restore of the template that keeps its policy but passes another or
 explicit host loopback, a new address, a proxy that is not the gateway, a
-forward whose host port another socket holds, the option on a platform
-snapshot captured with plain deny-all egress, which leaves host loopback
-allowed, and the option on a cold boot, and no restore may change the
-template.
-The `untiered-network-policy` scenario covers a NIC template without a tier, a
-snapshot without sandbox blocks, as the non-sandbox mode captures one, whose
-NIC was captured with the complete deny-all policy. It restores the template
-with `--restore-network-policy` four times: under the template's own deny-all,
-under egress rules that admit DNS over IPv4 and one host service, with
-explicit host loopback and a forward under egress rules that admit DNS over
-IPv6 alone, and with private-network ingress and allowed egress. The
-template's guest learned no DNS server and runs no announcer of its listeners,
-so each restore's repair applies those of the restore's policy, which restore
-packet version 6 carries, before it acknowledges the restore: the guest's
-resolver must name exactly the policy's DNS server, and no gateway without
-one, and the announcer must run exactly when the policy publishes the guest's
-listeners. Each restore must reach through its gateway exactly the
-host-loopback services that its policy admits, which must receive no other
-request, and the host must reach the guest's server through the forward and
-through the port that the policy publishes: on host loopback alone, which no
-other host address reaches, or to the host's private networks, through a host
-address other than loopback. It must find the server on no host loopback port
-without a publication. Before the guest runs, OpenVMM must refuse a restore
-that keeps the template's policy but passes another, and one that passes
-private-network ingress without the option, and no restore may change the
-template.
+forward whose host port another socket holds, with a fatal error that leads
+with the stable code `E_PORT_FORWARD_BIND`, the option on a platform snapshot
+captured with plain deny-all egress, which leaves host loopback allowed, and
+the option on a cold boot, and no restore may change the template.
+The `untiered-network-policy` scenario, one of the public sandbox scenarios
+that the guest and sandbox jobs run (see below), covers a NIC template without
+a tier: a named snapshot that `nvx snapshot capture --net` captures, of a
+blockless VM whose NIC has the complete deny-all policy. It restores the
+template four times, with the network options of a sandbox of the Ubuntu
+layer over a RAM upper, at the NIC's captured address, as the restore's own
+policy, and runs the scenario's checks as the restored workload: through
+`nvx snapshot restore`, under the template's own deny-all and with
+private-network ingress and allowed egress, and through
+`nvx run --restore-snapshot`, under egress rules that admit DNS over IPv4
+and one host service, and with explicit host loopback and a forward under
+egress rules that admit DNS over IPv6 alone. The template's guest learned no
+DNS server and runs no announcer of its listeners, so each restore's
+activation applies those of the restore's policy: the guest's resolver must
+name exactly the policy's DNS server, and no gateway without one, and the
+announcer must run exactly when the policy publishes the guest's listeners.
+Each restore must reach through its gateway exactly the host-loopback services
+that its policy admits, which must receive no other request, and the host must
+reach the guest's server through the forward and through the port that the
+policy publishes: on host loopback alone, which no other host address reaches,
+or to the host's private networks, through a host address other than loopback.
+It must find the server on no host loopback port without a publication, while
+the guest holds the server's port, which the host cannot release: it must
+check within two seconds of seeing the server listen, and see the six-second
+hold end at least two seconds after its check, so that a check that a late
+marker could have moved past the hold fails instead of passing. Before it
+provisions anything, the CLI must refuse a restore of the template without
+`--network-profile`, and one that names the NIC's address with `--net`. No
+restore may change the template, or leave its sandbox or an OpenVMM process
+behind; a failed run keeps the VM log of each sandbox that it leaves.
 The `platform-filesystem` scenario covers a share that a platform restore
 attaches to the filesystem slot that the capture left dormant, as a clone's
 export does. It captures a platform snapshot without `--mount` and restores it
@@ -310,8 +397,8 @@ line and adds it to the GitHub job summary, because CI keeps the guest logs only
 for failed jobs: the number of warp probe runs with their worst
 `max_abs_offset_ns` and `max_backward_ns`, the count and `elapsed_us` range of
 the newest check that each `nvx-time status` query reported (boot after a cold
-boot, restore after a restore, and capture after `snapshot-core`'s released
-request), the exhaustive check's summary, and the
+boot, restore after a restore, and capture after `snapshot-rollback`'s
+rolled-back request), the exhaustive check's summary, and the
 `restore-downtime` stall counts. Where the guest reports a check's CPU time
 (`cpu_us`), the line also gives its range and how many checks exceed the
 backend's CPU-time budget for their phase. The budgets come from guest
@@ -327,25 +414,23 @@ The `nvx-microvm-debug-{kvm,mshv,whp}` jobs run `test-microvm --debug-kernel`
 on the CI debug kernel (`build/vmlinux-debug`, built from
 `kernel/config-microvm-debug`), whose soft-lockup and hung-task detectors
 production kernels leave out. It selects the same-host restore scenarios
-`smp`, `smp-snapshot`, `restore-processors`, `restore-downtime`, and
-`snapshot-tiers`. The jobs skip every other test step, because those boot the
+`smp`, `smp-snapshot`, `restore-processors`, and `restore-downtime`. The jobs
+skip every other test step, because those boot the
 production kernel, which the `nvx-microvm-guests-{kvm,mshv,whp}` jobs already
 cover: the public managed execution configuration, the Ubuntu and Azure Linux
 guest tests, the Ubuntu sandbox layer and live-share smoke tests, and the
 caller-owned live-share test. Any
 RCU stall, soft lockup, or hung task makes the guest's time ABI watcher power
 off with status 194, which fails the run. Every guest those scenarios restore
-asks `nvx-time status` before it exits
-(`snapshot-tiers` after its tier assertions), which waits for the restore's
-deferred checks and must report a passing restore line, so no restore leaves
-its checks pending. The one exception is `snapshot-tiers`' gate-timeout check,
-whose guest OpenVMM stops at the restore gate on purpose. The harness refuses
+asks `nvx-time status` before it exits, which waits for the restore's deferred
+checks and must report a passing restore line, so no restore leaves its checks
+pending. The harness refuses
 a kernel whose `vmlinux-debug.config` lacks the detectors, because the guest's
 boot check of those detectors passes vacuously. To bound the cost, pull requests
 run the debug kernel on MSHV only, rather than on KVM, whose general runners
 queue the most (see
 [Job graph and runner capacity](#job-graph-and-runner-capacity)), while merge
-groups run it on KVM alone and `dev` pushes and full runs run it on every
+groups run it on KVM alone and pushes and full runs run it on every
 backend. Each job takes about five minutes on its own runner, in parallel with
 the other microVM jobs. The jobs gate the required status check, the
 development release, and the recording of the performance results. The GitHub-hosted `debug-kernel` job
@@ -408,8 +493,10 @@ pair instead.
 The `console-exit` scenario delays host console reads for two seconds after
 snapshot restore to exercise output backpressure. For each requested processor
 count it requires byte-exact delivery of a 64 KiB payload and the final marker,
-and preserves guest exit statuses 0 and 37. This checks both device and host-relay
-draining without adding sleeps to the measured benchmark workloads.
+which the guest writes to the boot console before it exits with status 0 and
+to the byte channel before it exits with status 37, and preserves both
+statuses. This checks the draining of both consoles' devices and host relays
+without adding sleeps to the measured benchmark workloads.
 The harness waits for the output reader's EOF notification even after the
 process exits, so delayed final output chunks cannot create a false failure.
 
@@ -425,6 +512,61 @@ the guest must have installed the IPv6 default route that the last token,
 `virtnet_gw6=`, names. OpenVMM must refuse a command line one byte longer
 before boot, with an error that names its length and the limit.
 
+The `virtio-features` scenario covers the guest-visible virtio features of
+[Table 2.8](design/2.5-device-topology-transport-and-discovery.md). It boots a
+guest with every fixed virtio device: the NIC, the dormant host filesystem
+slot, both consoles, and both sandbox blocks. Once a driver has bound each of
+the six, the guest reports, for each, the base of its MMIO window, its virtio
+device ID, and the features that its driver negotiated, which
+`/sys/bus/virtio/devices/*/features` lists. Each device must have negotiated
+exactly the features of its row, so a feature that a device offers besides its
+documented ones fails the scenario whenever Linux's driver takes it, as
+`VIRTIO_F_ACCESS_PLATFORM` and the console size of an earlier microVM would,
+and so does a documented feature that the guest lacks. A unit test checks that
+the scenario's devices are those of Tables 2.7 and 2.8, and OpenVMM's unit
+tests check the exact feature mask that each device offers.
+
+The `interrupt-map` scenario covers the interrupt map of
+[2.4.2](design/2.4-interrupt-and-io-architecture.md#242-interrupt-routing) and
+[Table 2.7](design/2.5-device-topology-transport-and-discovery.md). It boots a
+guest with every fixed virtio device: the NIC, the host filesystem with a
+share, both consoles, and both sandbox blocks. Once a driver has bound each of
+the six, the guest reports, for each, the base of its MMIO window and the
+interrupt that its driver requested, as `/sys/kernel/irq` describes it: its
+controller and input, its trigger, its handlers, and how many times it fired.
+It then drives each device, pinging the gateway, reading the share, writing to
+the boot console, attaching to the control console's session broker, reading
+the `distro` block and writing the `scratch` block past the page cache, and
+reports again. A console's driver waits for each write's completion by polling
+the used ring of the console's output, and takes the buffer back as soon as the
+device returns it, so a write interrupts only when the device reads the
+driver's used event before the driver moves it, a race that the driver can win
+at every write (#1400). The guest therefore writes to the boot console until a
+write interrupts, and has the control console interrupt with input instead,
+which nothing waits for: it sends the broker the bootstrap `GuestAttach`
+record, and the device writes the broker's answer, a `Reset` record, into a
+buffer of the console's input. Each write to a terminal of the hvc layer also
+wakes the thread that polls every open one, which can take the answer from the
+used ring between the device's update of the used index and its read of the
+used event, so the device rightly skips that interrupt too (#1825). The broker
+answers once per device reset, so when an attach does not interrupt, the guest
+reports the console's word of the shared interrupt-status page and the answer
+that waits on its terminal, rebinds the console's driver, which resets the
+console, and attaches again, up to eight times. Each device must interrupt on
+the IOAPIC input of its window, 16 through 23, edge-triggered and with no other
+handler, its interrupt must have fired, and `/proc/interrupts` must count no
+APIC error or spurious PIC interrupt (`ERR`), no level-triggered interrupt that
+the IOAPIC misrouted (`MIS`), and no spurious APIC interrupt (`SPU`). The guest
+also reports how many of each device's interrupts lately found no work for any
+handler (`unhandled` in `/proc/irq/<n>/spurious`), which the scenario does not
+check: a console's driver polls for its output's completion, so nearly every
+interrupt of a console finds no work, and the NIC's polling can leave one such
+interrupt too. A guest with the NIC, the share, and the boot console then
+captures a snapshot, whose restore must report the same interrupts and fire
+them again. A unit test
+checks that the scenario's interrupts are those of Table 2.7, and OpenVMM's
+unit tests check the MP table's routing and each slot's input.
+
 Shared guest artifacts are built with Docker on a GitHub-hosted Ubuntu runner.
 The kernel, Alpine initramfs, Ubuntu initramfs, and Ubuntu EROFS layer use
 separate cache keys. The EROFS layer's entry also holds the sandbox scratch
@@ -435,18 +577,18 @@ modules, the Dockerfile, and `.dockerignore`; the Rust builder image itself is
 pinned by digest. Every guest image key also ends with the path-aware digest
 of the Rust guest binaries' inputs that the guest package manifests record,
 which `nvx.py guest-binary-source-identity` prints, because the images carry
-only those binaries of `nvx-rs` and `hashFiles` hashes contents only. The
+only those binaries of `nvx` and `hashFiles` hashes contents only. The
 inputs are the files that the guest binaries' build reads:
-`rust-toolchain.toml`; the crate's manifest, lockfile, build script, and Cargo
-configuration; every file under `nvx-rs/src/` but the host side, which is the
-`host` and `testing` modules and the `nvx-rs` and `nvx-fake-openvmm` binaries,
-and the test modules, which are the `tests.rs` files, the `tests` directories,
-and the managed agent's `loopback` harness; and the two Python modules that
+`rust-toolchain.toml`; the crate's manifest, lockfile, and Cargo
+configuration; every file under `nvx/src/` but the host side, which is the
+`host` and `testing` modules and the `nvx` and `nvx-fake-openvmm` binaries,
+and the test modules, which are the `tests.rs` files and the `tests`
+directories; and the two Python modules that
 define the build. `GuestRustBuildConstants` in
 [`build_constants.py`](../scripts/nvx_tools/build_constants.py) selects them,
-and every guest build fails when Cargo's dep-info for the nine executables
+and every guest build fails when Cargo's dep-info for the ten executables
 lists another file, such as a host module that guest code starts to compile.
-A change to the host side or a test of `nvx-rs` therefore rebuilds no guest
+A change to the host side or a test of `nvx` therefore rebuilds no guest
 image, and a change to any file that a guest binary compiles rebuilds them
 all. Ubuntu keys also include the Canonical archive pin, supplemental
 package lock, common guest sources, shared download and guest descriptor
@@ -455,28 +597,41 @@ that read it as a workflow artifact of its own, under its build filenames (see
 [Guest artifact handoff](#guest-artifact-handoff)). Each
 backend also boots the Ubuntu initramfs and runs
 `/sbin/nvx-sandbox-smoke` from the Ubuntu EROFS layer as UID/GID 65534 over a
-fresh ext4 scratch copy, with a 32 MiB `--memory-max` and an 8-process
-`--pids-max`. The probe verifies the
-[sandbox security profile](run.md#experimental-single-workload-sandbox): the
-fixed identity, empty capability sets and `no_new_privs`, private mount, PID,
-and UTS namespaces, the private device view and read-only sysfs, the
-container cgroup, the overlay root over read-only image layers with its upper
-directory on scratch, and that the memory controller kills an allocation of
-twice the limit and the pids controller stops the workload at eight
-processes. The live-share runs below repeat the profile checks. Each
+fresh ext4 scratch copy, as the one workload of an `nvx sandbox run`, which
+nvx-init executes. The probe verifies the
+[sandbox security profile](run.md#experimental-single-workload-sandbox) of
+such an execution: the fixed identity, empty capability sets and
+`no_new_privs`, the host name, the device view and read-only sysfs, and the
+overlay root over read-only image layers with its upper directory on scratch.
+The live-share runs below repeat the profile checks. Each
 backend also runs the public `managed-exec-config`, `sandbox-lifecycle`,
-`sandbox-proxy-only`, and `sandbox-ram-upper` scenarios of `test-microvm`,
-which drive `nvx-rs sandbox run`, `provision`, `start`,
+`sandbox-proxy-only`, `sandbox-ram-upper`, and `sandbox-gpt-layer` scenarios
+of `test-microvm`, which drive `nvx sandbox run`, `provision`, `start`,
 `exec`, `stop`, and `deprovision` as subprocesses (see
 [Run](run.md#managed-lifecycle)): request-scoped working directories and
-environments, timeouts, nonzero exits, stdout and stderr, bounded output and
-outcome reports, warm-guest state across requests and restarts, identity
+environments, timeouts, nonzero exits, stdout and stderr, output that `exec`
+streams whole past the 1 MiB that version 1 of NVXC forwarded, outcome
+reports, warm-guest state across requests and restarts, identity
 refusal, fail-closed lifecycle transitions, a crashed OpenVMM's stale runtime
 state, teardown that leaves no OpenVMM process, control endpoint,
 capability, or runtime record while the layer and scratch artifacts survive,
 a proxy-only network, whose guest reaches a test proxy on host loopback at
-its gateway and no other destination, and sandboxes whose overlay upper is a
-tmpfs in guest memory, with no scratch image.
+its gateway and no other destination, sandboxes whose overlay upper is a
+tmpfs in guest memory, with no scratch image, and sandboxes whose root is a
+GPT disk, over either upper, so that the three backends run the CLI's twelve
+cold cells (see the [case matrix](acceptance-case-matrix.md#cold-boots)). The
+public `vm-lifecycle` scenario then creates, spawns, connects to, attaches to
+again, and stops a VM through the public API of `nvx`. The public
+`snapshot-core` and `snapshot-tiers` scenarios capture a named snapshot with
+`nvx snapshot capture`, with nvx-init as the guest, and restore it with
+`snapshot restore` and `run --restore-snapshot` (see
+[Run](run.md#named-snapshots)): restores of each image format over each upper,
+repeated restores with fresh entropy and machine IDs, clocks that follow the
+host's across the downtime, concurrent restores that take turns at the
+snapshot's lock, failed restores, and snapshots that no restore changes. The
+public `untiered-network-policy` scenario restores a named snapshot with a NIC,
+which `snapshot capture --net` captures, under four network policies, as
+described above.
 Their bounded evidence is part of the backend's failure logs. The same
 entrypoint then verifies a live virtio-fs
 share inside the container: a read-write `/workspace` share with a denied
@@ -507,7 +662,7 @@ read-write file but neither remove nor rename either one. The host requires
 the guest's writes in the workspace and the read-write file, an unchanged tool
 cache, read-only file, and denied files, and unchanged files beside the shared
 files, both for a
-one-shot run and for a managed sandbox whose format-6 configuration must
+run and for a managed sandbox whose format-6 configuration must
 persist every share and its kind and whose `stop` must leave a cleanly
 unmounted scratch
 filesystem. Each backend then attaches a read-write `/workspace` share whose
@@ -519,8 +674,8 @@ writes to succeed only in `nvx-writable` and to fail with `EROFS` everywhere
 else, a hard link of a read-only file into `nvx-writable` to fail, and
 `nvx-denied` to list only `nvx-allowed`, whose file stays readable while
 `nvx-denied/secret` stays hidden. The host requires the guest's writes in
-`nvx-writable` and no other change to the share, both for a one-shot run and
-for a managed sandbox whose format-5 configuration must persist the denied,
+`nvx-writable` and no other change to the share, both for a run and for a
+managed sandbox whose format-5 configuration must persist the denied,
 allowed, and writable paths and whose `stop` must leave a cleanly unmounted
 scratch filesystem. The default `filesystem-policy` scenario of `test-microvm`
 covers the same policy as guest root, whose permission checks mode bits never
@@ -532,13 +687,14 @@ writable handle open across the capture. On Linux, a
 world-writable share then runs with `--mount-owner caller`. The runners grant
 OpenVMM neither `CAP_SETUID` nor `CAP_SETGID`, so it can neither assume the
 65534 workload identity nor drop the backend group through which it opens
-`/dev/kvm` or `/dev/mshv`. The smoke script's `eperm` mode therefore
-requires reading and listing the share to fail with `EPERM` and writes to
-fail, and the host requires the share to be unchanged, both for a one-shot
-run and for a managed sandbox whose configuration must persist the mode. The `filesystem-owner` scenario of
-`test-microvm` likewise requires guest root and a foreign guest identity to
-fail with `EPERM` on the runners, and a root-owned export to be rejected
-before boot; on Windows, `--mount-owner caller` must be rejected before boot.
+`/dev/kvm` or `/dev/mshv`. The guest agent of a run, and of a managed
+sandbox whose configuration must persist the mode, therefore fails to map the
+share with `EPERM` before any workload runs, which fails the run and the
+start, and the host requires the share to be unchanged. The `filesystem-owner`
+scenario of `test-microvm` likewise requires guest root and a foreign guest
+identity to fail with `EPERM` on the runners, and a root-owned export to be
+rejected before boot; on Windows, `--mount-owner caller` must be rejected
+before boot.
 OpenVMM's unit tests, which its own CI runs (see [OpenVMM CI](#openvmm-ci)),
 check the host identity that each request runs as,
 including guest root squashed to an export owner other than OpenVMM. Where
@@ -549,8 +705,8 @@ groups, or create a device node. When the test process also passes
 `CAP_SETUID` and `CAP_SETGID` to OpenVMM, as on a privileged developer host,
 the scenario requires the foreign identity to own the files it creates.
 Linux/KVM runs the
-broader Ubuntu SMP, managed lifecycle, network snapshot, blockless snapshot,
-and workload-identity set.
+broader Ubuntu SMP, managed lifecycle, network snapshot, and workload-identity
+set.
 
 OpenVMM release executables and provenance are built once by the independently
 addressable `build-openvmm-linux-gnu`, `build-openvmm-linux-musl`, and
@@ -582,33 +738,34 @@ consumer downloads both the normalized executable and its build provenance,
 then restores executable permissions on Linux.
 
 The microVM test jobs run their sandboxes and microVMs with
-[`nvx-rs`](../nvx-rs/README.md#the-nvx-rs-cli), and compile their egress
-policies with it, so they take `nvx-rs` the same way, and every release
+[`nvx`](../nvx/README.md#the-nvx-cli), and compile their egress
+policies with it, so they take `nvx` the same way, and every release
 package ships it. One GitHub-hosted job per operating system builds it with
-`--release --locked --features cli` and puts it at `nvx-rs/target/release/`,
-where the microVM tests look for it: `build-nvx-rs-linux-musl` builds a static
+`--release --locked --features cli` and puts it at `nvx/target/release/`,
+where the microVM tests look for it: `build-nvx-linux-musl` builds a static
 `x86_64-unknown-linux-musl` executable, which runs on every self-hosted Linux
-runner, and `build-nvx-rs-windows-msvc` an `x86_64-pc-windows-msvc` executable
+runner, and `build-nvx-windows-msvc` an `x86_64-pc-windows-msvc` executable
 with a static C runtime, which needs no Visual C++ redistributable. Each job
 records the build's provenance with
-[`record-nvx-rs-provenance`](usage.md#record-nvx-rs-provenance) and uploads
+[`record-nvx-provenance`](usage.md#record-nvx-provenance) and uploads
 the executable and the provenance as the one-day
-`nvx-rs-linux-musl-executable` and `nvx-rs-linux-musl-provenance` artifacts, or
-the `nvx-rs-windows-msvc-*` pair. The workflows that take them name the pair by
-its base name, `nvx-rs-linux-musl` or `nvx-rs-windows-msvc`, as they name the
+`nvx-linux-musl-executable` and `nvx-linux-musl-provenance` artifacts, or
+the `nvx-windows-msvc-*` pair. The workflows that take them name the pair by
+its base name, `nvx-linux-musl` or `nvx-windows-msvc`, as they name the
 OpenVMM artifacts. The NVX CLI job of each operating system downloads both, the
 executable where the build put it and the provenance into `build/`, and runs
-the CLI tests with that executable, with `NVX_RS` naming it for the tests that
+the CLI tests with that executable, with `NVX` naming it for the tests that
 run it directly. Each microVM test job of that operating system downloads
-the executable into `nvx-rs/target/release/` and restores its executable
+the executable into `nvx/target/release/` and restores its executable
 permission on Linux, where the scenarios and the sandbox steps run it. The
 platform jobs don't take it, but the package job of each platform downloads
 both through the
 [`package-release`](../.github/actions/package-release/action.yml) action,
-the provenance into `build/`, so that each package ships the `nvx-rs` of its
-operating system. The `managed-lifecycle` scenario also builds
-and runs the ignored `nvx-rs` test `tests/managed_lifecycle.rs` with Cargo on
-the runner.
+the provenance into `build/`, so that each package ships the `nvx` of its
+operating system. The `managed-lifecycle` and `vm-lifecycle` scenarios also
+build and run the ignored `nvx` tests
+`src/host/session/tests/managed_lifecycle.rs`, a unit test of the library with
+the `cli` feature, and `tests/vm_lifecycle.rs` with Cargo on the runner.
 
 Once the required artifacts are
 ready, benchmarks run in parallel with the NVX test layer, each on its backend's
@@ -630,14 +787,16 @@ of those jobs.
 `smp-lapic` repeats `smp` with the counting-LAPIC facts asserted, for explicit
 local use only; no CI job runs it. [Benchmarks](benchmarks.md#ci-collection)
 lists the jobs that consume, gate, publish, or persist the results. The workflow uses the read-only OpenVMM deploy key stored in the
-`OPENVMM_DEPLOY_KEY` Actions secret to fetch the private submodule at its pinned
+`OPENVMM_DEPLOY_KEY` Actions secret to fetch the OpenVMM submodule at its pinned
 commit. Shared guest binaries and development release packages move through
 short-lived workflow artifacts alongside the OpenVMM handoff and benchmark
 results. Caches only accelerate reproducible build inputs and outputs; consumers
 do not depend on them as a handoff.
 Pull requests and merge groups gate regressions against recent matching-platform
-history, and successful pushes to `dev` append their p50 values under `data/`. A
-pull request or merge group that changes no input of the platform or package
+history, and successful pushes to `dev` record their p50 values, which a full
+run of `dev` then appends under `data/` (see
+[Development releases and performance history](#development-releases-and-performance-history)).
+A pull request or merge group that changes no input of the platform or package
 jobs skips those jobs and the gate (see
 [Change classification](#change-classification)). Metadata-only
 performance jobs use GitHub-hosted Ubuntu runners. Provisioning instructions
@@ -654,16 +813,16 @@ from, so queueing a fork's pull request runs its code on the fleet, as the
 
 ## Job graph and runner capacity
 
-A `dev` push, a pull request that is ready for review, a merge group, or a
+A push, a pull request that is ready for review, a merge group, or a
 scheduled or manually dispatched full run starts these jobs at once: `quality`,
-`nvx-rs`, `build-nvx-rs-linux-musl`, and `build-nvx-rs-windows-msvc` on
+`nvx`, `build-nvx-linux-musl`, and `build-nvx-windows-msvc` on
 GitHub-hosted runners, and `openvmm-changes`, which classifies a push, pull
 request, or merge group and selects every suite for a full run (see
 [Change classification](#change-classification)). A merge group also starts
 `cancel-superseded-merge-groups` on a GitHub-hosted runner, which nothing waits
 for (see [Superseded merge groups](#superseded-merge-groups)). Each NVX CLI
 job, `nvx-cli-linux` or `nvx-cli-windows`, starts on a GitHub-hosted runner
-when the `nvx-rs` build of its operating system ends. When
+when the `nvx` build of its operating system ends. When
 `openvmm-changes` finishes, the jobs that it selects start: `artifacts`,
 `distro-artifacts`, and `debug-kernel` restore or build the guest artifacts on
 GitHub-hosted runners (see
@@ -671,14 +830,15 @@ GitHub-hosted runners (see
 producers restore or build OpenVMM on a KVM, an MSHV, and a WHP runner, and
 `openvmm-ci` checks OpenVMM's own CI of the pinned revision on a GitHub-hosted
 runner (see [OpenVMM CI](#openvmm-ci)). Each microVM test job waits for
-`artifacts`, its OpenVMM producer, and the `nvx-rs` build of its operating
+`artifacts`, its OpenVMM producer, and the `nvx` build of its operating
 system, and each platform job for `artifacts` and its OpenVMM producer alone.
 Beside each platform job, a package job on a GitHub-hosted runner of the
 platform's operating system, `package-kvm`, `package-mshv`, or `package-whp`,
 packages the platform's release once `artifacts`, `distro-artifacts`, the
-platform's OpenVMM producer, and the `nvx-rs` build of its operating system
-end. The microVM guest and sandbox jobs also wait for `distro-artifacts`, and
-the debug-kernel jobs for `debug-kernel`. `Performance regression gate`,
+platform's OpenVMM producer, and the `nvx` build of its operating system
+end (see [Release packages](#release-packages)). The microVM guest and sandbox
+jobs also wait for `distro-artifacts`, and the debug-kernel jobs for
+`debug-kernel`. `Performance regression gate`,
 `Publish development release`, `Record performance results`, and `Required
 status check` wait for the jobs whose results they check, and in a full run of
 `dev`, `Package nvx crate` waits for `Required status check` and
@@ -709,40 +869,42 @@ queries the host's event logs for up to 120 s each, gives its launches 300 s.
 A launch that outlasts its limit fails its test with what PowerShell printed
 until the test killed it, which the test also writes to stderr at once:
 unittest reports failures only once the run ends, which a job that reaches its
-own time limit never does. Each job tests the `nvx-rs` executable that the
-microVM tests of its operating system run, which the `nvx-rs` build job of that
+own time limit never does. Each job tests the `nvx` executable that the
+microVM tests of its operating system run, which the `nvx` build job of that
 operating system hands it, as described above.
-Each also runs the ignored `nvx-rs` test `tests/openvmm_vectors.rs`, which
+Each also runs the ignored `nvx` test `tests/openvmm_vectors.rs`, which
 compares the submodule's control-session protocol vectors, and the lines of its
 platform allowlist of kernel command-line tokens, with the copies that the
-protocol and template tests read in the `nvx-rs` job, which cannot check out
-OpenVMM, and the versions of OpenVMM's snapshot format, saved-state schema,
-time ABI, and restore packets with those of `nvx::contract`;
-see [OpenVMM's vectors](../nvx-rs/tests/vectors/README.md#openvmms-vectors).
+tests of the crate's NVXS session and of `nvx::host::config` read in the `nvx`
+job, which cannot check out
+OpenVMM, the versions of OpenVMM's snapshot format, time ABI, and restore
+packet with those that the sources of `nvx` define, and the bound of
+the restore packet's guest-restore record with that of `nvx::guest_restore`;
+see [OpenVMM's vectors](../nvx/tests/vectors/README.md#openvmms-vectors).
 The ignored test `tests/openvmm_cpu_profiles.rs` likewise compares the
 submodule's built-in CPU profiles with the copy of their identities from which
-`nvx-rs run` guides a failed cold boot on a CPU that none serves.
+`nvx run` guides a failed cold boot on a CPU that none serves.
 Fork pull requests lack the OpenVMM deploy key, so the CLI jobs run, like the
 hypervisor jobs, only for pushes, merge groups, full runs, and same-repository
-pull requests, and so do the `nvx-rs` builds, which only those jobs use.
+pull requests, and so do the `nvx` builds, which only those jobs use.
 `Required status check`, the development release, and the recording of the
-performance results require both `nvx-rs` builds and both CLI jobs.
+performance results require both `nvx` builds and both CLI jobs.
 
 No hypervisor job waits for the CLI tests (#982): the microVM jobs of each
-operating system wait for its `nvx-rs` build, and the platform jobs, as the
+operating system wait for its `nvx` build, and the platform jobs, as the
 next paragraph describes, for neither. In the successful first-attempt runs
 from October 23 to 28, 2026, when they still waited for the whole CLI job,
 `nvx-cli-windows` took a median 5.8 minutes, of which the CLI tests took 4.0,
-while its `nvx-rs` was built 1.4 minutes in, and `nvx-cli-linux` took 2.9
+while its `nvx` was built 1.4 minutes in, and `nvx-cli-linux` took 2.9
 minutes, its CLI tests 2.0. In the 67 runs that skipped both OpenVMM suites
 and ran the benchmarks, `Platform / Windows / WHP / Virtual machine` waited for
 the Windows CLI job in all but one and finished last in all but one, and
-starting it once `nvx-rs` was built would have ended those runs about 4 minutes
+starting it once `nvx` was built would have ended those runs about 4 minutes
 earlier. A broken CLI no longer keeps the hypervisor jobs of a run off their
 runners, but only 4 of the 304 runs of that window failed a CLI job.
 
 Before the package jobs, the platform jobs read the Ubuntu and Azure Linux
-images and `nvx-rs` only to package the release after they measured. The package
+images and `nvx` only to package the release after they measured. The package
 jobs now package it beside them on GitHub-hosted runners, and the platform jobs
 wait only for the kernel and the Alpine initramfs, which they boot, and their
 OpenVMM producer (#982). In the 89 successful first-attempt runs of the same
@@ -755,16 +917,25 @@ minutes of the KVM platform job, 2.0 of the MSHV one's 5.8, and 0.5 of the WHP
 one's 8.9, on the benchmark runners, for which the platform jobs of
 overlapping runs queue.
 
-The KVM and MSHV pools have five runners each, and the WHP pool has seven. In
-each pool, one runner carries `benchmark` and runs only the platform job, and
-the others carry `general` and run all non-benchmark backend jobs. Platform
-jobs from overlapping workflow runs still measure one after another on their
-backend's single benchmark runner, but they never wait behind an unrelated
-build or test.
+The KVM, MSHV, and WHP pools have eight runners each. The pools mix Intel and
+AMD virtual machines: four runners of each pool are AMD VMs, three with an
+EPYC 9V74 (Genoa) and one with an EPYC 7763 (Milan), and they also carry `amd`,
+which no job requires. In each pool, one runner, an Intel VM, carries
+`benchmark` and runs only the platform job, and the others carry `general` and
+run all non-benchmark backend jobs. A microVM job therefore boots the Genoa or
+Milan [CPU profile](usage.md#cpu-profiles) when it lands on an AMD runner and
+an Intel one otherwise, while only Intel VMs measure the performance series
+(see [Benchmarks](benchmarks.md)). Since no job requires a vendor, a run tests
+a vendor's CPUs only where its jobs land: of 40 CI runs started on November 27,
+2026, between 04:06 and 15:34 UTC, the microVM jobs of KVM, MSHV, and WHP ran
+on an AMD runner in 40, 39, and 39 of them, and on an Intel runner in 35, 39,
+and 37. Platform jobs from overlapping workflow runs still measure one after
+another on their backend's single benchmark runner, but they never wait behind
+an unrelated build or test.
 
 The role split follows an October 15-20, 2026 scheduling audit, when each pool
 had five runners. Before the split, the benchmark runners spent about one third
-of their assignments on non-platform work; `azure-windows-5`, for example, ran
+of their assignments on non-platform work; `azure-intel-whp-5`, for example, ran
 102 platform jobs and 62 build or test jobs. Platform jobs queued for p50 6.3,
 p90 22.2, and at most 34.1 minutes on WHP, for p90 15.7 and at most 21.1
 minutes on KVM, and for p90 11.2 and at most 18.7 minutes on MSHV. The WHP
@@ -781,7 +952,7 @@ out of its pool's general capacity. In the replay, which left four general WHP
 runners,
 the WHP non-benchmark p90 wait rose from about three to five minutes, while the
 KVM and MSHV non-benchmark waits stayed near zero. The WHP pool has since grown
-to six general runners, more than the five that served these jobs before the
+to seven general runners, more than the five that served these jobs before the
 split. A change that adds a job or a shard needs general runners to run it in
 parallel; otherwise it only queues.
 
@@ -796,16 +967,17 @@ beside the default suite after a setup of its own, so it holds one more
 general runner per backend for about three to five minutes. The default suite
 waits only for `artifacts`, so a cold build of the Ubuntu or Azure Linux
 images, about 4 minutes, delays only the guest and sandbox job, which takes
-about as long as a shard of the default suite. A `dev` push, full run, or
-merge group then fills KVM's four general runners with the two shards, the
-guest and sandbox job, and the debug-kernel job, and a pull request, which
-runs the debug kernel on MSHV, needs three of them. MSHV's four hold the two
-shards, the guest and sandbox job, and, for a pull request, `dev` push, or
-full run, the debug-kernel job. On WHP, a run needs at most four of the six
-general runners at once, for the microVM jobs. When a pool has fewer
-free general runners than a backend's microVM jobs, the jobs that start last
-wait for the first to end, so the backend's microVM tests take up to about
-twice as long as one of its jobs, still less than the unsharded suite.
+about as long as a shard of the default suite. A push, full run, or
+merge group then fills four of KVM's seven general runners with the two
+shards, the guest and sandbox job, and the debug-kernel job, and a pull
+request, which runs the debug kernel on MSHV, needs three of them. Four of
+MSHV's seven hold the two shards, the guest and sandbox job, and, for a pull
+request, push, or full run, the debug-kernel job. On WHP, a run needs at most
+four of the seven general runners at once, for the microVM jobs. When a pool
+has fewer free general runners than a backend's microVM jobs, the jobs that
+start last wait for the first to end, so the backend's microVM tests take up
+to about twice as long as one of its jobs, still less than the unsharded
+suite.
 
 KVM's general runners queue the most (#982). Of the 286 runs that used them
 from October 23 to 28, 2026, leaving out an outage on October 28, 195 waited
@@ -813,15 +985,15 @@ from October 23 to 28, 2026, leaving out an outage on October 28, 195 waited
 of 3.4 and a p90 of 11.1 minutes, against 110 runs and 0.4 and 4.6 minutes on
 MSHV's four general runners and 34 runs and 0.1 and 2.8 on the nine that WHP
 then had. The waits fell mostly on the jobs that start once OpenVMM and
-`nvx-rs` are ready: the two shards, the guest and sandbox job, and the
+`nvx` are ready: the two shards, the guest and sandbox job, and the
 debug-kernel job each waited 2 minutes or more in 86 to 125 of about 275 runs,
 with a p90 of 6.0 to 8.8 minutes, while the OpenVMM and VMM-test builds and the
 VMM-test leg, which start first, did in 41 to 59 runs, with a p90 of 3.3 to
 4.5. Replaying the observed jobs of those runs through first-in, first-out
 pools of those sizes reproduces the KVM waits, 196 runs, a median of 3.1, and
-a p90 of 8.4 minutes; with the six general WHP runners of today, it makes 101
+a p90 of 8.4 minutes; with six general WHP runners, it makes 101
 runs wait 2 minutes or more on WHP, at a p90 of 9.1 minutes. The earlier
-`nvx-rs` handoff and the package jobs alone leave KVM's waits at 192 runs,
+`nvx` handoff and the package jobs alone leave KVM's waits at 192 runs,
 2.9, and 7.6 minutes, and MSHV's and WHP's at 97 and 108 runs, and moving the
 pull requests' debug-kernel jobs, 181 in the window, from KVM to MSHV lowers
 KVM's waits to 135 runs, a median of 1.5, and a p90 of 6.6 minutes, while
@@ -831,13 +1003,14 @@ would have raised that pool's waits to 131 runs, at a p90 of 10.5 minutes
 instead of 8.8, and the median of the runs that build the VMM tests and run
 the unit tests to 24.4 minutes, against 23.7 with the jobs on MSHV. A fifth
 general KVM runner would then lower KVM's waits to 79 runs and a p90 of 3.9
-minutes, so it is the next step if KVM queueing still bounds the runs. Since
+minutes, so it is the next step if KVM queueing still bounds the runs; the
+KVM pool has since grown to seven general runners. Since
 CI stopped running OpenVMM's tests (see [OpenVMM CI](#openvmm-ci)), the Linux
 VMM-test build and the KVM and MSHV VMM-test legs no longer take those pools'
 general runners either.
 
-With the `nvx-rs` handoff, the package jobs, and the pull requests' debug
-kernel on MSHV, the replay, with the six general WHP runners of today,
+With the `nvx` handoff, the package jobs, and the pull requests' debug
+kernel on MSHV, the replay, with six general WHP runners,
 estimates that the runs of that window that skipped both OpenVMM suites and
 ran the benchmarks would have taken a median of 12.3 minutes, or 11.0 without
 queueing, against the 17.4 and 15.5 that they took, and those that ran no
@@ -888,7 +1061,7 @@ job's result, which `Required status check`, `Publish development release`, and
 The guest and sandbox jobs and the debug-kernel jobs are not sharded: the
 debug-kernel jobs take three to five minutes, about as long as a shard, and
 still run on MSHV only for pull requests, on KVM only for merge groups, and on
-every backend for `dev` pushes and full runs.
+every backend for pushes and full runs.
 
 The first plan took the medians of the reports of 13 runs from October 21 and
 22, 2026. It started each backend from the two shards that
@@ -916,9 +1089,13 @@ about as long as the guest and sandbox jobs beside them, which took 3.7 to
 4.1, 2.9 to 4.1, and 5.2 to 6.4 minutes in the runs since
 [#695](https://github.com/microsoft/nvx/issues/695) split them off. A third
 shard would take about 3.2, 3.0, and 4.0 minutes. On WHP it would end before
-the guest and sandbox job, so it would not shorten the backend's tests, and on
-KVM and MSHV, whose four general runners the two shards, the guest and sandbox
-job, and the debug-kernel job fill, it would mostly wait for a runner.
+the guest and sandbox job, so it would not shorten the backend's tests. KVM and
+MSHV each have seven general runners, so three shards, the guest and sandbox
+job, and the debug-kernel job, five jobs, fit in one run at once. With the four
+general runners that those pools had before, the two shards and those two jobs
+filled them, and a third shard would mostly have waited for a runner. Now
+it waits only when other runs hold the pool's general runners, so it is worth
+adding where the shards, rather than the guest and sandbox job, end last.
 
 A sharded run fails before it runs a scenario unless the file puts every
 default scenario in exactly one shard of every backend, with its duration,
@@ -990,7 +1167,7 @@ the layer. The platform jobs boot the kernel and the Alpine initramfs to
 qualify their runner and to benchmark, and the package jobs package every guest
 image and the scratch template into the release. A missing artifact fails its
 download step, so no job runs without a component that it reads. The microVM
-test jobs also set `NVX_AUTO_DOWNLOAD=0`, so that `nvx-rs` never replaces a
+test jobs also set `NVX_AUTO_DOWNLOAD=0`, so that `nvx` never replaces a
 missing artifact with a release's, as it does in a checkout without artifacts;
 see [`download`](usage.md#download). A test in `scripts/test_nvx_tools.py` maps
 each step of these jobs, and of that unsharded default run, to the guest files
@@ -1000,12 +1177,6 @@ step reads, downloads one that none reads, or waits for a guest artifact job
 that uploads none of its components. It also checks that each guest artifact
 job builds exactly the components that it uploads, and that no component
 builds in two jobs.
-
-`distro-artifacts` also builds the runtime adapter's guest agent, which is no
-guest component: a static musl executable that it uploads as
-`runtime-adapter-guest` for the Windows guest and sandbox job, which downloads
-it into `build/runtime-adapter/`. The Linux guest and sandbox jobs build their
-own (see [Rust crates](#rust-crates)).
 
 Each job restores its components from their caches, and builds, verifies, and
 saves those that miss, as one job did before. The Ubuntu determinism check,
@@ -1117,7 +1288,9 @@ previous commit, the run that followed classified only its own changes.
 GitHub rejects `queue: max` together with `cancel-in-progress: true`, so the
 workflow derives both settings from the event. Each scheduled or manually
 dispatched full run has a group of its own (see
-[Change classification](#change-classification)).
+[Change classification](#change-classification)). Pushes to
+`feature/nvx-refactor` share a group of their own and queue as `dev`'s do
+(see [Feature branch pushes](#feature-branch-pushes)).
 
 A queued run waits for the runs ahead of it. Replaying the `dev` pushes of
 October 4 to 21 one at a time, at their measured durations and the median one
@@ -1160,6 +1333,61 @@ the next full run of `dev` persists only while the history holds no newer
 commit (see
 [Development releases and performance history](#development-releases-and-performance-history)).
 
+## Stacked pull requests
+
+A pull request runs `ci.yml` whatever its base, so one stacked on another
+pull request's branch gets the checks that GitHub evaluates for it, when it is
+opened, reopened, pushed to, or marked ready for review, and reports
+`Required status check` like one to `dev`. A manually dispatched run of the
+branch can't stand in for them: GitHub never evaluates the checks of a
+`workflow_dispatch` run for a pull request, and such a run is a full run of the
+branch rather than a run of the pull request (see
+[Change classification](#change-classification)). The change detector
+compares the head with the base that the pull request names, so a stacked pull
+request classifies only its own layer, the commits after its base branch's
+tip, and the performance gate still compares with the history of `dev`. The
+draft and fork rules are those of any pull request.
+
+When the pull request of a stacked one's base branch merges, GitHub retargets
+the stacked one to `dev`, and reports the change of the base as an `edited`
+event, as it does each edit of a title or a body. `ci.yml` doesn't listen for
+`edited`: a workflow can't tell the one from the other, and a run for each
+edit would cancel the pull request's run in progress, or replace its result
+with that of a run that tested nothing. A retarget that leaves the head as it
+was therefore starts no run, and the pull request keeps the checks of the run
+that tested the head, which GitHub attaches to the commit, so it reports
+`Required status check` once it targets `dev` too. Its merge group, which
+tests the pull request merged into the latest `dev`, checks the result before
+the queue merges it (see [Merge queue](#merge-queue)). To start a run for a pull
+request whose head has none, push to it, close and reopen it, or mark it ready
+for review.
+
+## Feature branch pushes
+
+`ci.yml` also runs on each push to `feature/nvx-refactor`, so that the branch
+gets CI without a pull request. Such a push runs as a `dev` push does: the
+detector compares it with the commit that the branch held before it, it runs
+the platform and package jobs for every change but documentation and the
+debug kernel on every backend, and `Required status check` expects of it what
+it expects of a `dev` push (see [Change classification](#change-classification)).
+Its runs share a concurrency group of their own and run one at a time in the
+order in which the pushes arrive (see [Run concurrency](#run-concurrency)). Its
+[OpenVMM CI](#openvmm-ci) check doesn't wait for OpenVMM's CI either, so a push
+that moves the pin before OpenVMM's CI passes the new revision fails the check;
+rerun its failed jobs once OpenVMM's CI has passed.
+
+Such a push publishes and records nothing: `Publish development release`,
+`Record performance results`, the package uploads, and the OpenVMM binary cache
+saves all require `dev`. The performance regression gate runs only for pull
+requests and merge groups, so the branch's pull request into `dev` is the first
+run that compares its benchmarks with the history. GitHub scopes the guest
+artifact and pip caches that the push saves to the branch, as it scopes a pull
+request's to the pull request. Its guest artifact jobs reuse the artifacts of a
+pull request that the push merges, as a `dev` push does, and otherwise build
+the components that miss the cache and say why in a notice (see
+[Guest artifact reuse](#guest-artifact-reuse)). Remove the branch from the
+trigger, and this section, in its pull request into `dev`.
+
 ## Merge queue
 
 `dev` requires `Required status check`, but not pull requests that are up to
@@ -1169,7 +1397,7 @@ can break `dev` together. That happened on October 25, 2026:
 [#825](https://github.com/microsoft/nvx/pull/825) added CLI tests that
 expected the old egress error messages, and
 [#828](https://github.com/microsoft/nvx/pull/828), merged 22 minutes later,
-changed them; each passed CI without the other, and the `nvx-rs` jobs failed
+changed them; each passed CI without the other, and the `nvx` jobs failed
 in every `dev` run for about nine hours, until
 [#830](https://github.com/microsoft/nvx/pull/830) updated the tests
 ([#895](https://github.com/microsoft/nvx/issues/895)). Since October 30, 2026,
@@ -1200,10 +1428,10 @@ checks, but the rehearsal of the [guest artifact reuse](#guest-artifact-reuse),
 which the pull request's run made, and with the debug kernel on KVM instead of
 MSHV, so that each change runs it on both before it merges: each suite runs
 only when one of its inputs changed, the platform and package jobs and the
-performance regression gate after them included. The two `nvx-rs` build jobs
+performance regression gate after them included. The two `nvx` build jobs
 run too: each hands its executable to the microVM and package jobs of its
 operating system and to the CLI job that tests it. No hypervisor job waits for
-the CLI tests, and the platform jobs wait for neither `nvx-rs` nor the distro
+the CLI tests, and the platform jobs wait for neither `nvx` nor the distro
 artifacts that only the packages ship. A group publishes no development
 release and persists no performance results,
 which the `dev` push of the merged commit does, and saves no cache: GitHub
@@ -1445,21 +1673,28 @@ either one interrupts its command, which then stops the OpenVMM processes and
 removes the scratch directories that it started and created, and exits with
 status 130 (see [Commands](usage.md#commands)).
 
-The runner signals only the step's shell, though, and Bash runs a trap only
-once the command in its foreground ends, so a harness that a Linux step ran in
-the foreground never learned of the cancellation: it ran on until the orphan
-cleanup killed it, which left the scratch directories of its scenario behind.
-The Linux steps that run `test-microvm` therefore `exec` it, so that it is the
-step's process. The Linux steps of `run-benchmark`, which run the harness among
-other commands, `exec` it as their last command or source
-`.github/actions/run-benchmark/forward-signals.sh`, whose `run_harness` runs
-the harness in the background, with the SIGINT that Bash ignores there
-restored, and passes SIGINT and SIGTERM on to it as SIGTERM, which, unlike
-SIGINT, the harness never ignores, not even before it has restored SIGINT. A
-signal that arrives as `run_harness` starts the harness, before it knows the
-harness's PID, reaches the harness once it does. The step then ends once the
-harness exits, even if the signal came too late to stop it, and a signal that
-arrives between two harness runs ends the step at once.
+The runner signals only the step's shell, though, and Bash runs a trap only once
+the command in its foreground ends, so a harness that a Linux step ran in the
+foreground never learned of the cancellation: it ran on until the orphan cleanup
+killed it, which left the scratch directories of its scenario behind. The Linux
+steps that run `test-microvm` therefore `exec` it, so that it is the step's
+process. The measure step of [nvx scenario
+coverage](#nvx-scenario-coverage) `exec`s its script, which passes the SIGINT
+and the SIGTERM on to `nvx.py test-microvm`, and ends once it ends. It ends its
+other commands at once, with every process that they started, since a signal
+that reached Cargo alone would leave Cargo's tests running. It then ends each
+process whose environment gives `NVX_SCENARIO_COVERAGE_RUN` the value that it
+gives its runs, as the orphan cleanup ends a job's processes, such as the VMs
+that `nvx` starts in sessions of their own. The Linux steps of
+`run-benchmark`, which run the harness among other commands, `exec` it as their
+last command or source `.github/actions/run-benchmark/forward-signals.sh`, whose
+`run_harness` runs the harness in the background, with the SIGINT that Bash
+ignores there restored, and passes SIGINT and SIGTERM on to it as SIGTERM,
+which, unlike SIGINT, the harness never ignores, not even before it has restored
+SIGINT. A signal that arrives as `run_harness` starts the harness, before it
+knows the harness's PID, reaches the harness once it does. The step then ends
+once the harness exits, even if the signal came too late to stop it, and a
+signal that arrives between two harness runs ends the step at once.
 
 On Linux, OpenVMM also ends with `nvx.py` when something kills `nvx.py`
 before its cleanup runs, as the orphan cleanup does. Where the host has
@@ -1467,7 +1702,7 @@ util-linux's `setpriv`, as the runners do, `nvx.py` starts OpenVMM through
 `setpriv --pdeathsig KILL`, so that the kernel kills OpenVMM when `nvx.py`
 exits, and through a shell that starts OpenVMM only if `nvx.py` is still its
 parent, since an `nvx.py` that died before `setpriv` armed the signal sent
-none. A contained process tree, such as `nvx-rs run` and the
+none. A contained process tree, such as `nvx run` and the
 OpenVMM that it starts, runs under a supervisor that the kernel sends SIGTERM
 when `nvx.py` exits, and which then kills the whole tree. The supervisor runs
 without the job's `RUNNER_TRACKING_ID`, which it gives back to the command,
@@ -1486,7 +1721,8 @@ NVX pins a revision of `feature/microvm/dev` in `microsoft/openvmm` (see the
 [OpenVMM upstream roadmap](openvmm-upstream-roadmap.md)), whose own checkin
 gates test it: since OpenVMM's `c2722fbcd` of October 21, 2026, the OpenVMM PR
 workflow runs them on each pull request into the branch that is ready for
-review, and the OpenVMM CI workflow on each push to it. On OpenVMM's own
+review, and the OpenVMM CI workflow on each push to it but those that change
+only its `Guide/` and `petri/logview/`. On OpenVMM's own
 runners, they run OpenVMM's unit and documentation tests on x86-64 and AArch64
 Linux, Linux musl, and Windows, and its VMM tests on Windows Intel and AMD
 hosts, where the WHP tests run, on Linux KVM and MSHV hosts, and on TDX,
@@ -1511,7 +1747,7 @@ a developer's host.
 Nothing on OpenVMM's side requires its gates to pass: `feature/microvm/dev`
 has no required status check, and an OpenVMM pull request lands by a push of
 its head (see the
-[promotion skill](../.github/skills/nvx-openvmm-promote/SKILL.md)). Nor is
+[promotion skill](../.github/skills/nvx-promote-openvmm-pin/SKILL.md)). Nor is
 the outcome of a run a gate: from October 25 to 30, 2026, every OpenVMM CI run
 of the branch failed, in the VMM tests of OpenHCL and confidential VMs on its
 TDX and SEV-SNP hosts, which NVX does not use. The `openvmm-ci` job
@@ -1564,8 +1800,7 @@ other path selects each suite that takes it as an input:
 - `run-microvm-tests` enables the NVX microVM tests and their debug-kernel
   jobs. Their inputs are the OpenVMM pin, the guests and every input of their
   cache keys, the `nvx` crate, whose executable their scenarios run and whose
-  guest binaries every guest ships, the runtime adapter in
-  `tests/runtime-adapter/`, which they test, the workflows,
+  guest binaries every guest ships, the workflows,
   actions, and CLI modules that their jobs and the jobs that build their
   artifacts run, the runner setup scripts, the Rust pin, and
   `.gitattributes`, which checks out their scripts on Windows.
@@ -1624,9 +1859,9 @@ of job run, such as `benchmark.py`, which `microvm_tests.py` imports,
 
 A push, pull request, or merge group that changes neither the OpenVMM pin nor
 the check, such as one that changes only the microVM tests, the benchmarks,
-the guests, or `nvx-rs`, therefore skips the OpenVMM CI check. A pull
+the guests, or `nvx`, therefore skips the OpenVMM CI check. A pull
 request or merge group that changes only the microVM tests, such as their
-scenarios or the runtime adapter, also skips the platform and package jobs.
+scenarios, also skips the platform and package jobs.
 The platform jobs wait for their pool's single benchmark runner. A change only
 to the performance tooling, such as `performance.py`, the `run-benchmark`
 action, or `data/`, skips the microVM tests. One that changes the input of no
@@ -1671,8 +1906,8 @@ artifacts: the reusable workflows and actions that these reach,
 the files that the cache keys there hash and the source identity's, the CLI
 modules of the `nvx.py` commands that they run, which the tests map from
 `nvx.py`'s parser, with every module that those import and every file that
-those read beside them, and the `nvx` crate, from which the `nvx-rs` build
-jobs build the executable. The tests also check that no file of `nvx-rs` but
+those read beside them, and the `nvx` crate, from which the `nvx` build
+jobs build the executable. The tests also check that no file of `nvx` but
 the inputs of the guest binaries changes a guest image key, while every one
 selects the NVX microVM tests and the platform and package jobs.
 
@@ -1684,7 +1919,7 @@ history. `Publish development release` and `Record performance results` require
 all three platform jobs and their package jobs to succeed, so a push that
 skipped them would publish nothing partial or stale: it would publish no
 release and record no results. Its commit would have no release of its own,
-though, and [`nvx-rs download`](usage.md#download) would install an ancestor's,
+though, and [`nvx download`](usage.md#download) would install an ancestor's,
 which is older still when that ancestor's release failed. A push therefore runs
 the platform and package jobs, and the jobs that build their artifacts, for
 every change but documentation, as every push did before the classifier
@@ -1738,6 +1973,36 @@ it first ran, and a rerun keeps its run's start. It skips a run whose results
 expired, seven days after the run uploaded them, as lost. Until a full run
 persists them, the performance regression gate compares a pull request or a
 merge group with a history that lacks up to a day of merges.
+
+## Release packages
+
+Each package job, `package-kvm`, `package-mshv`, or `package-whp`, calls the
+reusable [`package-platform.yml`](../.github/workflows/package-platform.yml)
+workflow, which packages one platform's release on the runner that the job
+names, `ubuntu-latest` or `windows-latest`. The job passes it the platform's
+suffix, `linux-kvm`, `linux-mshv`, or `windows-whp`, the base name of the
+platform's OpenVMM artifacts, and that of the `nvx` artifacts of its
+operating system, and, like the other jobs that need the OpenVMM deploy key,
+runs only for pushes, merge groups, full runs, and same-repository pull
+requests. The workflow checks out NVX and OpenVMM, whose license the package
+ships, checks the source pins with [`verify`](usage.md#verify), and downloads
+the guest kernel, every guest image, the sandbox scratch template, and the
+OpenVMM executable and its provenance (see
+[Guest artifact handoff](#guest-artifact-handoff)). Its
+[`package-release`](../.github/actions/package-release/action.yml) action then
+downloads `nvx` and its provenance, stages the binary package with
+[`package --binary-only`](usage.md#package), on Windows after it recreates the
+kernel's provenance inputs with
+[`materialize-kernel-provenance-inputs`](usage.md#materialize-kernel-provenance-inputs),
+and archives it with [`archive-release`](usage.md#archive-release) as
+`nvx-<VERSION>-<platform>.tar.gz`, or `.zip` on Windows.
+
+Every run that runs the package jobs packages and archives the releases, which
+proves that they build, but only a `dev` push uploads them, as the one-day
+`release-<platform>` artifacts that `Publish development release` publishes
+(see [Development release publication](#development-release-publication)).
+Pull requests, merge groups, full runs, and pushes to `feature/nvx-refactor`
+upload no package.
 
 ## Development release publication
 
@@ -1811,7 +2076,10 @@ start the workflow, and a manually dispatched run notifies the person who
 started it.
 The job checks out the default branch, never the run's code. Its token can
 read the repository, the run's jobs and logs, and their check annotations,
-and write issues, and no other workflow can write issues. The job runs one
+and write issues, and no other workflow can write issues; the
+[Test changes](#test-changes) and [Issue link](#issue-link) workflows label
+and comment on pull requests with tokens that write pull requests instead. The
+job runs one
 report at a time; a newer reporter can replace one that waits for its turn,
 but it reports the latest nightly result anyway. Its job summary repeats
 the report.
@@ -1866,49 +2134,310 @@ owner triages a new report within a working day:
 To hand triage over or to rotate it, change the workflow's `--assignee`
 options, and reassign the open report.
 
+## New issue labels
+
+The [`label-issues.yml`](../.github/workflows/label-issues.yml) workflow runs
+only when an issue opens.
+[`label_issues.py`](../scripts/label_issues.py) matches its title against the
+area and platform keywords, creates labels that the repository lacks, and
+adds them without removing existing labels or changing their descriptions
+or colors. Editing or reopening an issue does not run it again; a manual
+rerun can re-add a label that a maintainer removed. Issues that
+`GITHUB_TOKEN` creates, such as the
+[nightly failure reports](#nightly-failure-reports), do not trigger it.
+
+Existing label names are compared without case sensitivity, matching GitHub's
+behavior, without renaming them.
+
+The job runs the default branch's code with a token that can read repository
+contents and write issues, without keeping the checkout's credentials.
+It reads the title from the event JSON, not from a shell command.
+Runs share one concurrency group and queue rather than cancel one another,
+so only one issue is labeled at a time. The queue uses GitHub's maximum
+pending-run capacity; it is not unbounded.
+
+Matching ignores case and uses whole keywords, with whitespace allowed
+between words in a phrase. The rules are stored in
+[`issue-labels.json`](../scripts/issue-labels.json), under `rules`. A title can
+match several labels; an unmatched title gets the configured `fallback_label`
+if the issue has no existing labels. The labels are initial sorting hints,
+not verified impact, and Windows or Linux alone does not imply a backend.
+
+The required **Area** dropdowns of the
+[Bug report](../.github/ISSUE_TEMPLATE/bug-report.yml) and
+[Feature request](../.github/ISSUE_TEMPLATE/feature-request.yml) issue forms
+offer the `area:` labels of these rules, in their order, and
+[`test_label_issues.py`](../scripts/test_label_issues.py) fails when they
+differ, so a change to the area labels updates the forms too. The answer only
+records the area in the issue's body: the workflow labels from the title
+alone. The forms set GitHub's Bug and Feature issue types instead of a label,
+so a feature request gets `feature-accepted` only from a maintainer.
+
+For the one-time backfill, authenticate `gh` with access to the repository
+or set `GH_TOKEN` or `GITHUB_TOKEN`, and preview the labels for all open
+issues. An environment token takes precedence over the local `gh` login.
+The script uses the [nightly reporter's](#nightly-failure-reports) GitHub
+client for requests, pagination and API errors.
+
+Explicit rate-limit rejections retry with one-minute waits within a
+three-minute budget per operation, without an attempt-count limit. No retry
+starts at or after the deadline; in-progress requests may finish after it.
+Other write failures are not retried because the write may have succeeded.
+
+```console
+python scripts/label_issues.py --repository microsoft/nvx backfill
+```
+
+The preview makes no writes, including label creation. To apply it:
+
+```console
+python scripts/label_issues.py --repository microsoft/nvx backfill --apply
+```
+
+Both modes exclude pull requests; apply rechecks each issue and skips ones
+that closed. GitHub failures stop the command with an error; earlier writes
+are not rolled back. Do not repeat apply after manual corrections, since
+it can re-add removed matching labels. On Windows, use
+`scripts\label_issues.py` in these commands.
+
+## Test changes
+
+The [`test-changes.yml`](../.github/workflows/test-changes.yml) workflow flags
+a pull request that modifies or removes an existing test asset, as
+[Changes to existing tests](contribute.md#changes-to-existing-tests)
+describes: it labels the pull request `tests-modified`, which the workflow
+creates when the repository lacks it, and keeps one comment that lists the
+changes, which a hidden marker at its start identifies. It runs when a pull
+request to any branch, a stacked one included, is opened, reopened, pushed
+to, marked ready for review, or retargeted, drafts included, and replaces a
+run of the same pull request in progress. A run that finds no change to an
+existing test removes the label and rewrites the comment, if there is one,
+to say so; the label then blocks nothing, and `Required status check` does
+not wait for the workflow. Its job summary lists every change, where the
+comment, which GitHub limits to 65,536 characters, may cut a section short.
+
+`pull_request_target` gives the job a token that can label and comment, for
+pull requests from forks too, so the job never runs a pull request's code. It
+runs the workflow and script of the default branch: `pull_request_target`
+always runs that branch's workflow, and its checkout names that branch, with
+every other fetched and without the token's credentials kept. It fetches the
+pull request's commits as data, and
+[`check_test_changes.py`](../scripts/check_test_changes.py) reads their files
+from Git's objects: it parses Rust and Python without running them and
+compares the merge base of the pull request's base branch and head with the
+head. A head that moved on since the event exits, since the push starts
+another run. The token can read the repository's contents and write pull
+requests, with which GitHub labels and comments on them, but not issues.
+The [nightly failure report](#nightly-failure-reports) and
+[new issue labeling](#new-issue-labels) instead have `issues: write`
+permission, which permits changing issues and their labels. A change
+to the workflow or to the script takes effect once it merges into `dev`, and
+the script itself counts as test policy, so a pull request that changes it is
+flagged once it does.
+
+Code scanning's `actions/untrusted-checkout/critical` query reports the fetch
+of the pull request's commits as a checkout of untrusted code in a privileged
+workflow, since it cannot tell that nothing runs them. That alert is
+dismissed as a false positive, with the evidence in
+[#1658](https://github.com/microsoft/nvx/issues/1658). Code scanning matches
+a later result to the dismissed alert by a hash of the first lines of the
+step that it reports, so a change that leaves those lines alone raises no new
+alert, even one that makes the job run the pull request's code. The job's
+tests guard it instead: the `WorkflowStepTests` of
+[`test_test_changes.py`](../scripts/test_test_changes.py) run its steps as an
+Ubuntu runner does, on local repositories and a pull request whose copies of
+the job's scripts leave a mark when they run. They fail when the job runs
+them, changes the work tree that its checkout left, runs an action other than
+the checkout, no longer labels the pull request `tests-modified`, or uses a
+setting that they do not model, such as another shell or working directory.
+A change to those lines, or a move of the workflow, raises a new alert, which
+needs the same review: dismiss only that alert, never the query or the
+workflow.
+
+The `quality` job checks the [test layout](contribute.md#test-layout) with
+[`check_test_layout.py`](../scripts/check_test_layout.py), whose rules say
+where tests live, which test hooks a production file may hold, and which the
+flagging script shares to read Rust.
+
+## Issue link
+
+The [`issue-link.yml`](../.github/workflows/issue-link.yml) workflow checks
+that a pull request references an issue of this repository, as
+[Commits and pull requests](contribute.md#commits-and-pull-requests) asks. A
+pull request is linked when GitHub links it to an issue of the repository, as
+a closing keyword in the description of a pull request to the default branch,
+or the Development sidebar, does, or when its description holds a keyword and
+an issue: `close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`,
+`resolves`, `resolved`, `Part of`, or `Refs`, in any case and with an
+optional colon, then `#N`, `microsoft/nvx#N`, or the issue's URL, where `N` is
+an issue, open or closed. The description counts whatever the base, so a
+stacked pull request, to which a closing keyword links no issue, counts too,
+and so do `Part of` and `Refs`, which never link one. A pull request's number,
+a missing number, a bare `#N`, and another repository's issue do not count.
+The script reads the description as GitHub renders it on the pull request's
+page, through GitHub's
+[Markdown API](https://docs.github.com/en/rest/markdown/markdown#render-a-markdown-document),
+and only the text that GitHub shows counts: not a reference in an HTML
+comment, such as the template's, in an attribute, such as a link's title, or
+in code, inline, fenced, indented, or in `<pre>`, nor a keyword that code or
+the end of a block, such as a paragraph, a list item, a heading, or a table
+cell, separates from its number. A link counts by where it goes, and of its
+text only a keyword that starts it: a link to an issue or a pull request on
+GitHub, such as the link that GitHub makes of `#N`, as that keyword and
+`OWNER/REPO#N`, so `[Part of #N]` linked to the issue counts and `[#N]`
+linked to another repository's issue does not, and any other link as code
+does. Such a link is `https://github.com/OWNER/REPO/issues/N` or
+`.../pull/N`, whose scheme and host may take any case or be left out; a link
+relative to the page counts as code does. In such a link, as in an issue's URL
+that GitHub shows as text, nothing may follow `N` but a slash, a query, or a
+fragment, and in text the punctuation that ends a sentence, so that no `..`
+takes it elsewhere, and the text after a link does not extend `N`. It looks up
+only the first 10 numbers that the description references, so a description
+cannot make it call the API without bound, which is one more reason to
+reference the issue on the first line.
+
+It runs when a pull request to any branch, drafts included, is opened,
+reopened, pushed to, edited, labelled, or unlabelled. The runs of one pull
+request go one at a time, so that each reads what the run before it wrote,
+since canceling a run would not cancel a write that GitHub had already
+received; a newer waiting run replaces an older one, so the newest event's run
+comes last. Its job has no condition, since a run whose job
+a condition skipped would replace the result of the run before it. An
+unlinked pull request gets the `needs-issue` label and one comment, which a
+hidden marker at its start identifies, that says how to reference an issue,
+and the check fails. Editing the description runs it again: a linked pull
+request loses the label, and the comment, if there is one, says that it
+passes. Pull requests by `dependabot[bot]` or `github-actions[bot]`, and those
+labelled `no-issue`, which a maintainer applies to a pull request that needs
+no issue, such as a release pin of the OpenVMM chain, are exempt; closed and
+merged ones are left alone. The workflow creates either label when the
+repository lacks it. `Required status check` does not wait for the workflow. A
+GitHub API error fails the check. The script reads everything before its first
+change, so an error while reading changes nothing, and the next run completes
+the changes of a run that fails while writing. The job summary gives the
+verdict and the numbers that the description references, never the
+description.
+
+As with [Test changes](#test-changes), `pull_request_target` gives the job a
+token that can label and comment, for pull requests from forks too, so the
+job runs the workflow and [`check_issue_link.py`](../scripts/check_issue_link.py)
+of the default branch, whose checkout keeps no credentials, and never a pull
+request's code. Only the pull request's number reaches the job; the script
+reads the pull request, has GitHub render its description, and reads the
+issues that GitHub links to it, the issues that its description names, and
+its comments through the API. The token can read the
+repository's contents and write pull requests, but not issues: reading an
+issue of a public repository needs no permission. A change to the workflow or
+to the script takes effect once it merges into `dev`.
+
+## Code scanning
+
+The [`codeql-analysis.yml`](../.github/workflows/codeql-analysis.yml) workflow
+runs GitHub's CodeQL code scanning, which analyzes the GitHub Actions
+workflows, the Python, and the Rust of the repository with CodeQL's default
+query suite, without building them, on pull requests to `dev` once they are
+ready for review, on pushes to it, on merge groups, daily at 10:00 UTC, and
+on request. Its checkout leaves out the `openvmm` submodule. GitHub refuses
+the results of a workflow while CodeQL's default setup is enabled, so the
+repository's code security settings keep default setup disabled. Each
+analysis uploads its results under the category of its language,
+`/language:actions`, `/language:python`, or `/language:rust`, the categories
+of the default setup that the workflow replaced, so the alerts that default
+setup raised and their dismissals still match. Each analysis runs as an
+`Analyze (actions)`, `Analyze (python)`, or `Analyze (rust)` check, and on a
+pull request, the `CodeQL` check reports the new alerts in the code that the
+pull request changes and links to every open alert of its branch. `Required
+status check` does not wait for them. The repository's Security tab lists the
+alerts, open and closed.
+
+Review each alert, or each group of alerts with one cause, in an issue
+labelled `area: security` that records the evidence, or report a
+vulnerability privately instead, as [`SECURITY.md`](../SECURITY.md) requires.
+Then fix the code, or dismiss the alert with the reason that fits,
+`false positive`, `used in tests`, or `won't fix`, and a comment that sums up
+the evidence and cites the issue, so that the alert itself records why. The
+analysis runs no alert-suppression query, so a `codeql[RULE]` or `lgtm[RULE]`
+comment in the code suppresses nothing, and renaming code only to escape a
+query hides a result instead of recording its review.
+
+A dismissal holds for one alert, on every branch. GitHub matches each result
+of an analysis to an alert by its rule, the path of its file, and a hash of
+the first 100 characters, other than spaces and tabs, from the start of the
+flagged line, which usually reach into the next line; the line's number does
+not count. Code that moves within its file keeps its alert, but renaming,
+moving, or splitting the file, or editing the hashed characters, gives the
+result a new, open alert, while the dismissed one stays dismissed and matches
+nothing. A pull request that does so raises the new alerts on its branch,
+among the open alerts that its `CodeQL` check links to, and they keep their
+numbers when it merges. Dismiss each one there whose original review still
+holds for the code as changed, with the original reason and a comment that
+cites the original issue and alert. Triage one whose review no longer holds as
+a new alert, and dismiss one that reaches `dev` open the same way.
+
 ## crates.io releases
 
 A scheduled or manually dispatched full run of `dev` publishes the
-[`nvx` crate](../nvx-rs/README.md) to crates.io once every job of the run has
-passed, which `Required status check` confirms. Two jobs on GitHub-hosted
+[`nvx` crate](../nvx/README.md) to crates.io once every job of the run but
+`Persist performance baselines`, which runs apart, has passed, which
+`Required status check` confirms. Two jobs on GitHub-hosted
 Ubuntu runners, whose checkouts have the LF line endings of the commit, run
 [`publish_nvx_crate.py`](../scripts/publish_nvx_crate.py): `crate-package`,
 `Package nvx crate`, waits for that check, and `crate-release`,
 `Publish nvx crate`, waits for `crate-package`. Pushes, pull requests, and
-merge groups never publish the crate. A run publishes a new version only when `nvx-rs/`
-changed since the commit from which the newest version on crates.io was
-packed, which that version's `.cargo_vcs_info.json` records. A night without
-changes to the crate publishes nothing, and neither does a run of a commit
-that the newest version's commit already contains, such as a rerun of an
-older nightly run. Such a run skips `Publish nvx crate`.
+merge groups never publish the crate; a `dev` push publishes its development
+release instead (see
+[Development release publication](#development-release-publication)). `nvx` is
+the only crate that NVX publishes: NVX's own programs, such as the `nvx`
+CLI, nvx-init, and the other guest binaries, are binaries of that package, not
+crates of their own. A run publishes a new version only when `nvx/`
+differs from the directory from which the newest version on crates.io was
+packed, in the commit from which it was packed, both of which that version's
+`.cargo_vcs_info.json` records. That directory follows the crate when it
+moves: `0.1.0-alpha.20` was packed from `nvx-rs/`, before the crate moved to
+`nvx/`, so the first run after the move compares `nvx/` with the `nvx-rs/` of
+that version's commit. `Package nvx crate` fails when the commit holds no such
+directory. A night without changes to the crate publishes nothing, and
+neither does a run of a commit that the newest version's commit already
+contains, such as a rerun of an older nightly run. Such a run skips
+`Publish nvx crate`.
 
-The versions are pre-releases, such as `0.1.0-alpha.4`. A run takes the
-number after the highest that crates.io has in the series that
-`nvx-rs/Cargo.toml` declares, yanked versions included, since crates.io never
-reuses a version, and at least the declared number, so the declared version is
-the floor: a pull request changes it only to start another series, as
-[The nvx crate](distribution.md#the-nvx-crate) describes. `Package nvx crate`
+The versions are pre-releases of the `0.2.0-alpha` series, such as
+`0.2.0-alpha.2`, since the breaking release `0.2.0-alpha.1` that the
+[changelog](../CHANGELOG.md) records, and of the `0.1.0-alpha` series before
+it. A run takes the number after the highest that crates.io has in the series
+that `nvx/Cargo.toml` declares, yanked versions included, since crates.io
+never reuses a version, and at least the declared number, so the declared
+version is the floor: a pull request changes it only to start another series,
+as [The nvx crate](distribution.md#the-nvx-crate) describes. `Package nvx crate`
 fails rather than publish a version that would sort below the newest one on
 crates.io. When the number differs from the declared one, each job gives only
-its own checkout the new version, in `nvx-rs/Cargo.toml` and in `nvx`'s entry
-in `nvx-rs/Cargo.lock`. The package's `.cargo_vcs_info.json` then records the
+its own checkout the new version, in `nvx/Cargo.toml` and in `nvx`'s entry
+in `nvx/Cargo.lock`. The package's `.cargo_vcs_info.json` then records the
 run's commit as dirty, and its `Cargo.toml.orig` and `Cargo.lock` differ from
 the commit's files in the version alone.
 
 `Package nvx crate` checks the package that `cargo package --locked` packs:
 
-- Its `.cargo_vcs_info.json` records the run's commit, `nvx-rs` as the path,
+- Its `.cargo_vcs_info.json` records the run's commit, `nvx` as the path,
   and a dirty checkout exactly when the job rewrote the version.
-- Every file is the commit's byte for byte, which rules out CRLF line endings,
-  but for the rewritten version and the files that Cargo generates,
-  `Cargo.toml` and `.cargo_vcs_info.json`, which must hold no CR either.
-- It holds the license, the readme, the build script, and `artifacts.json`.
-- Its files build with every feature, as a dependent's build does. `bundled`
-  downloads the Linux KVM and MSHV packages of the release that
-  `artifacts.json` pins, which must match their digests and declare the
-  crate's control contract.
+- The job compares each packaged file directly with the bytes of its committed
+  Git blob, accounting for the rewritten version. This catches changes such as
+  CRLF conversion. The two files Cargo generates, `Cargo.toml` and
+  `.cargo_vcs_info.json`, are checked separately and must hold no CR either.
+- It holds the license, the readme, and the snapshots of the public API, with
+  which its users check the API that it promises. The `nvx` job, which
+  `Required status check` requires, checked them against the API of the run's
+  commit, and that its hidden items are one `main` per binary (see
+  [Rust crates](#rust-crates)).
+- Its files build with every feature, as a dependent's build does.
+- From the job's work directory, `$RUNNER_TEMP/nvx-crate`, outside the
+  checkout, `cargo install --locked --path` installs `nvx-ingress` from its
+  files with `--no-default-features --features guest --profile guest`, as a
+  user installs the guest tools from the published crate. The installed
+  program's test mode then reads a snapshot of the socket tables that holds no
+  socket, and must print one scan that announces no listener.
 
-The job outputs the version and the package's SHA-256. Its build runs the
+The job outputs the version and the package's SHA-256. Its builds run the
 build scripts and procedural macros of the crate's dependencies, so it holds
 no right to publish. `Publish nvx crate` builds nothing: it decides again
 whether crates.io needs the version, packs the crate again, and checks that
@@ -1969,9 +2498,9 @@ fields, such as the microcode and the invariant-TSC flags, may read `unknown`.
 | Check | Implementation |
 | --- | --- |
 | H1 | `/dev/kvm` or `/dev/mshv` is readable and writable, and a KVM host has no `/dev/mshv`; on Windows, `WHvGetCapability` reports a hypervisor |
-| H2 | Vendor, family, model, stepping, microcode, and OS build from `/proc/cpuinfo` or the Windows registry. Then `openvmm --hypervisor <backend> --cpu-fingerprint <path>` writes the host's CPU fingerprint (by default `nvx-cpu-fingerprint-<backend>.json` in the probe directory; `--cpu-fingerprint` overrides it), checks it against the pinned profile that `auto` selects from OpenVMM's catalog, the latest revision of the generation's profile, which every backend shares, and prints one `NVX-CPU-PROFILE:` line. The check never falls back to a host profile, so a CPU on which `auto` falls back fails H2. H2 reports the generation and the profile from that line, so a profile that an OpenVMM pin adds qualifies its hosts without an NVX change. H2 requires exit status 0, `status=pass`, the same backend, and a catalog profile of the reported generation, reports the profile and surface digests, and otherwise fails with OpenVMM's code, for example `[E_PROFILE_HOST_UNKNOWN]` on a CPU that no profile serves or `[E_PROFILE_UNSUPPORTED]` naming every unsupported CPUID bit. On MSHV and WHP, OpenVMM checks the entries outside the profile on a probe partition configured from the profile, as a cold boot does. With `--no-openvmm`, H2 maps the host with NVX's copy of the catalog instead: `skylake-sp` (6/85, steppings 0 to 4, `intel.skylake-sp.v1`), `icelake-sp` (6/106, `intel.icelake-sp.v1`), `emeraldrapids` (6/207, `intel.emeraldrapids.v1`), `alderlake` (6/151 and 6/154, `intel.alderlake.v1`), `milan` (AMD 25/1, `amd.milan.v1`), `genoa` (AMD 25/17, `amd.genoa.v2`), or `turin` (AMD 26/2, `amd.turin.v1`). Any other CPU, including Cascade Lake and Cooper Lake, fails with `E_PROFILE_HOST_UNKNOWN`. A unit test keeps the copy, which records the latest revision of each generation's profile, equal to the profiles of the OpenVMM submodule's pinned revision, which it reads from the gitlink's commit, so the NVX CLI jobs validate the CLI after they check out OpenVMM. The host OS's invariant-TSC flags (`constant_tsc nonstop_tsc`, or the CPUID bit on Windows) are recorded as evidence and never fail the check, because they don't decide what a guest observes: Azure WHP hosts show the CPUID bit but cannot offer invariant TSC to partitions, and their guests measure tens of nanoseconds of skew |
+| H2 | Vendor, family, model, stepping, microcode, and OS build from `/proc/cpuinfo` or the Windows registry. Then `openvmm --hypervisor <backend> --cpu-fingerprint <path>` writes the host's CPU fingerprint (by default `nvx-cpu-fingerprint-<backend>.json` in the probe directory; `--cpu-fingerprint` overrides it), checks it against the pinned profile that `auto` selects from OpenVMM's catalog, the latest revision of the generation's profile, which every backend shares, and prints one `NVX-CPU-PROFILE:` line. The check never falls back to a host profile, so a CPU on which `auto` falls back fails H2. H2 reports the generation and the profile from that line, so a profile that an OpenVMM pin adds qualifies its hosts without an NVX change. H2 requires exit status 0, `status=pass`, the same backend, and a catalog profile of the reported generation, reports the profile and surface digests, and otherwise fails with OpenVMM's code, for example `[E_PROFILE_HOST_UNKNOWN]` on a CPU that no profile serves or `[E_PROFILE_UNSUPPORTED]` naming every unsupported CPUID bit. On MSHV and WHP, OpenVMM checks the entries outside the profile on a probe partition configured from the profile, as a cold boot does. With `--no-openvmm`, H2 maps the host with NVX's copy of the catalog instead: `skylake-sp` (6/85, steppings 0 to 4, `intel.skylake-sp.v1`), `icelake-sp` (6/106, `intel.icelake-sp.v1`), `emeraldrapids` (6/207, `intel.emeraldrapids.v1`), `graniterapids` (6/173, `intel.graniterapids.v1`), `alderlake` (6/151 and 6/154, `intel.alderlake.v1`), `milan` (AMD 25/1, `amd.milan.v1`), `genoa` (AMD 25/17, `amd.genoa.v2`), or `turin` (AMD 26/2, `amd.turin.v2`). Any other CPU, including Cascade Lake and Cooper Lake, fails with `E_PROFILE_HOST_UNKNOWN`. A unit test keeps the copy, which records the latest revision of each generation's profile, equal to the profiles of the OpenVMM submodule's pinned revision, which it reads from the gitlink's commit, so the NVX CLI jobs validate the CLI after they check out OpenVMM. The host OS's invariant-TSC flags (`constant_tsc nonstop_tsc`, or the CPUID bit on Windows) are recorded as evidence and never fail the check, because they don't decide what a guest observes: Azure WHP hosts show the CPUID bit but cannot offer invariant TSC to partitions, and their guests measure tens of nanoseconds of skew |
 | H3 | `openvmm --x-time-abi-verify` builds the partition and runs the time ABI preflight without running the guest. Its `NVX-TIME-ABI-VERIFY:` line must report `status=ok` for the backend, plausible declared and native TSC rates, the backend's LAPIC rate, and a `cpu_profile` that is a catalog profile, `<vendor>.<generation>.v<revision>` of any generation but a host profile's `host`, which rejects the host profile that `auto` falls back to on a CPU that no built-in profile serves, and, when H2 runs too, a revision of the profile H2 names. A failed preflight reports OpenVMM's code, for example `[E_TSC_SYNC_UNSUPPORTED]` |
-| H4 | Samples of the TSC against the host's monotonic clocks, with sleeps between them so the host's CPUs idle: 13 samples 10 s apart, or 3 samples 1 s apart with `--ci-schedule`. Each sample reads the TSC between two reads of a clock, keeping the tightest of 64 brackets; its uncertainty is half the bracket plus half the clock's resolution. A clock that returns the same value to consecutive reads is coarser than one read, so the probe takes its smallest step as its resolution: Hyper-V's reference TSC page advances the Linux clocks in 100 ns steps although `clock_getres` reports 1 ns. The interval stability is judged against a clock that time synchronization never steers, `CLOCK_MONOTONIC_RAW` on Linux and `QueryPerformanceCounter` on Windows: every interval between consecutive samples must be conclusive within 0.25 ppm, and the interval rates must agree within 1 ppm. chrony's frequency updates move `CLOCK_MONOTONIC`'s rate by up to several ppm between seconds on the Azure runners, which says nothing about the TSC. The rate over the whole window must lie within 250 ppm of the rate H3 reports when H3 runs in the same invocation, and H4 reports their deviation to 0.001 ppm. The limit is the guest's budget for the host's clock correction: the guest's [wall-clock discipline](design/3.2-clock-and-time.md#3210-guest-obligations) follows host UTC, so it applies the host's correction on top of a restore's rate deviation, which the time ABI's restore tolerance bounds at 250 ppm, within Linux's frequency limit of ±500 ppm. Beyond the budget the guest doesn't fail: its offset grows to 128 ms, and the discipline steps its clock and counts a discontinuity. A unit test keeps the limit equal to the difference of nvx-rs's frequency limit and its restore deviation limit, and the latter equal to the restore tolerance of the OpenVMM gitlink's commit. The limit doesn't bound the TSC's error alone, as the time ABI v1's 100 ppm did, because no run can tell that error from the wander of the host's reference clock: on `azure-mshv-1`, chronyd's estimate ranged from +2.5 to +189.3 ppm within a day while the TSC held its rate (#1008). Above that old bound, H4 passes with a warning that says how much of the budget the host's correction uses, and that one run can't tell the TSC's error from the reference's wander. H4 also requires the host to publish a synchronized clock correction, read as OpenVMM reads it for every [time sample](design/3.2-clock-and-time.md#329-time-samples): on Linux, `adjtimex` reports neither `STA_UNSYNC` nor `STA_CLOCKERR`; on Windows, `GetSystemTimeAdjustmentPrecise` reports that a time service adjusts the clock. H4 records the status, correction, and host UTC's maximum error; the correction's direct reading is evidence, while the independent rate-budget gate above qualifies the combined rate that the guest must follow. On Linux with a synchronized chronyd, that rate is the rate against `CLOCK_MONOTONIC_RAW` corrected by the frequency that chronyd estimates from its whole sample history, as `chronyc -c tracking` reports it, and every rate within chronyd's skew of that estimate must lie within the limit. The reference's wander can move the estimate and its skew within seconds, so when that range straddles the limit, H4 re-reads the estimate every 2 s for up to 60 s and uses the first whose range lies wholly within or wholly beyond the limit, with the same samples, since only the estimate changes; a range that straddles the limit throughout fails as inconclusive. The rate against `CLOCK_MONOTONIC` is evidence only, because it also carries the slew with which chronyd removes its current offset, which reaches hundreds of ppm for seconds after the host's clock jumps (#768). Without chronyd's estimate, on a Linux host whose kernel PLL another time service drives, such as systemd-timesyncd or ntpd, and which `adjtimex` reports synchronized, the rate is the rate against `CLOCK_MONOTONIC_RAW` corrected by the PLL's frequency, `adjtimex`'s frequency with its tick's, which the PLL keeps apart from the offsets that it slews; H4 never reads it with chronyd, which keeps the PLL off and slews through that frequency. Otherwise the rate is measured against `CLOCK_MONOTONIC` on Linux, and the detail says why neither estimate is available, or against `QueryPerformanceCounter` on Windows. On Linux, H4 also reports as evidence the average correction since boot, the rate of `CLOCK_MONOTONIC_RAW` against `CLOCK_MONOTONIC` over the uptime, and the deviation from the backend's rate that it gives: both clocks exclude suspend, and after a small offset at boot only the time service's gradual adjustments separate them, so the average smooths the reference's wander out without saved state, but slews just after boot or a live migration bias it, so H4 doesn't gate on it. A Linux host's clocksource is recorded as evidence |
+| H4 | Samples of the TSC against the host's monotonic clocks, with sleeps between them so the host's CPUs idle: 13 samples 10 s apart, or 3 samples 1 s apart with `--ci-schedule`. Each sample reads the TSC between two reads of a clock, keeping the tightest of 64 brackets; its uncertainty is half the bracket plus half the clock's resolution. A clock that returns the same value to consecutive reads is coarser than one read, so the probe takes its smallest step as its resolution: Hyper-V's reference TSC page advances the Linux clocks in 100 ns steps although `clock_getres` reports 1 ns. The interval stability is judged against a clock that time synchronization never steers, `CLOCK_MONOTONIC_RAW` on Linux and `QueryPerformanceCounter` on Windows: every interval between consecutive samples must be conclusive within 0.25 ppm, and the interval rates must agree within 1 ppm. chrony's frequency updates move `CLOCK_MONOTONIC`'s rate by up to several ppm between seconds on the Azure runners, which says nothing about the TSC. The rate over the whole window must lie within 250 ppm of the rate H3 reports when H3 runs in the same invocation, and H4 reports their deviation to 0.001 ppm. The limit is the guest's budget for the host's clock correction: the guest's [wall-clock discipline](design/3.2-clock-and-time.md#3210-guest-obligations) follows host UTC, so it applies the host's correction on top of a restore's rate deviation, which the time ABI's restore tolerance bounds at 250 ppm, within Linux's frequency limit of ±500 ppm. Beyond the budget the guest doesn't fail: its offset grows to 128 ms, and the discipline steps its clock and counts a discontinuity. A unit test keeps the limit equal to the difference of nvx's frequency limit and its restore deviation limit, and the latter equal to the restore tolerance of the OpenVMM gitlink's commit. The limit doesn't bound the TSC's error alone, as the time ABI v1's 100 ppm did, because no run can tell that error from the wander of the host's reference clock: on `azure-intel-mshv-1`, chronyd's estimate ranged from +2.5 to +189.3 ppm within a day while the TSC held its rate (#1008). Above that old bound, H4 passes with a warning that says how much of the budget the host's correction uses, and that one run can't tell the TSC's error from the reference's wander. H4 also requires the host to publish a synchronized clock correction, read as OpenVMM reads it for every [time sample](design/3.2-clock-and-time.md#329-time-samples): on Linux, `adjtimex` reports neither `STA_UNSYNC` nor `STA_CLOCKERR`; on Windows, `GetSystemTimeAdjustmentPrecise` reports that a time service adjusts the clock. H4 records the status, correction, and host UTC's maximum error; the correction's direct reading is evidence, while the independent rate-budget gate above qualifies the combined rate that the guest must follow. On Linux with a synchronized chronyd, that rate is the rate against `CLOCK_MONOTONIC_RAW` corrected by the frequency that chronyd estimates from its whole sample history, as `chronyc -c tracking` reports it, and every rate within chronyd's skew of that estimate must lie within the limit. The reference's wander can move the estimate and its skew within seconds, so when that range straddles the limit, H4 re-reads the estimate every 2 s for up to 60 s and uses the first whose range lies wholly within or wholly beyond the limit, with the same samples, since only the estimate changes; a range that straddles the limit throughout fails as inconclusive. The rate against `CLOCK_MONOTONIC` is evidence only, because it also carries the slew with which chronyd removes its current offset, which reaches hundreds of ppm for seconds after the host's clock jumps (#768). Without chronyd's estimate, on a Linux host whose kernel PLL another time service drives, such as systemd-timesyncd or ntpd, and which `adjtimex` reports synchronized, the rate is the rate against `CLOCK_MONOTONIC_RAW` corrected by the PLL's frequency, `adjtimex`'s frequency with its tick's, which the PLL keeps apart from the offsets that it slews; H4 never reads it with chronyd, which keeps the PLL off and slews through that frequency. Otherwise the rate is measured against `CLOCK_MONOTONIC` on Linux, and the detail says why neither estimate is available, or against `QueryPerformanceCounter` on Windows. On Linux, H4 also reports as evidence the average correction since boot, the rate of `CLOCK_MONOTONIC_RAW` against `CLOCK_MONOTONIC` over the uptime, and the deviation from the backend's rate that it gives: both clocks exclude suspend, and after a small offset at boot only the time service's gradual adjustments separate them, so the average smooths the reference's wander out without saved state, but slews just after boot or a live migration bias it, so H4 doesn't gate on it. A Linux host's clocksource is recorded as evidence |
 | H5 | Pinned-thread ping-pong rounds over every pair of host CPUs; `max_abs_offset_ns` is at most 1,000, the measurement is conclusive, and no pair stalls |
 | H6 | A microVM with the largest supported vCPU count up to 8 reports a valid `NVX-TIME-ABI` boot line through `nvx-time status` and runs `nvx-time-probe warp` over every CPU pair five times, with all vCPUs halted for 0.1, 1, 5, and 1 s between the runs, so that a host without an invariant TSC corrects the guest TSC as idle host CPUs wake (#265); then a 1-vCPU microVM runs it once. Every run stays within 1,000 ns. `--ci-schedule` runs CI's schedule instead: two runs 1 s apart |
 | H7 | `adjtimex` reports no `STA_UNSYNC` and no `TIME_ERROR` on Linux; `w32tm /query /status` names a synchronized source on Windows. When H7 can't read either, its detail starts with `cannot verify host UTC synchronization`: `adjtimex` fails or reports a clock state Linux doesn't define, or `w32tm` fails or prints no English `Source` and `Leap Indicator` lines, as in a Windows display language other than English |
@@ -2003,7 +2532,7 @@ qualification.
 ## Rust toolchain
 
 [`rust-toolchain.toml`](../rust-toolchain.toml) pins the exact Rust release
-that builds OpenVMM, its test guests, the `nvx-rs` crate, and the
+that builds OpenVMM, its test guests, the `nvx` crate, and the
 host tools that NVX compiles, such as the doctor's time probe and the Windows
 curl shim. Rustup applies the file to every `cargo` and `rustc` run in the
 checkout, including in the `openvmm` submodule, and `test-openvmm` also exports
@@ -2015,7 +2544,8 @@ cannot link OpenVMM's `guest_test_uefi`, failing with `undefined symbol: wcslen`
 
 Self-hosted runners keep the release in a trusted `RUSTUP_HOME` that jobs
 cannot modify, so the [runner setup scripts](../scripts/setup/README.md#rust-toolchain)
-install it with its OpenVMM targets. `validate-runner` disables rustup's
+install it with its OpenVMM targets and its `llvm-tools` component.
+`validate-runner` disables rustup's
 automatic installation and fails a job before it builds anything when its runner
 lacks the release, naming the setup script to rerun. The OpenVMM binary cache
 key includes a hash of the file, so a new release rebuilds OpenVMM, and a change
@@ -2036,6 +2566,49 @@ Then change the release in `rust-toolchain.toml`,
 setup scripts and the Specula runner setup read, together; a test in
 `scripts/test_nvx_tools.py` fails while they differ. Update every self-hosted
 runner as the setup guide describes before the change merges.
+
+## Action references
+
+The workflows and composite actions under `.github/` name each remote action,
+any whose reference does not start with `./`, by the full-length commit SHA of
+one of its releases, followed by a comment that names that release exactly:
+
+```yaml
+uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+```
+
+A tag, such as `v5`, or a branch is a pointer that whoever controls the
+action's repository can move, and every job that names it then runs the new
+commit, with the job's credentials and on its runner, the self-hosted ones
+included. A commit SHA is the only reference that nobody can move (#1664).
+The comment names the release, `vX.Y.Z`, never a major tag such as `v5`, which
+names no fixed commit. Local actions, `./.github/actions/NAME` and
+`./.github/workflows/NAME.yml`, come from the checkout itself and keep their
+paths. A test in `scripts/test_nvx_tools.py` fails on a remote reference in any
+other form, and another reads the release from the comment to keep
+`actions/upload-artifact` and `actions/download-artifact` at releases that run
+on Node 24.
+
+To pin a release, or to move a pin to another one, resolve the commit of the
+release's tag in the action's own repository, `OWNER/REPO`, the first two
+components of the reference's path, such as `actions/cache` for
+`actions/cache/restore`:
+
+```bash
+gh api repos/OWNER/REPO/commits/vX.Y.Z --jq .sha
+git ls-remote --tags https://github.com/OWNER/REPO vX.Y.Z 'vX.Y.Z^{}'
+```
+
+Both must name the same commit: `ls-remote` prints the tag, and for an
+annotated tag also its commit, on the line that ends in `^{}`. Take the SHA from
+the tag in that repository, never from a fork or a commit page alone, because
+GitHub also runs an action at a commit that exists only in a fork of its
+repository. Before you move a pin, read the release notes and the changes
+between the two commits, `https://github.com/OWNER/REPO/compare/OLD...NEW`, and
+change the SHA and the comment of each reference that moves together.
+
+Dependabot proposes action updates using these pins. The contributor guide
+describes its [schedule, limits, and review process](contribute.md#dependency-updates).
 
 ## Compilation cache
 
@@ -2068,21 +2641,61 @@ derive both from the image's contents.
 
 ## Rust crates
 
-The required `nvx-rs` job checks the [`nvx` crate](../nvx-rs/README.md),
+The required `nvx` job checks the [`nvx` crate](../nvx/README.md),
 which holds the NVX mechanics, on GitHub-hosted Ubuntu and Windows runners
-through the [`check-nvx-rs`](../.github/actions/check-nvx-rs/action.yml)
+through the [`check-nvx`](../.github/actions/check-nvx/action.yml)
 action, on the Rust release that `rust-toolchain.toml` pins. It runs rustfmt,
-Clippy with warnings denied for all targets and features and for the library
-without default features, the unit, protocol
-conformance-vector and property, and fake-OpenVMM instance tests, a test that
-the direct children of `nvx::host` depend on one another without cycles, rustdoc
-with warnings denied, the minimum Rust version check, and the macOS cross-check.
-It also validates bundled artifact staging with a fixture package. The action
-sets `NVX_BUNDLE=skip` for `--all-features` builds, so that `bundled` stages
-nothing instead of downloading the pinned release.
+Clippy with warnings denied for all targets and features, for the library with
+and without default features, and for the `serde`, `cli` and `testing`
+features alone, the crate's tests with every feature and with the default
+features, and the library's without default features, rustdoc with warnings
+denied, the minimum Rust version check, and the macOS cross-check. The tests
+are the unit tests of each module, among them the protocol's conformance-vector
+and property tests and the process tests of `nvx::host::process`, and the
+integration tests of `nvx/tests/`: the CLI's scenario tests, which run
+`nvx` with the fake OpenVMM; the fake OpenVMM's own behavior; on Linux, the
+command lines, exit statuses, and output of the guest binaries; the NVXS
+session, whose host and guest roles exchange messages through a broker that
+relays records as OpenVMM's does; the
+[security checklist](../nvx/tests/security_checklist.rs), which checks
+through the public API alone the security requirements that the host's
+documentation states for a VM's directory and outputs and for a snapshot's
+directory; and a test that the direct children of `nvx::host` depend on one
+another without cycles. The crate's [Testing](../nvx/README.md#testing)
+section describes them, and the ignored tests that other jobs run.
+Clippy checks `serde`, `cli` and `testing` alone so that the compiler checks the
+code that each of them builds, which the code of other features may
+otherwise use; the musl check of the guest binaries checks `guest` alone.
+Clippy's checks of all targets compile the crate's examples, among them the
+compile-only `host-workflows` and, in the musl check, `guest-workflows`, so
+that the documented workflows keep compiling against the public API.
 
-On Linux, the `nvx-rs` job also lints and tests the
-[guest binaries](../nvx-rs/README.md#guest-binaries) for
+On Linux, the `nvx` job also checks the public API of `nvx` against its
+snapshots, [`nvx/public-api/linux.txt`](../nvx/public-api/linux.txt) and
+[`windows.txt`](../nvx/public-api/windows.txt), with
+[`public_api.py`](../scripts/public_api.py). The script builds the library's
+rustdoc JSON with every feature, on the pinned Rust release, for
+`x86_64-unknown-linux-musl`, the guests' target, and for
+`x86_64-pc-windows-msvc`, after it adds both targets to that release with
+rustup. rustdoc needs only a target's standard library, not its linker, so the
+Linux runner checks both snapshots, and any host lists both platforms alike.
+Each snapshot lists one public item a line, sorted by path: its kind, its path,
+and `(hidden)` if `#[doc(hidden)]` hides it or an item that contains it. The
+list follows re-exports, and leaves trait implementations out. The check,
+which `python3 scripts/public_api.py` runs on any host, prints how the API
+differs from a snapshot, and fails; a pull request that
+changes the public API runs `python3 scripts/public_api.py --update` and
+commits the snapshots, so that its diff shows the change. The check also fails
+unless the API's hidden items are the entry points of NVX's programs alone, one
+per binary: the function `main` that the binary's code calls, outside its
+comments and literals, such as `nvx::host::cli::main` for `nvx`, which a
+snapshot lists as hidden and none lists without hiding it, and the modules that
+hold it. rustdoc's JSON is
+unstable, so the script reads only the format version of the pinned release,
+and a new pin may need a change to the script.
+
+On Linux, the `nvx` job also lints and tests the
+[guest binaries](../nvx/README.md#guest-binaries) for
 `x86_64-unknown-linux-musl`, the target that guests run, and builds them with
 the `guest` profile. The action delegates the musl lint and tests to
 [`nvx.py check-guest-binaries`](usage.md#check-guest-binaries), the fresh,
@@ -2090,91 +2703,246 @@ path-remapped build, static-ELF check, and digest manifest to
 [`nvx.py build-guest-binaries`](usage.md#build-guest-binaries),
 and the prebuilt-binary integration run to
 `nvx.py test-guest-binaries`. The same shared routine supplies every native
-and Docker guest build, and Alpine, Ubuntu, and Azure Linux ship its nine
+and Docker guest build, and Alpine, Ubuntu, and Azure Linux ship its ten
 executables.
 
-The `nvx-rs` job also checks the
-[runtime adapter](../tests/runtime-adapter/README.md) in
-`tests/runtime-adapter/`, an independent adapter that builds on `nvx` with a
-lockfile of its own, default features off, and the public API only. For each
-of its configurations, protocol-only, host-only, and, on Linux, guest-only for
-`x86_64-unknown-linux-musl`, the action runs Clippy with warnings denied, the
-build, the tests, rustdoc with warnings denied, and a check with the
-minimum Rust version of `nvx`, after rustfmt. The tests check that each
-configuration builds as an independent adapter's does: it enables only its
-side of `nvx`, the guest-only build pulls in neither Tokio nor a
-dependency that only the host side declares, and the guest binary is a
-static executable. They also check the adapter's own framing
-over the control session between the host and the guest: in the host-only
-configuration, on Linux and Windows, that the adapter's host program attaches
-to the session and exchanges the framing with the guest agent, and in the
-guest-only configuration, that its guest agent serves the session, also on a
-tty that it puts in raw mode. Each runs against a test broker that sends it
-messages that span records, resets, disconnects, and malformed records. The
-host-only tests also check the initramfs that runs the guest agent in place of
-NVX's agents, the runtime identity that the host program takes from NVX's
-identity of its artifacts, and the plan, OpenVMM arguments, and record of a
-launch with a layered root. The guest-only tests also run the guest agent's
-worker of a layered root against a fake root: its root configuration, the
-failure of each stage of the root, which it reports, and its teardown.
-
-The development release job depends on `nvx-rs` and requires its combined
+The development release job depends on `nvx` and requires its combined
 Linux/Windows results to be successful; failed,
 cancelled, or skipped crate checks cannot publish a release. Before it uploads
 anything, it checks that each platform's package ships `bin/openvmm`, which
-`nvx-rs download` installs, and `bin/nvx-rs`, or their `.exe` forms on Windows.
+`nvx download` installs, and `bin/nvx`, or their `.exe` forms on Windows.
 
-Each `nvx-microvm-guests-{kvm,mshv,whp}` job builds the runtime adapter's
-host-only configuration on its backend and runs its consolidated suite, the
-[stage scenarios](../tests/runtime-adapter/README.md#stage-scenarios), with
-`scripts/nvx.py test-runtime-adapter`, which names the backend in
-`NVX_HYPERVISOR`. The command runs each scenario that
-`tests/runtime-adapter/scenarios.txt` names, by name, its VM scenarios
-included, which are the adapter's ignored tests, and fails once a scenario is
-renamed, added, or gone, or does not run and pass. Through NVX's supervisor,
-the adapter's host program
-launches a VM of the job's artifacts, whose initramfs runs the adapter's guest
-agent in place of NVX's agents, with the runtime identity that the artifacts'
-build provenance gives. Later processes reattach to the VM, as after a restart
-of the orchestrator, find it mismatched under another runtime identity without
-signaling it, and stop it. The adapter's layered scenarios boot the Ubuntu
-EROFS image over a copy of the scratch template, from the guest artifacts,
-where the guest agent's worker, outside PID 1, assembles the root through
-`nvx::guest::root`. They check the root, the mappings that the worker applies
-beneath it, through the root and through `nvx::guest::mappings` with reserved
-targets of its own, and those that the mapper refuses, and that a failed
-assembly, an invalid root configuration, and a failed teardown each reach the
-host program with the stage that failed, and still end the VM cleanly. Its
-template and clone scenarios capture templates, and start and run their
-clones. The
-Linux jobs build the guest agent, a static musl executable, first, and the
-Windows job takes the one that `distro-artifacts` builds on Linux, as it takes
-the Ubuntu and Azure Linux images. The adapter's other tests, including those
-of its guest agent, run in the `nvx-rs` job. Changes under
-`tests/runtime-adapter/` or `nvx-rs/`, which the adapter builds on, therefore
-trigger the NVX microVM test matrix.
+## nvx coverage
 
-## nvx-rs mutation testing
+[`nvx-coverage.yml`](../.github/workflows/nvx-coverage.yml) measures which
+lines, functions, and regions of the production code of the `nvx` crate its own
+tests reach, on GitHub-hosted Ubuntu and Windows runners. It runs for every push
+to `dev`, and every ready pull request to any branch, that changes `nvx/`,
+`rust-toolchain.toml`, the setup tool manifest, the workflow, or its script, and
+on a manual dispatch. Draft pull requests skip it, as they skip CI's other
+jobs, and merge groups never run it. No required check depends on it:
+`Required status check`, the only check that `dev` requires, is a job of
+`ci.yml`. A push cancels the measurement of an earlier push to the same branch
+or pull request that still runs. Coverage tells which code the tests run;
+[mutation testing](#nvx-mutation-testing) tells whether they check what it
+does, and [scenario coverage](#nvx-scenario-coverage) adds what the KVM
+microVM scenarios reach. Each job installs the Rust release that
+`rust-toolchain.toml` pins with its `llvm-tools` component, and
+[cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) at the release that
+the [setup tool manifest](../scripts/setup/README.md#tool-versions) pins, which
+the setup scripts install on development hosts and self-hosted runners too.
+Branches go unmeasured: their coverage still needs a nightly compiler.
+
+[`nvx_coverage.py`](../scripts/nvx_coverage.py) runs the crate's tests
+with `--all-features` under cargo-llvm-cov, with the crate's paths remapped to
+paths relative to it. The tests that fail run once more, by name, or with the
+rest of their target when its harness named none, as when it crashed, and the
+summary names those that passed only then. Tests that fail again, a profile in
+the crate's directory, which a process that a test starts there without
+`LLVM_PROFILE_FILE` writes, and a run in which no process of `nvx`, or none
+of `nvx-fake-openvmm`, wrote a profile all fail the job, after it writes the
+reports, whose summary names what each misses.
+
+Production code is every source file of the crate but its test code and test
+data, its `tests` directories and `tests.rs` files, and its test doubles, the
+fake OpenVMM of `src/testing/` and its `nvx-fake-openvmm` binary, which the
+summary counts apart. cargo-llvm-cov leaves out test code only where its path
+has the host's separators, so the script leaves it out whichever separators its
+path has: a unit test includes a vector of `tests/vectors/openvmm/` through a
+path that keeps `/` on Windows. Some code runs in only some runs, such as a loop
+that waits for a process that may already have exited, so the counts can differ
+slightly between runs of one commit.
+
+The reports include the profiles of the processes that the tests start:
+`nvx`, `nvx-fake-openvmm`, and, on Linux, the guest binaries that
+`tests/guest_tools.rs` runs, Cargo's instrumented builds of them, since the
+script leaves `NVX_GUEST_BINARIES` out of the tests' environment.
+A process writes its profile only when it exits, so what a process that a test
+kills reaches is missing. On Windows, `std::process::exit` also ends a process
+without its profile, because it skips the C runtime's exit handlers, so
+`nvx` and `nvx-fake-openvmm` return their statuses from `main` instead, but
+for statuses outside 0 to 255, which `ExitCode` can't hold. A process writes its
+profile under its umask too, so before the reports, the script lets the owner
+read and write every profile: the store tests run processes whose umasks clear
+these permissions, and `llvm-profdata` crashes on a profile that it can't read.
+
+Each job uploads `lcov.info` and `html/`, the LCOV and HTML reports of the
+production code, `coverage.json`, llvm-cov's summary of each file of production
+code and of the test doubles, `measurement.json`, which records the commit, the
+tools, and the tests that ran again, `tests.log`, and `summary.md` as the 30-day
+artifact `nvx-coverage-<os>-<run-id>`, which a rerun of the job replaces.
+The job also writes `summary.md` to the run's summary: the totals of the
+production code and of the test doubles, the binaries whose processes wrote
+profiles, the tests that ran again, and a table with a row for each top-level
+module, and for each of its submodules that has submodules of its own, that
+counts the files that no other row counts. For a pull request, it also lists
+the [changed lines that no test reaches](#changed-lines-that-no-test-reaches).
+
+To measure on a development host, add the `llvm-tools` component to the pinned
+release and install the pinned cargo-llvm-cov, as the setup scripts do, then
+run the script, which writes the reports to `build/nvx-coverage`. With
+`--base`, as below, its summary also lists the changed lines that no test
+reaches, as a pull request's does, of the changes that the working tree holds
+since the merge base of the named branch and `HEAD`: those that no commit
+holds yet too, but not untracked files, which no diff holds.
+
+```bash
+toolchain=$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' rust-toolchain.toml)
+rustup component add --toolchain "$toolchain" llvm-tools
+cargo "+$toolchain" install --locked cargo-llvm-cov --version \
+  "$(sed -n 's/^cargo_llvm_cov\.version=//p' scripts/setup/tool-versions.conf)"
+python3 scripts/nvx_coverage.py --base origin/dev
+```
+
+### Changed lines that no test reaches
+
+For a pull request, the job measures the pull request's head, rather than its
+merge with its base, so that the lines that its summary names are those of the
+pull request's changes, and passes the base's commit to the script with
+`--base`. The script compares the working tree with the merge base of that
+commit and `HEAD`, with Git's rename detection, whatever Git's configuration
+says of diffs. Before the table of modules, the summary then lists by file the
+lines of production code that the changes add or change and that no test
+reaches, after the share of the changed lines that the LCOV report instruments
+that the tests reach. A renamed file counts only the lines that its changes add
+or change. Deleted lines count for nothing, and neither do the lines that the
+report doesn't instrument: comments, blank lines, declarations, and the lines
+of test code, test data, test doubles, and the files that the job's OS doesn't
+compile, so a changed line of code that only Windows compiles shows only in the
+Windows job's summary. When the compiler measures branches, which the pinned
+release doesn't, the summary also lists the branches on the changed lines that
+no test takes. A pull request whose changes add or change no instrumented line
+of production code, such as one that changes only the workflow, lists none.
+
+## nvx scenario coverage
+
+[`nvx-scenario-coverage.yml`](../.github/workflows/nvx-scenario-coverage.yml)
+measures which host code of the `nvx` crate the KVM microVM scenarios reach,
+alone and together with the crate's own tests, so that the code that only a real
+VM reaches is measured too. It runs in `microsoft/nvx` every Sunday at 07:41 UTC
+and on a manual dispatch, never for pull requests, pushes, or merge groups, so
+no required check depends on it. MSHV and WHP aren't measured. Its first job
+restores the kernel, the Alpine initramfs, and the Ubuntu distro layer with the
+sandbox scratch template on a GitHub-hosted runner, from the caches that CI's
+runs save, or builds them without saving them, and uploads them as the [guest
+artifact handoff](#guest-artifact-handoff) does. The second runs on a `general`
+Linux/KVM runner. It restores or builds OpenVMM as the `OpenVMM binary / Linux
+GNU` job does, downloads the guest artifacts, qualifies the runner as the
+microVM jobs do, checks that the runner has the cargo-llvm-cov release that the
+[setup tool manifest](../scripts/setup/README.md#tool-versions) pins and the
+`llvm-tools` component of the pinned Rust release, and runs
+[`nvx_scenario_coverage.py`](../scripts/nvx_scenario_coverage.py), which
+it `exec`s, as [Cancellation](#cancellation) describes. `setup-linux.sh
+--runner-only` installs both tools in the runner's root-owned toolchain, which
+the job can't change, so a runner whose setup predates them fails the check
+until its setup runs again.
+
+The script builds an instrumented `nvx`, in release mode with the `cli`
+feature, as CI's build jobs build the one that the scenarios run, in the
+environment that `cargo llvm-cov show-env --no-rustc-wrapper
+--remap-path-prefix` prints: `-C instrument-coverage` for every crate that Cargo
+builds, with the crate's paths relative to it, as [nvx
+coverage](#nvx-coverage)'s reports have them, and every other path absolute,
+which the reports leave out. The script keeps `--no-rustc-wrapper` so those
+flags instrument every Cargo build that the scenarios start, rather than only
+the builds that cargo-llvm-cov's wrapper selects. With that environment, a
+target directory beneath `nvx/target/scenario-coverage`, and an
+`LLVM_PROFILE_FILE` of `%p-%m.profraw`, which gives each process a profile of
+its own in the scenarios' directory, the script runs `nvx.py test-microvm
+--backend kvm`, whose default suite, unsharded, includes the public sandbox
+scenarios. Its `NVX` names a wrapper that appends a record of each `nvx`
+process's start, its time and its arguments, and then executes the instrumented
+`nvx` in its place, with the same process ID, and with an `LLVM_PROFILE_FILE`
+in a directory of the `nvx` processes' own, even when the process's caller
+left it out of its environment. A profile's name holds the process's ID and the
+digits of its start's time, so that it names the start that wrote it even when
+processes reuse an ID. The test of the `managed-lifecycle` scenario, which Cargo
+builds, uses the same instrumentation. The script then runs the crate's own
+tests as nvx coverage does, and merges the profiles of the scenarios, of the
+crate's tests, and of both, with `llvm-profdata`. Its reports with `llvm-cov`
+read every executable that the runs built.
+
+Production code leaves out test code, test data, and the test doubles, as
+nvx coverage does. A line or a function counts once, as reached once any
+build of the crate ran it. The scenarios and the crate's tests build the
+crate with different features, so each build has its own copy of a function,
+and llvm-cov's summary counts, of the copies of a function, only the one that
+reaches the most of its lines and regions, and a line once for each
+function whose regions hold it. The script therefore counts lines by the LCOV
+report's records, which hold each line once, with the hits of every copy,
+functions by llvm-cov's summary, which counts a function as reached once any
+copy of it ran, and leaves regions out. Its counts of what the crate's tests
+reach can thus differ from nvx coverage's.
+
+A process writes its profile only when it exits, so what a process reached is
+missing when a signal ended it, or when it still runs as the measurement ends.
+In a passing run, every `nvx` process of the scenarios exits on its own: the
+harness kills the processes that it started only when a scenario fails or times
+out, or when the run is interrupted. To show what such kills miss, the summary
+lists, by span of `test-microvm`'s [scenario duration
+report](usage.md#scenario-duration-report) and by command, such as `nvx run`
+or `nvx sandbox start`, each `nvx` process whose start the wrapper
+recorded and that wrote no profile, which it marks when the process still runs,
+and `processes.json` holds every start.
+
+The job fails, after it writes the reports, when a run fails, when tests of the
+crate fail again, when a process wrote its profile where the measurement
+doesn't merge it, as a process that starts without `LLVM_PROFILE_FILE` writes
+one into its working directory, when no `nvx` process wrote a profile, or
+when no process of `nvx` or of the crate's tests that the scenarios run
+wrote a profile that reaches the crate's production code. Each of those checks
+reads only the profiles of the executables' own directory, since llvm-cov
+counts what a profile reached of a function for every executable that holds
+the function under the same symbol.
+
+The job uploads `summary.md`; `measurement.json`, which records the commit, the
+tools, the instrumentation, and how the runs went; `processes.json`, which
+lists each `nvx` process with its span, arguments, and profile;
+`crate-tests/`, `scenarios/`, and `together/`, with the LCOV report of each
+run's production code, `lcov.info`, llvm-cov's summary of each file,
+`coverage.json`, and, for the last two, an HTML report, `html/`; `microvm/`,
+the output directory of `test-microvm`; and the logs of the build and the runs
+as the 30-day artifact `nvx-scenario-coverage-<run-id>`, which a rerun of
+the job replaces. It also writes `summary.md` to the run's summary: the lines
+and functions that the crate's tests, the scenarios, and both reach; how many
+lines only the scenarios reach; what the scenarios reach of the lines that
+their builds compile, which leave out code that only other builds compile,
+such as the guest code, which runs only in guests; the `nvx` processes
+without a profile; and a table of the production lines of each module, as
+nvx coverage's rows count them, with the lines that only the scenarios
+reach.
+
+To measure on a Linux/KVM development host, install the pinned cargo-llvm-cov
+and the `llvm-tools` component as the setup scripts do, and stage the artifacts
+that the scenarios boot, such as with `nvx download --hypervisor kvm`. The
+script writes the reports to `build/nvx-scenario-coverage`. Its repeatable
+`--scenario NAME` runs only those scenarios of `test-microvm`:
+
+```bash
+python3 scripts/nvx_scenario_coverage.py
+```
+
+## nvx mutation testing
 
 Mutation testing tells whether one selection of the `nvx` crate's tests catches
 every mutant of some files that another catches, as when new tests replace
 others, which is how
 [microsoft/nvx#722](https://github.com/microsoft/nvx/issues/722) retired the
-golden tests that compared `nvx-rs` with behavior recorded from Python.
-[`nvx-rs-mutants.yml`](../.github/workflows/nvx-rs-mutants.yml) runs
+golden tests that compared `nvx` with behavior recorded from Python.
+[`nvx-mutants.yml`](../.github/workflows/nvx-mutants.yml) runs
 [cargo-mutants](https://mutants.rs/), at the release that it pins, on
 GitHub-hosted runners on a manual dispatch. It never runs for pull requests, so
 no required check depends on it. Its inputs name the files to mutate, as globs
-relative to `nvx-rs`, the arguments of the test binaries that select the tests,
+relative to `nvx`, the arguments of the test binaries that select the tests,
 such as a module's filters, the arguments of `cargo test` that select the test
 targets, such as `--lib` or `--test cli`, the runner, and the number of jobs,
 from 1 to 16, that share the mutants. Each job runs cargo-mutants in place, in
 its disposable checkout, because the CLI's tests find the artifacts of the
 repository that holds the crate, which the copy of the crate that cargo-mutants
 makes by default lacks. Each job uploads its outcomes as
-`nvx-rs-mutants-shard-<shard>-<run-id>`, which a rerun of the job replaces, and
+`nvx-mutants-shard-<shard>-<run-id>`, which a rerun of the job replaces, and
 the `summarize` job merges the latest outcomes of every shard, also when an
-earlier attempt of the run reported them, into `nvx-rs-mutants-<run-id>`, whose
+earlier attempt of the run reported them, into `nvx-mutants-<run-id>`, whose
 `caught.txt`, `missed.txt`, `timeout.txt`, and `unviable.txt` list the mutants
 of each outcome, counts them in the run's summary, and fails if a shard
 reported nothing.
@@ -2192,28 +2960,90 @@ comm -23 replaced.txt replacement.txt  # The mutants that only the replaced test
 A push that changes the workflow checks it on `src/gpt/crc.rs` with the
 library's `gpt::crc::` tests, in two jobs.
 
+## scripts coverage
+
+[`scripts-coverage.yml`](../.github/workflows/scripts-coverage.yml) measures
+which statements and branches of the Python host tooling in `scripts/` its unit
+tests reach, on a GitHub-hosted Ubuntu runner. It runs for every push to `dev`
+that changes `scripts/`, `requirements-dev.txt`, the
+[validate-nvx](../.github/actions/validate-nvx/action.yml) action, or the
+workflow, and on a manual dispatch, but never for pull requests, so no required
+check depends on it, and a push cancels the measurement of an earlier push that
+still runs. Its job prepares the tests as the `NVX CLI / Linux` job prepares
+them: it checks out OpenVMM, sets up Python 3.12, and builds `nvx` as the
+`nvx binary / Linux musl` job does, for the tests that `NVX` enables. It
+installs the requirements that validate-nvx installs, and
+[coverage.py](https://coverage.readthedocs.io/) at the release that
+`requirements-dev.txt` pins. That release needs Python 3.11, so the pin applies
+only from 3.11, and the quality checks, which run on Python 3.10, go without it.
+
+[`scripts_coverage.py`](../scripts/scripts_coverage.py) runs the commands with
+which the Linux step of validate-nvx runs unit tests, the `test_*.py` modules,
+under `coverage run`, with branch coverage. Its configuration's
+`patch = subprocess` measures the Python processes that the tests start too, as
+long as they inherit the environment variables with which coverage.py starts
+them. The measurement leaves out the unit tests and their PowerShell test
+support, `powershell_testing.py`, as
+[`check_test_layout.py`](../scripts/check_test_layout.py) names them. It
+measures the end-to-end scenario drivers, the `*_tests.py` modules of
+`scripts/nvx_tools/`, but reports them apart from the host tooling, every other
+module of `scripts/`, since only a hypervisor runs them end to end, in the
+microVM test jobs. A command whose tests fail fails the job, after it writes the
+reports, whose summary names the command. A process writes what it reached when
+it exits, so what a process that a test kills reached is missing, and the code
+that a race between a test and the processes that it starts decides runs in
+only some runs, so the counts can differ slightly between runs of one commit.
+
+Each job uploads, as the 30-day artifact `scripts-coverage-<run-id>`, which a
+rerun of the job replaces, `host-tooling/` and `scenario-drivers/`, each with the
+JSON, LCOV, and HTML reports of its modules, `coverage.json`, `lcov.info`, and
+`html/`, with paths relative to the repository; `measurement.json`, which
+records the commit, the Python and coverage.py releases, how each command of the
+tests went, and the totals; `tests.log`; and `summary.md`. The job also writes
+`summary.md` to the run's summary: the totals of the host tooling and of the
+scenario drivers, how each command of the tests went, and a table of each
+group's modules.
+
+To measure on a development host, install `requirements-dev.txt` with Python
+3.11 or later, and run the script, which writes the reports to
+`build/scripts-coverage`. As in validate-nvx, the tests that run `nvx` need
+`NVX` to name a build of it, and the tests that read OpenVMM's sources need
+the `openvmm` submodule:
+
+```bash
+python3 -m pip install --requirement requirements-dev.txt
+NVX="$PWD/nvx/target/release/nvx" python3 scripts/scripts_coverage.py
+```
+
 ## Module diagrams
 
-[`doc/modules`](modules/README.md) publishes diagrams of the modules of the
-[`nvx` crate](../nvx-rs/README.md): its top-level modules, the dependencies
+[`doc/modules`](modules/README.md) publishes diagrams of the public modules of
+the [`nvx` crate](../nvx/README.md): its top-level modules, the dependencies
 between them, and the modules that each contains, on Linux and Windows.
 [`module_diagrams.py`](../scripts/module_diagrams.py) draws them. It exports
 the modules of the crate's library, with its `cli`, `testing`, and `guest`
 features, for each platform's target with
-[cargo-modules](https://github.com/regexident/cargo-modules), merges the
-platforms' modules, lays out the diagrams with Graphviz, and writes them with
-the page that shows them. Unless it analyzes with `cfg(test)`, cargo-modules
-drops as a test module every module whose cfg holds when `test` holds and every
-other condition fails, such as one under `cfg(not(windows))`, so the script
-also reads its analysis with `cfg(test)` and restores those modules, with their
-own uses in place of those that the plain analysis moves to the modules that
-contain them, and stops at a cfg that depends on `test` in another way. Nobody
-edits the diagrams by hand:
+[cargo-modules](https://github.com/regexident/cargo-modules), keeps those of
+each platform's public API, without the modules of NVX's own programs, which
+the crate hides and the script lists, merges the platforms' modules, lays out
+the diagrams with Graphviz, and writes them with the page that shows them.
+Unless it analyzes with `cfg(test)`, cargo-modules drops as a test module every
+module whose cfg holds when `test` holds and every other condition fails, such
+as one under `cfg(not(windows))`, so the script also reads its analysis with
+`cfg(test)` and restores those modules, with their own uses in place of those
+that the plain analysis moves to the modules that contain them, and stops at a
+cfg that depends on `test` in another way, but for `any(test, feature = "cli")`
+and `any(test, all(feature = "guest", target_os = "linux"))` and their like,
+whose feature the script enables and whose optional target OS it checks.
+When the plain analysis drops a module but keeps its children, it moves them
+under the nearest module that remains; the script accepts that ancestor and
+restores the ownership from the analysis with `cfg(test)`.
+Nobody edits the diagrams by hand:
 [`module-diagrams.yml`](../.github/workflows/module-diagrams.yml) draws them
 again every night, with the nightly full run of CI, and commits them to `dev`
 when they changed, so that `dev` takes at most one push of them a night outside
 the merge queue (see [Pushes outside the queue](#pushes-outside-the-queue)).
-They follow a merge that changes their inputs, `nvx-rs/`, the Rust pin, the
+They follow a merge that changes their inputs, `nvx/`, the Rust pin, the
 script, the build constants that name the crate's targets, or the workflow,
 within a day.
 
@@ -2249,10 +3079,12 @@ reuses the drawing of its run, which a newer run may have replaced. So, on each
 attempt, the job compares the inputs, the paths that start the workflow for a
 pull request, at the drawn commit and on the newest `dev`, and publishes
 nothing once `dev` has changed them: the next run of `dev` draws and publishes
-their diagrams. A ready pull request that changes the inputs runs the `draw`
-job alone, so that a change that breaks the drawing fails before it merges, and
-its summary and artifact show the diagrams that `dev` takes the night after it
-merges. The workflow is not part of `Required status check`. To draw the
+their diagrams. A ready pull request to `dev` that changes the inputs runs the
+`draw` job alone, so that a change that breaks the drawing fails before it
+merges, and its summary and artifact show the diagrams that `dev` takes the
+night after it merges. For a pull request to another branch, dispatch the
+workflow on its head branch to draw without publishing. The workflow is not
+part of `Required status check`. To draw the
 diagrams locally, install cargo-modules and Graphviz, and run
 `python3 scripts/module_diagrams.py`, which writes them to `build/modules`, or
 with `--output` to another directory that holds nothing but an earlier run's
@@ -2273,8 +3105,8 @@ Copilot or initiate login.
 The wrapper provisions a distinct disposable KVM, MSHV, or WHP target with no
 production or GitHub credentials and forwards only the typed executor
 protocol. Besides the guest and OpenVMM artifacts, the target needs the Rust
-toolchain and a prebuilt nvx-rs with its provenance for the scenarios that run
-it, as [nvx-rs on the target](adversarial-testing.md#nvx-rs-on-the-target)
+toolchain and a prebuilt nvx with its provenance for the scenarios that run
+it, as [nvx on the target](adversarial-testing.md#nvx-on-the-target)
 explains.
 Existing persistent microVM and performance runners are not valid
 adversarial targets. Loss of the target heartbeat, a policy oracle, or a
@@ -2305,7 +3137,7 @@ through the `restore-only` input of
 [`build-guest-artifacts`](../.github/actions/build-guest-artifacts/action.yml)
 and the KVM OpenVMM binary that `build-openvmm` caches for the pinned revision,
 so agents can run microVM tests without rebuilding either. It doesn't build
-`nvx-rs`: the microVM tests build it with Cargo, and record its provenance,
+`nvx`: the microVM tests build it with Cargo, and record its provenance,
 the first time that they need it. The guest artifact
 restore computes its keys with the same action that saves them. The binary
 restore repeats the key, paths, and gzip compression of the cache entry that
@@ -2326,7 +3158,7 @@ Copilot always runs the version on `dev`, even for sessions based on other
 branches, so changes reach agent sessions only after they merge. Pushes run it
 as a normal workflow for validation when they change the workflow or a file
 that its steps take versions, requirements, metadata, or code from: the
-`build-guest-artifacts` action, all `nvx-rs/**` files, the files that pin its Rust, cargo-nextest,
+`build-guest-artifacts` action, all `nvx/**` files, the files that pin its Rust, cargo-nextest,
 and shell linter versions, `requirements-dev.txt`, `SOURCE-MANIFEST.json`,
 `.gitmodules`, the OpenVMM submodule pin, and the NVX CLI and its modules.
 

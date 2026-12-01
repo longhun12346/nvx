@@ -8,10 +8,10 @@ are build products or caches and are not part of the tracked source tree. The
 
 | Path | Purpose |
 | --- | --- |
-| `.github/workflows` | CI, nightly failure report, module diagram, release verification, adversarial campaign, and Copilot environment workflows |
+| `.github/workflows` | CI, nightly failure report, test change flag, module diagram, release verification, adversarial campaign, and Copilot environment workflows |
 | `.github/actions` | Reusable local CI actions |
-| `.github/skills` | Copilot agent skills for common development workflows |
-| `.github/agents` | Copilot custom agents: the bounded adversarial strategist and the issue fixer |
+| `.github/skills` | Copilot agent skills for NVX's own workflows, among them the issue fixer |
+| `.github/agents` | Copilot custom agent: the bounded adversarial strategist |
 | `.github/specula` | Incremental formal verification adapter and runner setup |
 | `doc` | User and contributor documentation |
 | `docker` | Reproducible guest build environment |
@@ -19,13 +19,12 @@ are build products or caches and are not part of the tracked source tree. The
 | `guest` | Common and distribution-specific guest scripts |
 | `ubuntu` | Pinned Ubuntu supplemental binary-package lock |
 | `azurelinux` | Checksum-pinned Azure Linux supplemental RPM lock |
-| `nvx-rs` | Rust crate `nvx`: the NVX mechanics |
-| `tests/runtime-adapter` | Rust crate `runtime-adapter`: an independent adapter that CI builds against `nvx` through its public API |
+| `nvx` | The `nvx` package: the library of NVX's mechanisms, with NVX's own programs as its binaries |
 | `openvmm` | Public OpenVMM Git submodule from `microsoft/openvmm`, tracking its `feature/microvm/dev` branch |
 | `data` | Tracked performance history and generated benchmark data |
 | `scripts/nvx_tools` | Implementation of the `nvx.py` commands |
 | `scripts/nvx.py` | Canonical build, run, test, benchmark, and packaging CLI |
-| `scripts/setup` | Development host and GitHub Actions runner bootstrap scripts, and the manifest of the tool versions that they install |
+| `scripts/setup` | Development host and GitHub Actions runner bootstrap scripts, the manifest of the tool versions that they install, and the Python package that provisions NVX's CI runners on Azure |
 | `scripts/nvx_adversarial_executor.py` | Credential-free adversarial executor protocol entry point |
 | `.cache/linux` | Generated verified/patched Linux tree; ignored by Git |
 | `build/sources` | Generated Linux, Alpine, and Ubuntu release sources; ignored by Git |
@@ -35,10 +34,10 @@ are build products or caches and are not part of the tracked source tree. The
 ```text
 nvx/
 |-- .github/                     GitHub automation and Copilot customizations
-|   |-- ISSUE_TEMPLATE/          CPU profile request issue form
+|   |-- ISSUE_TEMPLATE/          Bug report, feature request, and CPU profile request issue forms
 |   |-- actions/                 Reusable local CI actions
 |   |-- agents/                  Copilot custom agents
-|   |-- skills/                  Copilot development workflow skills
+|   |-- skills/                  Copilot skills for NVX's own workflows
 |   |-- specula/                 Incremental formal verification integration
 |   |-- workflows/               GitHub Actions workflows
 |   |   |-- adversarial.yml      Trusted scheduled/manual adversarial campaigns
@@ -46,19 +45,24 @@ nvx/
 |   |   |-- ci.yml               Main build, test, benchmark, and release workflow
 |   |   |-- copilot-code-review.yml Copilot code review environment
 |   |   |-- copilot-setup-steps.yml Copilot cloud agent environment
-|   |   |-- module-diagrams.yml  Module diagrams of the nvx crate, drawn after merges
+|   |   |-- issue-link.yml       Check that every pull request references an issue
+|   |   |-- module-diagrams.yml  Module diagrams of the nvx crate, drawn every night
 |   |   |-- nightly-ci-report.yml Report of failed nightly CI runs
-|   |   |-- nvx-rs-mutants.yml   On-demand mutation testing of nvx-rs
+|   |   |-- nvx-coverage.yml     Coverage of nvx's own tests, for dev and pull requests
+|   |   |-- nvx-mutants.yml      On-demand mutation testing of nvx
+|   |   |-- nvx-scenario-coverage.yml Coverage of nvx by the KVM microVM scenarios, weekly
 |   |   |-- package-platform.yml Reusable platform release package job
 |   |   |-- run-nvx-microvm-tests.yml Reusable NVX microVM test job
 |   |   |-- run-platform.yml     Reusable platform benchmark job
-|   |   `-- specula-release.yml  Specula verification of published releases
+|   |   |-- scripts-coverage.yml Coverage of the Python tooling's unit tests as dev changes
+|   |   |-- specula-release.yml  Specula verification of published releases
+|   |   `-- test-changes.yml     Label and comment for pull requests that change existing tests
 |   |-- actionlint.yaml          Self-hosted runner labels for actionlint
-|   `-- copilot-instructions.md  Repository-wide Copilot instructions
+|   |-- copilot-instructions.md  Repository-wide Copilot instructions
+|   `-- pull_request_template.md Sections of a pull request's description
 |-- .vscode/settings.json        Shared VS Code settings
 |-- guest/                       Guest-owned scripts
-|   |-- common/                  Shared init, agent, snapshot, and probe scripts
-|   |-- alpine/                  Alpine-control container entry scripts
+|   |-- common/                  Shared init, snapshot, and probe scripts
 |   `-- ubuntu/                  Ubuntu interactive-shell startup policy
 |-- ubuntu/
 |   `-- packages.lock.json       Exact supplemental Ubuntu binary package closure
@@ -73,6 +77,7 @@ nvx/
 |-- docker/
 |   `-- Dockerfile               Reproducible guest build environment
 |-- doc/                         User and contributor documentation
+|   |-- acceptance-case-matrix.md The fate of each adapter, CI and docs test, and microVM scenario
 |   |-- adversarial-testing.md   Copilot-driven adversarial testing
 |   |-- benchmarks.md            Benchmark commands and measurement methodology
 |   |-- build.md                 Guest and OpenVMM build workflows
@@ -80,32 +85,41 @@ nvx/
 |   |-- contribute.md            Contribution guidelines
 |   |-- design/                  Architecture of the microVM and its guest runtime
 |   |-- distribution.md          Packaging and source delivery
+|   |-- guest-agent-guidelines.md Contract of a guest's init agent, with nvx-init as its example
 |   |-- guests/                  Guest userland chapters (Ubuntu and Azure Linux)
 |   |-- modules/                 Module diagrams of the nvx crate
 |   |-- openvmm-upstream-roadmap.md Plan for upstreaming the OpenVMM fork's microVM commits
 |   |-- project-structure.md     This guide
 |   |-- run.md                   Guest launch and host mapping
 |   |-- setup.md                 Initialization and development prerequisites
-|   `-- usage.md                 Complete nvx-rs and nvx.py command and option reference
+|   `-- usage.md                 Complete nvx and nvx.py command and option reference
 |-- kernel/                      Linux configuration and NVX patch set
 |   |-- patches/                 Ordered patches applied to Linux
 |   |-- COPYING-LINUX            Linux copyright and license notice
-|   |-- config-microvm           MicroVM kernel configuration
+|   |-- config-microvm           MicroVM kernel configuration, generated from the feature inventory
+|   |-- config-microvm.derived   Rule that sets each symbol of config-microvm beyond the inventory
 |   `-- config-microvm-debug     CI debug-kernel fragment (watchdogs on)
-|-- nvx-rs/                      Rust crate `nvx` for the NVX mechanics
+|-- nvx/                         The `nvx` package: NVX's library, with NVX's own programs as its binaries
 |   |-- src/
-|   |   |-- protocol/            Control-console codec, NVXS session, and the guest targets that live shares may not take, shared by the host and the guest
-|   |   |-- activation/          The activation record of a layered root, its canonical encoding, and what Ready reports about it, shared by the host, the guest, and every adapter's framing
-|   |   |-- contract.rs          Control-contract versions and release compatibility
+|   |   |-- lib.rs               The crate's root, its documentation, and its public modules
+|   |   |-- protocol/            The host's mapping table on the wire, boot tokens, and the guest targets that live shares may not take, shared by the host and the guest; private to the crate, the control console's NVXS session and NVXC
+|   |   |-- guest_restore/       The guest-restore record of a layered root, its canonical encoding, and what Ready reports about it, shared by the host, the guest, and every adapter's framing
 |   |   |-- net/                 CIDR parsing and subtraction, and hostname and guest-network forms
-|   |   |-- gpt/                 Strict reading of GPT disks whose first partition configures an adapter and whose other partitions hold a root's read-only layers, shared by the host and the guest
-|   |   |-- host/                Artifacts, launch, network and egress-policy lowering, sessions, VM instances, sandbox stores, the sandbox launch profile, and the `nvx-rs` CLI (feature `cli`)
-|   |   |-- testing/             Fake OpenVMM (feature `testing`)
-|   |   |-- guest/               Programs that run in Linux guests, the guest's NVXS connection, the libraries through which any guest init or agent opens the terminal on which it serves its session, starts a program, collects its children's statuses, settles its executions' cgroups, drives each execution, mounts host mappings beneath the descriptors of the roots that it names, assembles and tears down a layered root, and reads a GPT disk's partition table through its block device, and the typed calls through which it runs the time ABI's steps and the reseed (feature `guest`)
-|   |   `-- bin/                 nvx-rs CLI, nvx-fake-openvmm test double, and the guest binaries
-|   |-- tests/                   Fake-OpenVMM instance lifecycle, sandbox store, CLI scenario, NVXS session, guest-binary, and hypervisor managed-lifecycle tests, the store's record fixtures and sandbox configurations of every format, the cases of the export and root boot tokens, and the conformance vectors of the wire formats
-|   |-- build.rs                 Stages the bundled artifacts (feature `bundled`)
-|   `-- artifacts.json           Release package pinned for the bundled artifacts
+|   |   |-- gpt/                 Strict reading of GPT disks for NVX's guest programs, private to the crate
+|   |   |-- hex.rs               Bytes as lowercase hexadecimal text, and such text, in either case, as bytes, shared by the host, the guest, and the protocol; private to the crate
+|   |   |-- uuid.rs              UUIDs in their canonical text and in GPT's layout, shared by the host and the guest
+|   |   |-- error.rs             `nvx::Error` and its `ErrorKind`, and the crate's private `ErrorCode`
+|   |   |-- host/                Feature `host`: the runtime and its hypervisor, VMs, their configuration and control connections, snapshots, restores, process references, outcome reports, and the lowering of network postures and host export plans; private to the crate, the platform layer and what only NVX's CLI uses, such as the export planner, the sandbox launch profile, and the egress policy compiler; with feature `cli`, NVX's hidden `nvx` CLI
+|   |   |-- testing/             Feature `testing`: NVX's hidden fake OpenVMM
+|   |   |-- guest/               Feature `guest`, on Linux: the libraries on which a guest init builds, such as its control connection, terminal, host mappings, time ABI steps, reseed, snapshot capture, and guest restore; NVX's hidden guest programs; and NVX's guest space, private to the crate
+|   |   `-- bin/                 One file per binary, which calls its program's hidden `main`: nvx, nvx-fake-openvmm, and the ten guest binaries
+|   |-- examples/                The external-launch example, and the documented host and guest workflows, which only compile
+|   |-- tests/                   Integration tests of the CLI's scenarios, in cli/, the fake OpenVMM, the guest binaries, the layering of `nvx::host`, a VM's lifecycle on a hypervisor, the security checklist, and the copies of the OpenVMM submodule's data, with their fixtures and the conformance vectors of the wire formats
+|   |-- public-api/              The crate's public API on Linux and on Windows, which CI checks
+|   |-- Cargo.toml               Package manifest: features, binaries, examples, and the `guest` profile
+|   |-- Cargo.lock               The package's own lockfile
+|   |-- LICENSE                  The package's MIT license, which the crate ships
+|   `-- README.md                The crate's guide: its modules, the nvx CLI, its features, its guest binaries, and its tests
 |-- openvmm/                     OpenVMM Git submodule
 |-- scripts/                     Build, run, benchmark, and release tooling
 |   |-- nvx_tools/               Python implementation behind the NVX CLI
@@ -130,16 +144,21 @@ nvx/
 |   |   |-- development_release.py Resumable development release publication
 |   |   |-- doctor.py            Time ABI host qualification
 |   |   |-- elf.py               Static-executable check of ELF binaries
+|   |   |-- guest_artifact_reuse.py Reuse of a pull request's guest artifacts in its merge group and dev push
+|   |   |-- guest_binaries.py    Build, checks, and identity of the nvx package's guest binaries
 |   |   |-- guests.py            Typed guest descriptors
 |   |   |-- host_telemetry.py    Benchmark host provenance and Windows capture storage telemetry
 |   |   |-- host_time_probe.rs   Host TSC probe that doctor builds and runs
+|   |   |-- kconfig.py           Kconfig reader that attributes a configuration's symbols to their rules
+|   |   |-- kernel_config.py     Generation and checks of the kernel configuration against its inventory
+|   |   |-- kernel_features.py   Kernel feature inventory: every setting of the configuration, with its rationale
 |   |   |-- managed_exec_tests.py Managed workload environment, directory, and timeout tests
 |   |   |-- merge_queue.py       Cancellation of the CI runs of superseded merge groups
 |   |   |-- microvm_durations.py Scenario duration report of the microVM tests
 |   |   |-- microvm_test_scripts/ Guest workloads for the microVM tests
 |   |   |-- microvm_tests.py     NVX microVM correctness tests
 |   |   |-- nightly_ci.py        Nightly CI failure report
-|   |   |-- nvx_rs.py            Finds and builds nvx-rs, and runs it for the microVM tests
+|   |   |-- nvx_cli.py           Finds and builds nvx, records its provenance, and runs it for the microVM tests
 |   |   |-- openvmm_ci.py        Check that OpenVMM's own CI passed the pinned revision
 |   |   |-- openvmm_process.py   Foreground OpenVMM process control for tests
 |   |   |-- performance.py       CI performance collection, persistence, and gates
@@ -153,22 +172,46 @@ nvx/
 |   |   |-- time_abi.py          Time ABI harness checks and CPU profile guidance
 |   |   `-- ubuntu.py            Verified Ubuntu rootfs and EROFS preparation
 |   |-- setup/                   Host and Actions runner bootstrap scripts
+|   |   |-- azure/                Azure CI runner provisioning of existing scale sets
+|   |   |   |-- nvx_azure/        Standard-library Python package that scale-set instances run to become CI runners
+|   |   |   |-- linux/            Example Linux scale-set configuration
+|   |   |   |-- windows/          Example Windows configuration, Custom Script entry shim, and PowerShell adapters
+|   |   |   |-- build_package.py  Offline packager of a scale set's bootstrap payload and model patch
+|   |   |   |-- requirements.txt  The packager's Python requirement
+|   |   |   `-- README.md         Azure runner provisioning guide
+|   |   |-- README.md             Development host and Actions runner bootstrap guide
 |   |   |-- setup-linux.sh        Linux/KVM or Linux/MSHV development-host and Actions runner bootstrap
 |   |   |-- setup-windows-whp.ps1 Windows/WHP development-host and Actions runner bootstrap
 |   |   `-- tool-versions.conf    Shared tool release and checksum pins
+|   |-- benchmark_series.py      Benchmark series with CI's validation, for local and remote hosts
+|   |-- check_issue_link.py      Checks that a pull request references an issue
 |   |-- check_markdown_links.py  Markdown link, anchor, and doc/ path check run by CI
+|   |-- check_test_changes.py    Flags the changes of a pull request to existing tests
+|   |-- check_test_layout.py     Check that tests live apart from the code that they test
+|   |-- ci_triage.py             Classification of a CI run and its first failure
+|   |-- host_probe.py            Report of whether a host can run NVX
+|   |-- host_worktree.py         Temporary worktrees of an NVX checkout
+|   |-- issue_workspace.py       Existing work, topic branch, and cleanup of an issue's fix
+|   |-- local_gates.py           The CI gates that a change selects, read from CI, run locally
 |   |-- module_diagrams.py       Module diagram generator of the nvx crate
 |   |-- nvx-hosts.example.json   Template for the ignored .nvx-hosts.json
 |   |-- nvx.py                   Supported command-line entry point
 |   |-- nvx_adversarial_executor.py Restricted adversarial executor entry point
+|   |-- nvx_coverage.py          Coverage of the nvx crate's own tests, run by CI
+|   |-- nvx_hosts.py             Remote host inventory, and commands and scripts on its hosts
+|   |-- nvx_scenario_coverage.py Coverage of the nvx crate by the KVM microVM scenarios, run by CI
+|   |-- openvmm_git.py           Git and roadmap helpers of the OpenVMM tools
+|   |-- openvmm_pin.py           Checks, roadmap facts, and landing of an OpenVMM pin promotion
+|   |-- openvmm_release.py       State, checks, publication, and landing of an OpenVMM chain release
 |   |-- powershell_testing.py    PowerShell launches of the unit tests, under a shared default time limit
+|   |-- pr_threads.py            Pull-request review threads, with checked replies and resolution
+|   |-- public_api.py            Public-API snapshot check of the nvx crate run by CI
 |   |-- publish_development_release.py Development release publisher run by CI
 |   |-- publish_nvx_crate.py     nvx crate publisher run by CI's full runs of dev
+|   |-- rebase_check.py          Checks of a branch before and after a rebase
+|   |-- scripts_coverage.py      Coverage of the Python tooling's unit tests, run by CI
+|   |-- test-layout-allowlist.json The test hooks that production files may hold
 |   `-- test_*.py                Python tooling unit tests
-|-- tests/                       Tests that build on the repository's crates from outside them
-|   `-- runtime-adapter/         Rust crate `runtime-adapter`, an independent adapter of nvx
-|       |-- src/                 Its framing, its host program, and its guest agent
-|       `-- tests/               Its independent build, and its guest agent against a test broker
 |-- SECURITY.md                 Microsoft security vulnerability reporting policy
 |-- .dockerignore                Docker build-context exclusions
 |-- .gitattributes               Git path attributes
@@ -185,7 +228,10 @@ nvx/
 ```
 
 The ignored `.cache/` directory may also appear at the repository root. It
-contains downloaded and prepared upstream source trees, including Linux.
+contains the verified upstream archives and packages that the guest builds
+download, under `downloads/`, and the prepared upstream source trees, including
+Linux; `NVX_CACHE_DIR` moves the guest builds' cache elsewhere, as
+[Build](build.md) describes.
 
 ## Source directories
 
@@ -198,51 +244,52 @@ reusable workflows: `build-openvmm-binary.yml` builds OpenVMM for one target,
 `run-nvx-microvm-tests.yml` runs the NVX microVM tests on one backend, and
 `run-platform.yml` benchmarks one platform. The full runs of `ci.yml` on `dev`
 also publish the `nvx` crate to
-crates.io. The other workflows report failed nightly CI runs, draw the module
-diagrams of the `nvx` crate after merges, run adversarial campaigns, run the
-`nvx` crate's mutation tests, verify published releases with Specula, and
+crates.io. The other workflows report failed nightly CI runs, flag the pull
+requests that change existing tests or reference no issue, draw the module
+diagrams of the `nvx` crate every night, run adversarial campaigns, measure
+the coverage of the `nvx` crate's tests and of the Python tooling's unit tests
+as `dev` changes, measure every week which host code of the `nvx` crate the
+KVM microVM scenarios reach, run the `nvx` crate's mutation tests, verify
+published releases with Specula, and
 prepare the
 Copilot cloud agent and code review environments. See
 [Continuous integration](ci.md) for the jobs and gates.
 
 The `actions/` directory contains the reusable implementations for validation,
 artifact builds, benchmarks, packaging, releases, and performance history
-management. The `skills/` directory defines Copilot agent skills for common
-development workflows, and `copilot-instructions.md` holds the repository-wide
-Copilot instructions. The `agents/` directory defines Copilot custom agents:
-`nvx-adversary`, the bounded strategist of
-[adversarial testing](adversarial-testing.md), and `nvx-issue-fixer`, which
-takes an issue from its reproduction on the configured hosts to a pull request
-with green CI and resolved review threads. The `specula/` directory contains
+management. The `skills/` directory defines Copilot agent skills for NVX's own
+workflows, which run their deterministic steps through the tools in `scripts/`:
+preparing a host, running and benchmarking microVMs on it, triaging CI runs,
+promoting OpenVMM pins, and rebasing the OpenVMM chain. Among them,
+`nvx-fix-issue` takes an issue from its reproduction on the configured hosts to
+a pull request with green CI and resolved review threads, and runs only when a
+user invokes it. Generic workflows, such as commits, pull requests, reviews,
+and rebases, are left to the agents' own skills, which follow
+`copilot-instructions.md`, the repository-wide Copilot instructions, and
+`pull_request_template.md`. The `agents/` directory defines `nvx-adversary`, the
+Copilot custom agent that is the bounded strategist of
+[adversarial testing](adversarial-testing.md). The `specula/` directory contains
 the adapter, tests, and dedicated runner setup for incremental formal
 verification of the pinned OpenVMM release.
 
 ### `guest/`, `ubuntu/`, and `azurelinux/`
 
 `guest/common` contains scripts shared by the Alpine, Ubuntu, and Azure Linux
-initramfs builds, plus the Azure Linux variants of the container-entry
-scripts. The nine compiled `/sbin/nvx-*` programs live under `nvx-rs/src/guest`
-and `nvx-rs/src/bin`. `init` controls early boot and then starts an
-initramfs program named by `nvx_exec=`, the Alpine-only `nvx-init-agent`
-sandbox profile, `nvx-managed-agent` for a managed workload, a virtio restore
-probe for benchmark profiling, or the interactive shell. On an interactive
-boot, `init` prints a stable distribution boot marker for Alpine and Azure
-Linux, and `guest/ubuntu/nvx-bashrc` prints Ubuntu's. `guest/alpine` contains
-the container launch and entry scripts that only the Alpine initramfs installs;
-the entry script stages Alpine's musl loader and `setpriv` inside the
-workload's root.
+initramfs builds. The ten compiled `/sbin/nvx-*` programs live under
+`nvx/src/guest` and `nvx/src/bin`. `init` controls early boot and then
+starts an initramfs program named by `nvx_exec=`, `nvx-init` for a layered root,
+`nvx-managed-agent` for a managed workload, a one-shot
+workload named by `nvx_entrypoint=`, a virtio restore probe for benchmark
+profiling, or the interactive shell. On an interactive boot, `init` prints a
+stable distribution boot marker for Alpine and Azure Linux, and
+`guest/ubuntu/nvx-bashrc` prints Ubuntu's.
 
-The sandbox scripts resolve fixed virtio-blk roles through
-sysfs, assemble EROFS lower layers over the upper that the host declares, an
-ext4 scratch disk or a tmpfs, place the workload in its
-cgroup before release, construct its mount/PID/UTS namespaces, enter its
-filesystem root after dropping capabilities, and retain the agent as the outer
-PID 1. In a managed sandbox, the agent supervises `nvx-managed-agent`, which
-enters each execution itself through the library's `nvx::guest::entry`, and
-performs the ordered unmount teardown after a stop request. The remaining
-common helpers handle shutdown, virtio-fs mounting, snapshot preparation, and
-the guest side of the time ABI. The Rust guest binaries provide shutdown,
-managed control, restore repair, device access, ingress announcements, and
+The other common scripts mount the live host share (`nvx-hostmount`) and
+prepare the guest for a snapshot and repair its restores (`nvx-snapshot`); the
+microVM tests and benchmarks run the rest as probes (`nvx-identity-probe`,
+`nvx-sandbox-smoke`, and `nvx-virtio-restore-probe`). The Rust guest binaries
+provide a layered root's PID 1, managed control, the guest side of the time
+ABI, restore repair, shutdown, device access, ingress announcements, and
 diagnostic probes.
 
 `ubuntu/packages.lock.json` pins the complete
@@ -268,27 +315,37 @@ reproducible Linux environment.
 ### `kernel/`
 
 Inputs owned by NVX for producing the guest kernel. `config-microvm` defines the
-kernel build. `config-microvm-debug` is a fragment applied on top of it for the
+kernel build: `nvx.py kernel-config` generates it from the kernel feature
+inventory in `scripts/nvx_tools/kernel_features.py`, and records in
+`config-microvm.derived` the Kconfig rule that sets each of its other symbols.
+`config-microvm-debug` is a fragment applied on top of it for the
 CI debug kernel. Files in `patches/` are applied in name order to the pinned Linux
 source. `COPYING-LINUX` records the upstream Linux copyright and license
-notice. See the [build guide](build.md#building-the-packaged-linux-source) for
-kernel-specific details.
+notice. See the [build guide](build.md#kernel-configuration) for the
+configuration and [its packaged source](build.md#building-the-packaged-linux-source)
+for other kernel-specific details.
 
-### `nvx-rs/`
+### `nvx/`
 
-The Rust crate `nvx` holds the NVX mechanics: the
-authenticated control protocol of the guest agent, artifact discovery and
-bundled-release staging, OpenVMM's command line, the lowering of network and
-filesystem policies, the compiler of the egress policy files that `nvx-rs run`
-and `nvx-rs sandbox` accept, process and platform primitives for Linux and
-Windows hosts, the supervision of VM instances, the sandbox launch profile of
-`nvx-rs sandbox`, the `nvx-rs` command-line interface that runs NVX's
-microVMs and sandboxes, downloads releases, compiles egress policies, and looks
-up artifacts, and a fake OpenVMM for tests. Its
-`guest` feature builds the nine static executables that every guest image
-installs at `/sbin/nvx-*`. It is a standalone crate with its own `Cargo.lock`,
-and builds independently of the OpenVMM submodule. See its
-[README](../nvx-rs/README.md) and its [module diagrams](modules/README.md).
+`nvx/` holds the `nvx` package, the repository's one Cargo package. Its
+library, `nvx`, holds the mechanisms of NVX's microVMs: the NVXS session and
+the codecs that the host and the guest share, OpenVMM's command line, the
+lowering of network postures and host export plans into OpenVMM's options,
+verified references to OpenVMM's processes, the creation, spawn, reattachment,
+and stop of VMs, their snapshots and restores, and the guest's side of a
+snapshot. Its binaries are NVX's own programs: the `nvx` command-line
+interface (feature `cli`), which runs NVX's microVMs and sandboxes, downloads
+releases, compiles egress policies, and looks up artifacts; a fake OpenVMM for
+its tests (feature `testing`); and the ten static executables that every guest
+image installs at `/sbin/nvx-*` (feature `guest`). The code that only these
+programs use, such as the CLI's stores, export planner, and egress policy
+compiler, the platform layer, and the guest's space, is private to the crate,
+and each binary calls a `main` that `#[doc(hidden)]` hides, so the snapshots
+in `public-api/` record the library's public API alone. The package has its
+own `Cargo.lock`, and builds independently of the OpenVMM submodule;
+[The nvx package](build.md#the-nvx-package) lists its features, profiles,
+binaries, outputs, and license inputs. See its [README](../nvx/README.md)
+and its [module diagrams](modules/README.md).
 
 ### `openvmm/`
 
@@ -313,6 +370,9 @@ module has no dependencies on the workflow or configuration modules.
 Standalone benchmark shell programs and parameterized guest templates
 live in `nvx_tools/benchmark_scripts/`, and the guest workloads of the microVM
 tests live in `nvx_tools/microvm_test_scripts/`.
+`nvx_tools/guest_binaries.py` builds, checks, and identifies the guest binaries
+of the `nvx` package, and `nvx_tools/nvx_cli.py` builds `nvx` and records its
+provenance; see [The nvx package](build.md#the-nvx-package).
 Source-collection scripts assemble corresponding-source archives for Linux,
 Alpine, and Ubuntu. The adversarial controller, typed broker, credential-free
 executor, watchdog, and tracked deterministic catalogs also live in
@@ -330,35 +390,61 @@ the storage events of a failed Windows benchmark job, as
 beside `nvx.py` are the tooling's unit tests. They launch PowerShell through
 `powershell_testing.py`, which gives each launch a shared default time limit
 and reports what a launch that outlasts its limit printed, at once on stderr
-and in the test's failure.
+and in the test's failure. `check_test_layout.py` checks that every test of the
+repository lives in a test file, and that production files hold only the test
+hooks that `test-layout-allowlist.json` allows them, and
+`check_test_changes.py` flags the pull requests that change existing tests; see
+[Test layout](contribute.md#test-layout) and
+[Changes to existing tests](contribute.md#changes-to-existing-tests).
+`check_issue_link.py` flags the pull requests that reference no issue; see
+[Issue link](ci.md#issue-link).
+`public_api.py` checks the public API of `nvx` against its snapshots in
+`nvx/public-api/`, and rewrites them; see [Rust crates](ci.md#rust-crates).
 
 The `setup/` scripts bootstrap development hosts and GitHub Actions runners
 using the [tool manifest](../scripts/setup/tool-versions.conf);
 see [Automated environment bootstrap](setup.md#automated-environment-bootstrap).
+On Azure, `setup/azure/nvx_azure` is the standard-library Python package with
+which the instances of NVX's CI scale sets provision themselves as runners,
+through those scripts, and `setup/azure/build_package.py` packages it into a
+scale set's custom data; see
+[Azure CI runner provisioning](../scripts/setup/azure/README.md).
 `nvx-hosts.example.json` is the template for the
 [remote agent host](setup.md#remote-agent-hosts) inventory, and CI runs
 `publish_development_release.py` to publish development releases,
 `publish_nvx_crate.py` to publish the `nvx` crate to crates.io (see
-[crates.io releases](ci.md#cratesio-releases)), and `module_diagrams.py` to
+[crates.io releases](ci.md#cratesio-releases)), `nvx_coverage.py` to
+measure which code of the `nvx` crate its tests reach (see
+[nvx coverage](ci.md#nvx-coverage)), `nvx_scenario_coverage.py` to
+measure which host code of it the KVM microVM scenarios reach (see
+[nvx scenario coverage](ci.md#nvx-scenario-coverage)),
+`scripts_coverage.py` to measure which code of `scripts/` its unit tests reach
+(see [scripts coverage](ci.md#scripts-coverage)), and `module_diagrams.py` to
 draw the module diagrams that `doc/modules` publishes (see
 [Module diagrams](ci.md#module-diagrams)).
 
-### `tests/`
-
-Tests that build on the repository's crates from outside them.
-`runtime-adapter/` is an independent adapter of the NVX runtime: a standalone
-crate with its own `Cargo.lock` that depends on `nvx` with default features
-off and uses its public API only. Its protocol-only, host-only, and guest-only
-configurations build in CI, and its tests check that each one builds as an
-independent adapter's does. Its host program and its guest agent exchange the
-adapter's own framing over the control session between the host and the
-guest, and its tests check each of them against a test broker. Its host
-program also runs the guest agent in VMs of NVX's artifacts through NVX's
-supervisor, and reattaches to them from other processes. In VMs with a
-layered root, the guest agent's worker assembles the root through
-`nvx::guest::root`, outside PID 1, and the host program checks it with probes,
-in a table of scenarios. Its ignored tests check the VMs on each backend in CI.
-See its [README](../tests/runtime-adapter/README.md).
+The other standalone tools carry the deterministic steps of the Copilot skills,
+and serve contributors as well. `local_gates.py` lists the gates of
+[check-quality](../.github/actions/check-quality/action.yml),
+[validate-nvx](../.github/actions/validate-nvx/action.yml), and
+[check-nvx](../.github/actions/check-nvx/action.yml) that a change
+selects, with the commands that those actions define, and runs them.
+`pr_threads.py` lists a pull request's review threads, reviews, and
+conversation comments, and replies to and resolves threads, checking each
+reply and that the pull request's head holds a fix; `ci_triage.py` classifies a
+CI run and finds its first failure; and `rebase_check.py` checks a branch
+before and after a rebase. `issue_workspace.py` finds the work that may already
+cover an issue, and creates and cleans up the topic branch of its fix, in a
+worktree that `host_worktree.py` adds when the checkout holds changes.
+`nvx_hosts.py` resolves the profiles of the remote host inventory and runs
+commands and scripts on those hosts, where `host_probe.py` reports whether a
+host can run NVX and `host_worktree.py` adds temporary worktrees.
+`benchmark_series.py` runs a benchmark series into a fresh result directory
+with the validation of CI's benchmark jobs. `openvmm_pin.py` checks and lands
+an OpenVMM pin promotion and derives the
+[roadmap](openvmm-upstream-roadmap.md)'s positions from Git, and
+`openvmm_release.py` does the same for a release of the OpenVMM chain; both
+build on `openvmm_git.py`.
 
 ## Root files
 
@@ -381,15 +467,14 @@ See its [README](../tests/runtime-adapter/README.md).
 
 | Path | Contents |
 | --- | --- |
-| `.cache/` | Downloaded, verified, and patched upstream source trees |
-| `build/` | Kernels, initramfs and EROFS images, package manifests, and collected sources |
+| `.cache/` | Downloaded and verified upstream archives and packages, and patched upstream source trees |
+| `build/` | Kernels, initramfs and EROFS images, the sandbox scratch template, package manifests, the provenance of OpenVMM, the kernels, the Alpine initramfs, and `nvx`, and collected sources |
 | `data/baseline/` | Base-branch histories staged by the performance gate |
 | `data/results/` | Collected p50 results for the current commit |
 | `data/runs/` | Raw benchmark logs and per-platform artifacts |
 | `dist/` | Staged binary and source release archives |
 | `openvmm/target/` | Rust build output produced inside the OpenVMM submodule |
-| `nvx-rs/target/` | Rust build output of the `nvx` crate |
-| `tests/runtime-adapter/target/` | Rust build output of the runtime adapter |
+| `nvx/target/` | Cargo's build output of the `nvx` package, among it `release/nvx[.exe]` |
 | `.ruff_cache/` | Ruff's local lint cache |
 | `__pycache__/` | Python bytecode caches that may appear below Python source directories |
 

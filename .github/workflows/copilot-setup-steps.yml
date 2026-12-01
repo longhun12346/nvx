@@ -16,11 +16,11 @@ on:
     paths:
       - .github/workflows/copilot-setup-steps.yml
       - .github/actions/build-guest-artifacts/action.yml
-      - .github/actions/check-nvx-rs/action.yml
+      - .github/actions/check-nvx/action.yml
       - .github/actions/check-quality/action.yml
       - .gitmodules
       - SOURCE-MANIFEST.json
-      - nvx-rs/**
+      - nvx/**
       - openvmm
       - requirements-dev.txt
       - rust-toolchain.toml
@@ -104,9 +104,9 @@ jobs:
         run: |
           set -euo pipefail
           rust_toolchain=$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' rust-toolchain.toml)
-          # The minimum supported Rust version of the nvx crate, with which
-          # check-nvx-rs also checks the runtime adapter.
-          crate_msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' nvx-rs/Cargo.toml)
+          # The minimum supported Rust version of the nvx crate, which
+          # check-nvx checks.
+          crate_msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' nvx/Cargo.toml)
           nextest=$(sed -n 's/^cargo_nextest\.version=//p' scripts/setup/tool-versions.conf)
           {
             echo "rust-toolchain=${rust_toolchain}"
@@ -116,7 +116,7 @@ jobs:
           test -n "${rust_toolchain}" && test -n "${crate_msrv}" && test -n "${nextest}"
 
       # The toolchain that rust-toolchain.toml pins builds OpenVMM with its
-      # guest, UEFI, and musl targets and runs the nvx-rs checks, which also
+      # guest, UEFI, and musl targets and runs the nvx checks, which also
       # need a macOS target and the crate's MSRV. OpenVMM
       # keeps full debug info in release builds, so the session limits debug
       # info and disables incremental artifacts to save disk space and link time.
@@ -210,7 +210,7 @@ jobs:
       - name: Restore the OpenVMM binary built by CI
         id: openvmm-binary
         continue-on-error: true
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
         env:
           PATH: ${{ steps.openvmm-cache.outputs.path }}
         with:

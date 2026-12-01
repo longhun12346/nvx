@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
 ARG DEBIAN_IMAGE=debian:12-slim@sha256:3783cc01769c7b2b1b83a5c5ad96c815348e28ed7da68e2e3687004faa906251
-ARG RUST_BUILDER_IMAGE=rust:1.95.0-slim-bookworm@sha256:d7482085ff5b415f84dba5647ae71606650bdef00db7aeb69f4b3d170c3e4082
+ARG RUST_BUILDER_IMAGE=rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3
 ARG EROFS_UTILS_VERSION=1.5-1
 ARG AZURELINUX_VERSION=3.0
 ARG AZURELINUX_IMAGE=mcr.microsoft.com/azurelinux/base/core@sha256:c877612270d1ee2d6ab2bc1f64bfe38ab697ac50be325154ee5129fce89c17e4
@@ -13,7 +13,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /repo
 COPY rust-toolchain.toml /repo/
-COPY nvx-rs/ /repo/nvx-rs/
+COPY nvx/ /repo/nvx/
 COPY scripts/ /repo/scripts/
 RUN set -eux; \
     toolchain="$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' rust-toolchain.toml)"; \
@@ -58,10 +58,15 @@ RUN python3 scripts/nvx.py build-kernel
 FROM base AS kernel-debug
 RUN python3 scripts/nvx.py build-kernel --debug
 
+# The kernel configuration and its derived record, generated from the feature
+# inventory with the toolchain that builds the kernel (doc/build.md).
+FROM base AS kernel-config
+RUN python3 scripts/nvx.py kernel-config --native
+
 # Only the guest images install the Rust guest binaries and record their sources,
 # so the kernel and Linux source targets never build them.
 FROM base AS guest-base
-COPY nvx-rs/ /repo/nvx-rs/
+COPY nvx/ /repo/nvx/
 COPY rust-toolchain.toml /repo/
 COPY --from=guest-binaries /out/guest-binaries/ /repo/build/guest-binaries/
 ENV NVX_GUEST_BINARIES=/repo/build/guest-binaries
@@ -126,10 +131,7 @@ install -m 0755 /repo/guest/common/init /rootfs/init
 install -m 0755 /repo/guest/common/nvx-hostmount \
     /repo/guest/common/nvx-identity-probe \
     /repo/guest/common/nvx-snapshot \
-    /repo/guest/common/nvx-virtio-restore-probe \
-    /repo/guest/common/nvx-container-enter-azurelinux /rootfs/sbin/
-install -m 0755 /repo/guest/common/nvx-container-launch-azurelinux \
-    /rootfs/sbin/nvx-container-launch
+    /repo/guest/common/nvx-virtio-restore-probe /rootfs/sbin/
 python3 <<'PY'
 import shutil
 import sys
@@ -254,6 +256,10 @@ FROM scratch AS kernel-debug-artifacts
 COPY --from=kernel-debug /repo/build/vmlinux-debug /vmlinux-debug
 COPY --from=kernel-debug /repo/build/vmlinux-debug.config /vmlinux-debug.config
 COPY --from=kernel-debug /repo/build/vmlinux-debug.provenance.json /vmlinux-debug.provenance.json
+
+FROM scratch AS kernel-config-artifacts
+COPY --from=kernel-config /repo/kernel/config-microvm /config-microvm
+COPY --from=kernel-config /repo/kernel/config-microvm.derived /config-microvm.derived
 
 FROM scratch AS initramfs-artifacts
 COPY --from=initramfs /repo/build/initramfs.cpio.gz /initramfs.cpio.gz

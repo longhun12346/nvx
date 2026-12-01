@@ -30,6 +30,7 @@ from nvx_tools import (  # noqa: E402
     performance,
     performance_history,
 )
+from nvx_tools.build_constants import OpenVMMBuildConstants  # noqa: E402
 from nvx_tools.common import sha256_file  # noqa: E402
 from nvx_tools.nightly_ci import GitHubApiError  # noqa: E402
 
@@ -605,8 +606,10 @@ class PerformanceTests(unittest.TestCase):
             | performance.LIFECYCLE_METRICS
             | performance.DEVICE_IO_METRIC_NAMES
         )
-        # Above one vCPU, an ABI-2 series records only shell_snapshot_restore_512_mib.
-        per_series = one_vcpu + len(performance.MICROVM_PROCESSOR_COUNTS[2] - {1})
+        # Above one vCPU, a series of the microVM ABI that this checkout builds
+        # records only shell_snapshot_restore_512_mib.
+        abi = OpenVMMBuildConstants.MICROVM_PERFORMANCE_ABI_VERSION
+        per_series = one_vcpu + len(performance.MICROVM_PROCESSOR_COUNTS[abi] - {1})
         repository = Path(__file__).parents[1]
         series = re.findall(
             r"^[ \t]*benchmark-platform:[ \t]*(\S+)[ \t]*$",
@@ -639,7 +642,7 @@ class PerformanceTests(unittest.TestCase):
             f"summarizes {'/'.join(profile_memories)} MiB warm/cold restores",
             f"exactly the {shared} shared metrics",
             f"producing a {lifecycle}-metric one-vCPU result",
-            f"the final {one_vcpu}-metric ABI-2 one-vCPU result",
+            f"the final {one_vcpu}-metric ABI-{abi} one-vCPU result",
         ):
             self.assertIn(phrase, benchmarks)
         for phrase in (
@@ -2786,39 +2789,47 @@ class PerformanceTests(unittest.TestCase):
             self.assertEqual(result.microvm_abi_version, 1)
             self.assertEqual(result.processors, 1)
 
-    def test_collects_dimensioned_microvm_v2_results(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            logs = root / "logs"
-            logs.mkdir()
-            (logs / "cold-start.log").write_text(COLD_START_LOG, encoding="utf-8")
-            (logs / "virtfs.log").write_text(VIRTFS_LOG, encoding="utf-8")
-            (logs / performance.BENCHMARK_METADATA_FILENAME).write_text(
-                json.dumps(
-                    {
-                        "platform": "linux-kvm-baremetal",
-                        "backend": "kvm",
-                        "microvm_abi_version": 2,
-                        "processors": 4,
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            path = performance.collect_results(
-                "linux-kvm-baremetal", "commit", logs, root / "results"
-            )
-            self.assertEqual(path.name, "linux-kvm-baremetal-microvm-v2-4vcpu.csv")
-            results = performance.read_results(path)
-            self.assertTrue(results)
-            self.assertTrue(
-                all(
-                    result.platform == "linux-kvm-baremetal"
-                    and result.microvm_abi_version == 2
-                    and result.processors == 4
-                    for result in results
+    def test_collects_dimensioned_microvm_results(self):
+        # Version 2's series hold the history before microVM ABI 3, whose
+        # devices stopped offering access-platform, began new ones.
+        for version in (2, 3):
+            with (
+                self.subTest(version=version),
+                tempfile.TemporaryDirectory() as temporary,
+            ):
+                root = Path(temporary)
+                logs = root / "logs"
+                logs.mkdir()
+                (logs / "cold-start.log").write_text(COLD_START_LOG, encoding="utf-8")
+                (logs / "virtfs.log").write_text(VIRTFS_LOG, encoding="utf-8")
+                (logs / performance.BENCHMARK_METADATA_FILENAME).write_text(
+                    json.dumps(
+                        {
+                            "platform": "linux-kvm-baremetal",
+                            "backend": "kvm",
+                            "microvm_abi_version": version,
+                            "processors": 4,
+                        }
+                    ),
+                    encoding="utf-8",
                 )
-            )
+
+                path = performance.collect_results(
+                    "linux-kvm-baremetal", "commit", logs, root / "results"
+                )
+                self.assertEqual(
+                    path.name, f"linux-kvm-baremetal-microvm-v{version}-4vcpu.csv"
+                )
+                results = performance.read_results(path)
+                self.assertTrue(results)
+                self.assertTrue(
+                    all(
+                        result.platform == "linux-kvm-baremetal"
+                        and result.microvm_abi_version == version
+                        and result.processors == 4
+                        for result in results
+                    )
+                )
 
     def test_rejects_unreadable_benchmark_metadata(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2830,7 +2841,7 @@ class PerformanceTests(unittest.TestCase):
             ):
                 performance.read_workload_dimensions(logs, "linux-kvm-virtual-machine")
 
-    def test_rejects_microvm_v3_dimensions(self):
+    def test_rejects_microvm_v4_dimensions(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             logs = root / "logs"
@@ -2840,7 +2851,7 @@ class PerformanceTests(unittest.TestCase):
                     {
                         "platform": "linux-kvm-baremetal",
                         "backend": "kvm",
-                        "microvm_abi_version": 3,
+                        "microvm_abi_version": 4,
                         "processors": 1,
                     }
                 ),
@@ -4801,6 +4812,12 @@ CI_WORKFLOW = ".github/workflows/ci.yml"
 SERIES_FILE = f"{KVM_SERIES}-microvm-v2-1vcpu.csv"
 
 
+class _WindowsRenameDenial(PermissionError):
+    def __init__(self, winerror: int) -> None:
+        super().__init__("access denied")
+        self.winerror = winerror
+
+
 class _RunsApi:
     """Serves the CI runs of dev pushes, newest first and `page_size` to a
     page, at most `limit` for a search of their creation times, as GitHub
@@ -5023,6 +5040,123 @@ class RecordedPerformanceTests(unittest.TestCase):
 
     def commits(self, path: str = SERIES_FILE) -> list[str]:
         return [row.commit for row in performance.read_results(self.history / path)]
+
+    def test_transient_windows_rename_denials_retry_only_publication(self):
+        b = self.commit("b")
+        self.record(1, b)
+        denials = [_WindowsRenameDenial(5), _WindowsRenameDenial(32)]
+        original_rename = Path.rename
+        attempts = 0
+
+        def rename(source: Path, destination: Path) -> Path:
+            nonlocal attempts
+            attempts += 1
+            if attempts <= len(denials):
+                raise denials[attempts - 1]
+            return original_rename(source, destination)
+
+        with patch.object(Path, "rename", autospec=True, side_effect=rename):
+            outcome = self.persist()
+
+        self.assertFalse(outcome.failed)
+        self.assertEqual([run.sha for run in outcome.persisted], [b])
+        self.assertEqual(self.commits(), ["seed", b])
+        self.assertEqual(self.api.downloads, [1001])
+        self.assertGreaterEqual(attempts, 3)
+
+    def test_persistent_windows_rename_denial_stops_before_the_next_run(self):
+        b = self.commit("b")
+        c = self.commit("c")
+        self.record(1, b)
+        self.record(2, c)
+        error = _WindowsRenameDenial(5)
+
+        with patch.object(Path, "rename", autospec=True, side_effect=error) as rename:
+            outcome = self.persist()
+
+        self.assertTrue(outcome.failed)
+        self.assertIn("access denied", outcome.stopped or "")
+        self.assertEqual(outcome.persisted, [])
+        self.assertEqual(self.commits(), ["seed"])
+        self.assertEqual(self.api.downloads, [1001])
+        self.assertGreater(rename.call_count, 1)
+
+    def test_windows_rename_denial_does_not_extend_the_fetch_deadline(self):
+        b = self.commit("b")
+        self.record(1, b)
+        error = _WindowsRenameDenial(5)
+
+        with (
+            patch.object(Path, "rename", autospec=True, side_effect=error) as rename,
+            self.assertRaises(PermissionError) as refused,
+        ):
+            performance_history._fetch(
+                self.api,
+                REPOSITORY,
+                performance_history.RecordedRun(1, b, ""),
+                self.api.artifacts[1][0],
+                self.downloads,
+                time.monotonic(),
+            )
+
+        self.assertIs(refused.exception, error)
+        rename.assert_called_once()
+        self.assertEqual(self.commits(), ["seed"])
+
+    def test_windows_rename_retry_stops_when_sleep_overruns_the_deadline(self):
+        b = self.commit("b")
+        self.record(1, b)
+        error = _WindowsRenameDenial(5)
+        clock = 0.0
+
+        def oversleep(_: float) -> None:
+            nonlocal clock
+            clock = 2.0
+
+        with (
+            patch.object(Path, "rename", autospec=True, side_effect=error) as rename,
+            patch.object(
+                performance_history.time, "monotonic", side_effect=lambda: clock
+            ),
+            patch.object(
+                performance_history.time, "sleep", side_effect=oversleep
+            ) as sleep,
+            self.assertRaises(PermissionError) as refused,
+        ):
+            performance_history._fetch(
+                self.api,
+                REPOSITORY,
+                performance_history.RecordedRun(1, b, ""),
+                self.api.artifacts[1][0],
+                self.downloads,
+                10.0,
+            )
+
+        self.assertIs(refused.exception, error)
+        rename.assert_called_once()
+        sleep.assert_called_once()
+        self.assertEqual(self.api.downloads, [1001])
+        self.assertEqual(self.commits(), ["seed"])
+
+    def test_windows_rename_denial_does_not_replace_an_existing_destination(self):
+        b = self.commit("b")
+        self.record(1, b)
+        error = _WindowsRenameDenial(5)
+
+        def rename(source: Path, destination: Path) -> Path:
+            destination.mkdir()
+            (destination / "preserved").write_bytes(b"another download")
+            raise error
+
+        with patch.object(Path, "rename", autospec=True, side_effect=rename) as publish:
+            outcome = self.persist()
+
+        self.assertTrue(outcome.failed)
+        self.assertEqual(self.commits(), ["seed"])
+        publish.assert_called_once()
+        self.assertEqual(
+            (self.downloads / "1" / "preserved").read_bytes(), b"another download"
+        )
 
     def test_runs_newer_than_the_history_persist_oldest_first(self):
         a = self.commit("a")

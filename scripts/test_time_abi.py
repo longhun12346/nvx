@@ -235,6 +235,7 @@ class FieldParsingTests(unittest.TestCase):
         self.assertEqual(name(85, 4), "skylake-sp")
         self.assertEqual(name(106, 6), "icelake-sp")
         self.assertEqual(name(207, 2), "emeraldrapids")
+        self.assertEqual(name(173, 1), "graniterapids")
         # Alder Lake-S and Alder Lake-P and -H share one profile.
         self.assertEqual(name(151, 2), "alderlake")
         self.assertEqual(name(154, 3), "alderlake")
@@ -285,10 +286,11 @@ class FieldParsingTests(unittest.TestCase):
                 "intel.skylake-sp.v1",
                 "intel.icelake-sp.v1",
                 "intel.emeraldrapids.v1",
+                "intel.graniterapids.v1",
                 "intel.alderlake.v1",
                 "amd.milan.v1",
                 "amd.genoa.v2",
-                "amd.turin.v1",
+                "amd.turin.v2",
             ],
         )
         # A generation is the CPUs that it covers, whatever its profile's
@@ -299,7 +301,8 @@ class FieldParsingTests(unittest.TestCase):
         self.assertEqual(
             time_abi.describe_cpu_generations(),
             "skylake-sp 6/85 steppings 0-4, icelake-sp 6/106, emeraldrapids 6/207, "
-            "alderlake 6/151 and 6/154, milan 25/1, genoa 25/17, turin 26/2",
+            "graniterapids 6/173, alderlake 6/151 and 6/154, milan 25/1, genoa 25/17, "
+            "turin 26/2",
         )
 
     def test_the_catalog_copy_matches_openvmm_pinned_profiles(self):
@@ -392,28 +395,28 @@ class FieldParsingTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         directory = Path(temporary.name)
         icelake, alderlake = time_abi.CPU_GENERATIONS[1], time_abi.CPU_GENERATIONS[3]
-        granite_rapids = time_abi.CpuGeneration(
-            "graniterapids", "GenuineIntel", (time_abi.CpuModel(6, 173),)
+        sapphire_rapids = time_abi.CpuGeneration(
+            "sapphirerapids", "GenuineIntel", (time_abi.CpuModel(6, 143),)
         )
         checkout = write_openvmm_profiles(
-            directory / "openvmm", icelake, alderlake, granite_rapids
+            directory / "openvmm", icelake, alderlake, sapphire_rapids
         )
         # A second revision of a generation's profile adds no generation.
         write_openvmm_profiles(checkout, icelake, revision=2)
         generations = time_abi.openvmm_cpu_generations(checkout)
-        self.assertEqual(set(generations), {icelake, alderlake, granite_rapids})
+        self.assertEqual(set(generations), {icelake, alderlake, sapphire_rapids})
         self.assertEqual(len(generations), 3)
         # A CPU that only the checkout's profiles cover is benchmarked with
         # them, and not with NVX's copy of the catalog.
-        granite_rapids_host = time_abi.HostCpu("GenuineIntel", 6, 173, 1)
+        sapphire_rapids_host = time_abi.HostCpu("GenuineIntel", 6, 143, 8)
         self.assertIsNone(
             time_abi.benchmark_cpu_profile_refusal(
-                granite_rapids_host, "openvmm", "kvm", generations
+                sapphire_rapids_host, "openvmm", "kvm", generations
             )
         )
         self.assertIsNotNone(
             time_abi.benchmark_cpu_profile_refusal(
-                granite_rapids_host, "openvmm", "kvm"
+                sapphire_rapids_host, "openvmm", "kvm"
             )
         )
         # A checkout that pins no profile, and a malformed profile, are errors,
@@ -502,34 +505,35 @@ class FieldParsingTests(unittest.TestCase):
                 self.assertEqual(time_abi.is_host_profile_id(profile_id), host)
 
     def test_names_cpus_and_prefills_cpu_profile_requests(self):
-        granite_rapids = time_abi.HostCpu(
-            "GenuineIntel", 6, 173, 1, "Intel(R) Xeon(R) 6973P-C"
+        sapphire_rapids = time_abi.HostCpu(
+            "GenuineIntel", 6, 143, 8, "Intel(R) Xeon(R) Platinum 8480C"
         )
-        self.assertEqual(granite_rapids.signature(), "GenuineIntel 6/173/1")
+        self.assertEqual(sapphire_rapids.signature(), "GenuineIntel 6/143/8")
         self.assertEqual(
-            granite_rapids.describe(), "GenuineIntel 6/173/1 (Intel(R) Xeon(R) 6973P-C)"
+            sapphire_rapids.describe(),
+            "GenuineIntel 6/143/8 (Intel(R) Xeon(R) Platinum 8480C)",
         )
         # The link that OpenVMM's fallback warning gives the same CPU
         # (openvmm_core's time_abi tests).
         self.assertEqual(
-            time_abi.cpu_profile_request_url(granite_rapids),
+            time_abi.cpu_profile_request_url(sapphire_rapids),
             "https://github.com/microsoft/nvx/issues/new?template=cpu-profile.yml"
-            "&title=CPU%20profile%3A%20GenuineIntel%206%2F173%2F1%20%28Intel%28R%29"
-            "%20Xeon%28R%29%206973P-C%29&signature=GenuineIntel%206%2F173%2F1"
-            "&cpu=Intel%28R%29%20Xeon%28R%29%206973P-C",
+            "&title=CPU%20profile%3A%20GenuineIntel%206%2F143%2F8%20%28Intel%28R%29"
+            "%20Xeon%28R%29%20Platinum%208480C%29&signature=GenuineIntel%206%2F143%2F8"
+            "&cpu=Intel%28R%29%20Xeon%28R%29%20Platinum%208480C",
         )
         # A CPU without a brand string prefills only its signature.
-        brandless = time_abi.HostCpu("GenuineIntel", 6, 173, 1)
-        self.assertEqual(brandless.describe(), "GenuineIntel 6/173/1")
+        brandless = time_abi.HostCpu("GenuineIntel", 6, 143, 8)
+        self.assertEqual(brandless.describe(), "GenuineIntel 6/143/8")
         self.assertEqual(
             time_abi.cpu_profile_request_url(brandless),
             f"{time_abi.CPU_PROFILE_REQUEST_URL}&title=CPU%20profile%3A%20"
-            "GenuineIntel%206%2F173%2F1&signature=GenuineIntel%206%2F173%2F1",
+            "GenuineIntel%206%2F143%2F8&signature=GenuineIntel%206%2F143%2F8",
         )
         self.assertIn(
             "%26%3D%3F%23%25%2B",
             time_abi.cpu_profile_request_url(
-                time_abi.HostCpu("GenuineIntel", 6, 173, 1, "&=?#%+")
+                time_abi.HostCpu("GenuineIntel", 6, 143, 8, "&=?#%+")
             ),
         )
 
@@ -538,8 +542,9 @@ class FieldParsingTests(unittest.TestCase):
         warning = (
             "   0.012345s  WARN openvmm_core::worker::dispatch::time_abi: "
             "NVX-CPU-PROFILE-FALLBACK: no built-in CPU profile serves this host's "
-            "CPU, GenuineIntel 6/173/1 (Intel(R) Xeon(R) 6973P-C), so --cpu-profile "
-            f"auto fell back to intel.host.v1 (sha256:{digest}), a profile derived "
+            "CPU, GenuineIntel 6/143/8 (Intel(R) Xeon(R) Platinum 8480C), so "
+            f"--cpu-profile auto fell back to intel.host.v1 (sha256:{digest}), a "
+            "profile derived "
             "from this host's kvm backend for development.\n"
             "It is not pinned: a microcode, firmware, hypervisor, or OS update can "
             "change it.\n"
@@ -563,19 +568,19 @@ class FieldParsingTests(unittest.TestCase):
                     time_abi.parse_cpu_profile_fallback(output)
 
     def test_benchmark_refuses_cpus_that_no_built_in_profile_serves(self):
-        granite_rapids = time_abi.HostCpu(
-            "GenuineIntel", 6, 173, 1, "Intel(R) Xeon(R) 6973P-C"
+        sapphire_rapids = time_abi.HostCpu(
+            "GenuineIntel", 6, 143, 8, "Intel(R) Xeon(R) Platinum 8480C"
         )
         refusal = time_abi.benchmark_cpu_profile_refusal(
-            granite_rapids, "openvmm", "kvm"
+            sapphire_rapids, "openvmm", "kvm"
         )
         assert refusal is not None
         self.assertTrue(
             refusal.startswith(
                 "benchmark refuses this host: no built-in CPU profile serves its CPU, "
-                "GenuineIntel 6/173/1 (Intel(R) Xeon(R) 6973P-C), so --cpu-profile "
-                "auto would fall back to a CPU profile derived from this host, whose "
-                "every cold boot fingerprints the hypervisor first"
+                "GenuineIntel 6/143/8 (Intel(R) Xeon(R) Platinum 8480C), so "
+                "--cpu-profile auto would fall back to a CPU profile derived from this "
+                "host, whose every cold boot fingerprints the hypervisor first"
             ),
             refusal,
         )
@@ -584,7 +589,7 @@ class FieldParsingTests(unittest.TestCase):
             "\n  openvmm --hypervisor kvm --cpu-fingerprint fingerprint.json\n", refusal
         )
         self.assertTrue(
-            refusal.endswith(time_abi.cpu_profile_request_url(granite_rapids)), refusal
+            refusal.endswith(time_abi.cpu_profile_request_url(sapphire_rapids)), refusal
         )
         # Another vendor's CPU cannot boot at all, and gets no request form.
         hygon = time_abi.benchmark_cpu_profile_refusal(
@@ -628,26 +633,26 @@ class FieldParsingTests(unittest.TestCase):
         # The profiles that decide are those of the OpenVMM that benchmark
         # builds: one that adds a profile for a CPU serves it, and one that
         # lacks a profile refuses its CPU, listing its own profiles.
-        graniterapids = time_abi.CpuGeneration(
-            "graniterapids", "GenuineIntel", (time_abi.CpuModel(6, 173),)
+        sapphirerapids = time_abi.CpuGeneration(
+            "sapphirerapids", "GenuineIntel", (time_abi.CpuModel(6, 143),)
         )
         self.assertIsNone(
             time_abi.benchmark_cpu_profile_refusal(
-                granite_rapids,
+                sapphire_rapids,
                 "openvmm",
                 "kvm",
-                (*time_abi.CPU_GENERATIONS, graniterapids),
+                (*time_abi.CPU_GENERATIONS, sapphirerapids),
             )
         )
         icelake = time_abi.HostCpu("GenuineIntel", 6, 106, 6)
         refusal = time_abi.benchmark_cpu_profile_refusal(
-            icelake, "openvmm", "kvm", (graniterapids,)
+            icelake, "openvmm", "kvm", (sapphirerapids,)
         )
         assert refusal is not None
         self.assertIn(
             "no built-in CPU profile serves its CPU, GenuineIntel 6/106/6", refusal
         )
-        self.assertIn("The built-in profiles cover graniterapids 6/173.\n", refusal)
+        self.assertIn("The built-in profiles cover sapphirerapids 6/143.\n", refusal)
         # A CPU in more than one generation fails every cold boot, because
         # auto rejects it as a catalog defect without falling back, as OpenVMM
         # does; revisions of one generation's profile do not make it ambiguous.
@@ -1639,6 +1644,44 @@ class RunnerWiringTests(unittest.TestCase):
                     )
         self.assertEqual(len(quiet.writes), 1)
 
+    def test_capture_snapshot_gives_the_pre_capture_script_time_of_its_own(self):
+        # After the trigger, a guest that stays silent, as one whose pre-capture
+        # script outlasts the timeout does, times out only once the time that
+        # the script may take has passed too.
+        boot = benchmark.BOOT_MARKER + b": 3.22.1\n"
+        probed = benchmark.SMP_PROBE_COMPLETION_MARKER + b"\n"
+        for extra in (0.0, 0.5):
+            interaction = ScriptedInteraction([boot], 0, [[probed], [], []])
+            with (
+                self.subTest(extra=extra),
+                tempfile.TemporaryDirectory() as temporary,
+                patch.object(benchmark, "InteractiveProcess", return_value=interaction),
+                patch.object(benchmark, "terminate"),
+                patch.object(benchmark, "OUTPUT_DRAIN_TIMEOUT_SECONDS", 0.0),
+            ):
+                started = time.monotonic()
+                with self.assertRaisesRegex(
+                    RuntimeError, f"snapshot was not captured within {0.25 + extra:g}s"
+                ):
+                    benchmark.capture_snapshot(
+                        KVM_BOOT,
+                        Path(temporary) / "snapshot",
+                        timeout=0.25,
+                        processors=1,
+                        pre_capture_script="true\n",
+                        pre_capture_seconds=extra,
+                    )
+                # Subtracting clock readings can round an elapsed interval below its limit.
+                self.assertGreaterEqual(time.monotonic(), started + (0.25 + extra))
+                self.assertEqual(
+                    interaction.writes[1:],
+                    [
+                        benchmark.snapshot_request_script(
+                            1, teardown_mode="guest-exit"
+                        ).encode()
+                    ],
+                )
+
     def test_openvmm_process_queries_the_status_before_the_first_input(self):
         status = time_abi.status_script().encode()
         answered = [BOOT_LINE.encode(), STATUS_OK.encode()]
@@ -1762,20 +1805,20 @@ class RunnerWiringTests(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "restore marker"):
                         process.wait_for_time_abi("restore", 1)
 
-    def test_tcp_console_monitor_reports_violations(self):
+    def test_boot_console_monitor_reports_violations(self):
         connection, peer = socket.socketpair()
-        console = openvmm_process.TcpConsole(connection, TimeAbiMonitor(KVM_BOOT))
+        console = openvmm_process.BootConsole(connection, TimeAbiMonitor(KVM_BOOT))
         peer.sendall(VIOLATION)
         with self.assertRaisesRegex(TimeAbiFailure, "G_RCU_STALL"):
             console.wait_for(b"NEVER", 1.0)
         console.close()
         peer.close()
 
-    def test_tcp_console_finish_scans_the_tail(self):
+    def test_boot_console_finish_scans_the_tail(self):
         # A violation after the last awaited marker still fails the scenario,
         # including an unterminated final line.
         connection, peer = socket.socketpair()
-        console = openvmm_process.TcpConsole(connection, TimeAbiMonitor(KVM_BOOT))
+        console = openvmm_process.BootConsole(connection, TimeAbiMonitor(KVM_BOOT))
         peer.sendall(b"READY\n")
         console.wait_for(b"READY", 1.0)
         peer.sendall(VIOLATION.rstrip(b"\n"))
@@ -1788,16 +1831,16 @@ class RunnerWiringTests(unittest.TestCase):
 
         # Error paths keep the tail in the log without raising over the error.
         connection, peer = socket.socketpair()
-        console = openvmm_process.TcpConsole(connection, TimeAbiMonitor(KVM_BOOT))
+        console = openvmm_process.BootConsole(connection, TimeAbiMonitor(KVM_BOOT))
         peer.sendall(VIOLATION)
         peer.close()
         self.assertEqual(console.finish(check=False), VIOLATION)
 
-    def test_tcp_console_queries_a_cold_boot_before_the_first_input(self):
+    def test_boot_console_queries_a_cold_boot_before_the_first_input(self):
         connection, peer = socket.socketpair()
         peer.settimeout(1.0)
         monitor = TimeAbiMonitor(KVM_BOOT)
-        console = openvmm_process.TcpConsole(connection, monitor, time_abi_status=True)
+        console = openvmm_process.BootConsole(connection, monitor, time_abi_status=True)
         peer.sendall(b"NVX-GUEST-BOOT-OK: alpine\n")
         console.wait_for(b"NVX-GUEST-BOOT-OK", 1.0)
         peer.sendall((BOOT_LINE + RUNTIME_LINE + STATUS_OK).encode())
@@ -1815,7 +1858,7 @@ class RunnerWiringTests(unittest.TestCase):
 
         # A query without a passing boot line fails before the input is sent.
         connection, peer = socket.socketpair()
-        console = openvmm_process.TcpConsole(
+        console = openvmm_process.BootConsole(
             connection, TimeAbiMonitor(KVM_BOOT), time_abi_status=True
         )
         peer.sendall(b"NVX-GUEST-BOOT-OK: alpine\n")
@@ -1826,10 +1869,10 @@ class RunnerWiringTests(unittest.TestCase):
         console.close()
         peer.close()
 
-    def test_tcp_console_waits_for_a_status_query_to_exit(self):
+    def test_boot_console_waits_for_a_status_query_to_exit(self):
         connection, peer = socket.socketpair()
         monitor = TimeAbiMonitor(MSHV_RESTORE)
-        console = openvmm_process.TcpConsole(connection, monitor)
+        console = openvmm_process.BootConsole(connection, monitor)
         restore = RESTORE_LINE.replace("lapic_hz=1000000000", "lapic_hz=200000000")
         peer.sendall((restore + RUNTIME_LINE + STATUS_OK).encode())
         console.wait_for_time_abi_status(1.0)
@@ -1847,25 +1890,30 @@ class RunnerWiringTests(unittest.TestCase):
         unmonitored = socket.socket()
         self.addCleanup(unmonitored.close)
         with self.assertRaisesRegex(ValueError, "no time ABI monitor"):
-            openvmm_process.TcpConsole(unmonitored).wait_for_time_abi_status(1.0)
+            openvmm_process.BootConsole(unmonitored).wait_for_time_abi_status(1.0)
 
-    def test_tcp_console_status_query_consumed_with_restore_milestone(self):
+    def test_boot_console_status_query_consumed_with_restore_milestone(self):
         class ScriptedConnection:
-            """Returns each scripted chunk from one recv, so the reads do not depend on TCP segmenting."""
+            """Returns each scripted chunk from one recv, so the reads do not depend on how the stream splits them, then waits until it is shut down."""
 
             def __init__(self, *chunks: bytes) -> None:
                 self._chunks = list(chunks)
+                self._shut_down = threading.Event()
 
-            def settimeout(self, _timeout: float) -> None:
+            def recv(self, _size: int, /) -> bytes:
+                if self._chunks:
+                    return self._chunks.pop(0)
+                self._shut_down.wait()
+                return b""
+
+            def sendall(self, _data: bytes, /) -> None:
                 pass
 
-            def recv(self, _size: int) -> bytes:
-                if not self._chunks:
-                    raise TimeoutError("scripted console is quiet")
-                return self._chunks.pop(0)
+            def shutdown(self, _how: int, /) -> None:
+                self._shut_down.set()
 
             def close(self) -> None:
-                pass
+                self._shut_down.set()
 
         monitor = TimeAbiMonitor(MSHV_RESTORE)
         restore = RESTORE_LINE.replace("lapic_hz=1000000000", "lapic_hz=200000000")
@@ -1875,7 +1923,7 @@ class RunnerWiringTests(unittest.TestCase):
                 "NVX-SNAPSHOT-TIER-RELEASED\n" + restore + RUNTIME_LINE + STATUS_OK
             ).encode()
         )
-        console = openvmm_process.TcpConsole(cast(socket.socket, connection), monitor)
+        console = openvmm_process.BootConsole(connection, monitor)
         baseline = console.status_queries
         console.wait_for(b"NVX-SNAPSHOT-TIER-RELEASED", 1.0)
         self.assertEqual(monitor.status_queries, 1)
@@ -1888,7 +1936,7 @@ class RunnerWiringTests(unittest.TestCase):
             console.wait_for_time_abi_status(0.2)
         console.close()
 
-    def test_tcp_console_queries_only_cold_boots_that_ask(self):
+    def test_boot_console_queries_only_cold_boots_that_ask(self):
         for command, enabled in (
             (MSHV_RESTORE, True),
             (KVM_BOOT, False),
@@ -1897,7 +1945,7 @@ class RunnerWiringTests(unittest.TestCase):
                 connection, peer = socket.socketpair()
                 peer.settimeout(1.0)
                 monitor = TimeAbiMonitor(command)
-                console = openvmm_process.TcpConsole(
+                console = openvmm_process.BootConsole(
                     connection, monitor, time_abi_status=enabled
                 )
                 peer.sendall(b"NVX-GUEST-BOOT-OK: alpine\n")
@@ -2244,15 +2292,15 @@ class DoctorTests(unittest.TestCase):
         serves, but qualification does not: H2's fingerprint check never falls
         back, and H3 rejects the host profile that OpenVMM's preflight selects,
         so CI's microVM jobs still require a built-in profile."""
-        granite_rapids = dict(
-            CPU, model="173", stepping="1", brand="Intel(R) Xeon(R) 6973P-C"
+        sapphire_rapids = dict(
+            CPU, model="143", stepping="8", brand="Intel(R) Xeon(R) Platinum 8480C"
         )
         fingerprint = self.root / "fingerprint.json"
         unknown = (
             "NVX-CPU-PROFILE: status=fail backend=kvm generation=none profile=none "
             "surface_digest=sha256:1 host_invariant_tsc=yes "
             'code=E_PROFILE_HOST_UNKNOWN detail="no pinned CPU profile serves '
-            'the host CPU, GenuineIntel family 6 model 173 stepping 1"\n'
+            'the host CPU, GenuineIntel family 6 model 143 stepping 8"\n'
         )
         fallback = (
             "NVX-TIME-ABI-VERIFY: v=1 status=ok backend=kvm cpu_profile=intel.host.v1 "
@@ -2270,7 +2318,7 @@ class DoctorTests(unittest.TestCase):
             path.write_bytes(b"")
         context.fingerprint = fingerprint
         with (
-            patch.object(doctor, "host_cpu", return_value=granite_rapids),
+            patch.object(doctor, "host_cpu", return_value=sapphire_rapids),
             patch.object(doctor.subprocess, "run", side_effect=run),
             contextlib.redirect_stdout(io.StringIO()) as lines,
         ):
@@ -2287,7 +2335,7 @@ class DoctorTests(unittest.TestCase):
         )
         # Without OpenVMM, NVX's copy of the catalog fails the CPU too.
         context.fingerprint = None
-        with patch.object(doctor, "host_cpu", return_value=granite_rapids):
+        with patch.object(doctor, "host_cpu", return_value=sapphire_rapids):
             result = doctor.check_cpu(context)
         self.assertFalse(result.passed)
         self.assertTrue(result.detail.startswith("[E_PROFILE_HOST_UNKNOWN] "))
@@ -2498,12 +2546,12 @@ class DoctorTests(unittest.TestCase):
     def test_the_rate_limit_is_the_guests_frequency_budget(self):
         # #1008: H4's limit is what the guest's wall-clock discipline leaves
         # for the host's clock correction: Linux's frequency limit, to which
-        # nvx-rs clamps the correction, less a restore's rate deviation,
-        # which nvx-rs's restore packet decoder bounds by the time ABI's
+        # nvx clamps the correction, less a restore's rate deviation,
+        # which nvx's restore packet decoder bounds by the time ABI's
         # restore tolerance, the one that OpenVMM's rate policy applies.
         root = Path(__file__).resolve().parents[1]
         decoders = rust_integer_constants(
-            (root / "nvx-rs" / "src" / "guest" / "time" / "decoders.rs").read_text(
+            (root / "nvx" / "src" / "guest" / "time" / "decoders.rs").read_text(
                 encoding="utf-8"
             )
         )

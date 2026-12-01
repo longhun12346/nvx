@@ -5,14 +5,14 @@
     "version": "0.1.0"
   },
   "openvmm": {
-    "microvm_abi_version": 2,
-    "time_abi_version": 2,
-    "restore_packet_version": 5,
+    "microvm_abi_version": 1,
+    "time_abi_version": 1,
+    "restore_packet_version": 1,
     "control_session_protocol_version": 1,
     "control_contract_revision": "nvx-microvm-v2-control-v2"
   },
   "guest_rust": {
-    "toolchain": "1.95.0",
+    "toolchain": "1.97.1",
     "target": "x86_64-unknown-linux-musl"
   },
   "linux": {
@@ -27,7 +27,8 @@
       "kernel/patches/0001-microvm-xe9-earlycon.patch",
       "kernel/patches/0002-microvm-hvc-xe9.patch",
       "kernel/patches/0003-microvm-virtio-mmio-shared-status.patch",
-      "kernel/patches/0004-hvc-push-flip-buffer-under-lock.patch"
+      "kernel/patches/0004-hvc-push-flip-buffer-under-lock.patch",
+      "kernel/patches/0005-sched-charge-at-most-a-second-at-once.patch"
     ]
   },
   "alpine": {
@@ -38,8 +39,7 @@
     "minirootfs_sha256": "41f73e3cf5fa919b8aa5ca6b30dc48f0da2720776d7423e2a7748211456fe081",
     "guest_sources": [
       "guest/common",
-      "guest/alpine",
-      "nvx-rs",
+      "nvx",
       "rust-toolchain.toml"
     ],
     "package_manifests": [
@@ -57,12 +57,12 @@
     "archive_keyring_url": "https://archive.ubuntu.com/ubuntu/project/ubuntu-archive-keyring.gpg",
     "archive_keyring_sha256": "80a36b0a6de2f69f49d2df75ef473ccde121e9e190b9ea01d20a4f63778d5c31",
     "package_lock": "ubuntu/packages.lock.json",
-    "package_lock_sha256": "3ba9c2e408b2b7838781138f16fb9e3c7ec049a57d726f2bd8347ccf2df49377",
+    "package_lock_sha256": "4260c552f1a346d6694716cd0cddd7f94057396c6a04c17a1473312d883b00bd",
     "guest_sources": [
       "guest/common",
       "guest/ubuntu",
       "ubuntu/packages.lock.json",
-      "nvx-rs",
+      "nvx",
       "rust-toolchain.toml"
     ],
     "package_manifests": [
@@ -82,7 +82,7 @@
     "guest_sources": [
       "guest/common",
       "azurelinux/packages.lock.json",
-      "nvx-rs",
+      "nvx",
       "rust-toolchain.toml"
     ],
     "package_manifests": [

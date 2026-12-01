@@ -28,6 +28,14 @@ NODE_PROJECT = BuildConstants.REPO_ROOT / "ubuntu" / "workloads-node"
 NODE_MANIFEST = NODE_PROJECT / "package.json"
 NODE_LOCK = NODE_PROJECT / "package-lock.json"
 CHECK = Path(__file__).with_name("workload_check.py")
+# The repository root that the paths above were resolved against at import.
+REPOSITORY_ROOT = BuildConstants.REPO_ROOT
+
+
+def input_files() -> tuple[Path, ...]:
+    """The files whose contents decide what the workload installation puts in the
+    Ubuntu root, which the EROFS image's input digest covers."""
+    return (LOCK, REQUIREMENTS, NODE_MANIFEST, NODE_LOCK, CHECK, Path(__file__))
 
 
 def requirements() -> list[str]:

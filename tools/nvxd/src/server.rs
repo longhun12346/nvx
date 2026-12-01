@@ -562,6 +562,9 @@ impl Context {
             return Err(fail(protocol::REASON_PROTOCOL, "session and workspace are required"));
         }
         let _lifecycle = self.lifecycle.lock().unwrap();
+        if self.is_stopping() {
+            return Err(fail(protocol::REASON_BACKEND_UNAVAILABLE, "the sidecar is shutting down"));
+        }
         {
             let inner = self.inner.lock().unwrap();
             if inner.sessions.contains_key(name) {
@@ -1059,7 +1062,7 @@ impl Context {
     fn await_release(&self, id: &str) {
         let deadline = Instant::now() + RELEASE_WAIT;
         let mut inner = self.inner.lock().unwrap();
-        while !inner.registry.is_released(id) {
+        while !self.is_stopping() && inner.registry.session_of(id).is_some() && !inner.registry.is_released(id) {
             let now = Instant::now();
             if now >= deadline {
                 inner.registry.release(id);
@@ -1089,7 +1092,15 @@ impl Context {
             }
         }
         let (finished_tx, finished) = mpsc::channel::<ExitOutcome>();
-        self.inner.lock().unwrap().waiters.insert(id.to_owned(), finished_tx);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if self.is_stopping() || inner.registry.generation() != vm.generation
+                || inner.registry.session_of(id).is_none()
+            {
+                return;
+            }
+            inner.waiters.insert(id.to_owned(), finished_tx);
+        }
         vm.touch();
         let guest_session = self.inner.lock().unwrap().sessions.get(&session).and_then(|info| info.guest_session);
         let (arguments, environment) = guest_command(spec.argv, spec.env, guest_session.is_some());
@@ -1653,6 +1664,7 @@ impl Context {
             inner.specs.clear();
             inner.waiters.clear();
         }
+        self.wake.notify_all();
         self.retire_if_idle();
     }
 }

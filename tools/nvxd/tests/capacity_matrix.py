@@ -263,13 +263,14 @@ def main():
             ["git", "-C", str(args.repo), "status", "--short"], text=True).splitlines(),
         "host": json.loads(subprocess.check_output([
             "powershell", "-NoProfile", "-NonInteractive", "-Command",
+            "[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false);"
             "$os=Get-CimInstance Win32_OperatingSystem;"
             "$sys=Get-CimInstance Win32_ComputerSystem;"
             "@{machine=$env:COMPUTERNAME;os=$os.Caption;build=$os.BuildNumber;"
             "physicalBytes=$sys.TotalPhysicalMemory;logicalProcessors=$sys.NumberOfLogicalProcessors;"
             "freePhysicalKiB=$os.FreePhysicalMemory;hypervisor=$sys.HypervisorPresent}"
             " | ConvertTo-Json -Compress",
-        ], text=True, timeout=20)),
+        ], encoding="utf-8", timeout=20)),
         "tokenMode": "ordinary development runner; no restricted-token claim",
         "scope": "eight sessions, eight Python tasks holding 32 MiB each; isolated /tmp 8 MiB each; "
                  "shared per-session storage quota saturation through tmp/home/shm with a live peer; memory trim disabled",

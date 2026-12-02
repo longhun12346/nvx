@@ -53,8 +53,29 @@ permissions:
   contents: read
 
 jobs:
+  guest-tests:
+    name: Guest adapter / ubuntu
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust release
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "${channel}"
+          rustup toolchain install "${channel}" --profile minimal
+
+      - name: Test the product guest adapter and its documentation
+        run: cargo test --locked --manifest-path tools/nvxd-guest/Cargo.toml --features guest
+
   guest:
     name: Guest assets / ubuntu
+    needs: guest-tests
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
@@ -113,9 +134,6 @@ jobs:
           channel=$(sed -n 's/^channel = "\([^"]*\)".*/\1/p' rust-toolchain.toml)
           test -n "${channel}"
           rustup toolchain install "${channel}" --profile minimal --target x86_64-unknown-linux-musl
-
-      - name: Test the product guest adapter
-        run: cargo test --locked --manifest-path tools/nvxd-guest/Cargo.toml --features guest
 
       # The Alpine rootfs of the base initramfs is installed under `unshare`, which Ubuntu 24.04
       # runners refuse to unprivileged users unless the AppArmor user-namespace restriction is lifted.

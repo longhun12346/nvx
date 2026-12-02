@@ -17,7 +17,7 @@
 
 ## 迁移步骤
 
-### 当前工作树进度（2026-12-01）
+### 当前工作树进度（2026-12-02）
 
 - `tools/nvxd-guest` 的 host 适配已切换到新版 `nvx::host::vm::Connection`，并新增本地错误类型，将新版 `nvx::Error` 的只读错误信息转换为 adapter 自己的错误分类。
 - `runtime` 已使用新版 `host::runtime::Runtime`、`RuntimeIdentity` 和 `LaunchOptions`。运行时身份由 OpenVMM、内核和实际组装的 initramfs 的 SHA-256 （包括注入的产品 guest agent）以及 guest agent build 组成，`sha2` 已加入 guest adapter 的锁定依赖。
@@ -34,7 +34,7 @@
 - 在 `nvxd` 的启动适配层使用 `host::runtime::Runtime` 描述运行时资产与身份，用 `host::config::VmConfig` 描述 VM。源码和 Windows 公共 API 快照确认冷启动支持 `1/2/4/8` vCPU。现用 `host::supervisor`、`host::session` 和 `nvx::exec` 已退出上游公共 API，连接和执行逻辑需要分别适配。上游最新提交把 CLI 的处理器数量解析集中到 crate 内部的 `host::config::PROCESSOR_COUNTS`，该常量不属于公共 API。产品应在自己的配置层集中维护相同的档位，避免测试、发布策略和启动校验各自维护 `(1, 2, 4, 8)`。
 - `vm.rs` 已使用 `Runtime.cpu_profile` 与 `VmConfig.processors`，由上游统一生成 OpenVMM 参数。EROFS、RAM upper、根启动参数和静态 anchor export 已迁到 `RootConfig::Layered`、`UpperConfig::Ram`、`VmConfig::kernel_command_line` 与 `ExportPlan`。产品配置继续保留镜像身份、overlay 模式、工作负载限额和动态挂载控制通道。上游冷启动按路径打开镜像，产品在打开前负责路径解析和资产校验，产品私有的 virtio-fs 控制参数通过 `LaunchOptions::vmm_arguments` 注入，并由上游完整命令行检查覆盖。 [启动适配](../tools/nvxd/src/vm.rs) · [上游配置](https://github.com/microsoft/nvx/blob/a6ec7d47ab00c056ebbec573365d69f8c978685c/nvx/src/host/config/mod.rs) · [长度检查](https://github.com/microsoft/nvx/blob/a6ec7d47ab00c056ebbec573365d69f8c978685c/nvx/src/host/config/command_line.rs)
 - 每台 VM 的私有运行目录使用 `vm::create_private_dir` 和 `VmDir::open`，`vm::create` 生成控制凭据并准备输出，`vm::spawn` 启动后由 `Launched::connect` 建立认证连接，退出时由 `vm::stop` 确认 VMM 已结束。产品仍负责启动记录、生成号和遗留 VM 回收。 [上游 VM 准备](https://github.com/microsoft/nvx/blob/a6ec7d47ab00c056ebbec573365d69f8c978685c/nvx/src/host/vm.rs) · [目录契约](https://github.com/microsoft/nvx/blob/a6ec7d47ab00c056ebbec573365d69f8c978685c/nvx/src/host/vm_directory.rs)
-- `vm::create`、`vm::spawn` 和 `Launched::connect` 已组成冷启动闭环。产品把 `--microvm-virtiofs-control` 作为 `LaunchOptions::vmm_arguments` 传给上游渲染器，并继续用 live 控制通道处理动态导出。退出时调用 `vm::stop` 确认进程已结束。候选组合仍需在 Win10 WHP 上验证参数、控制通道和动态导出。
+- `vm::create`、`vm::spawn` 和 `Launched::connect` 已组成冷启动闭环。产品把 `--microvm-virtiofs-control` 作为 `LaunchOptions::vmm_arguments` 传给上游渲染器，并继续用 live 控制通道处理动态导出。退出时调用 `vm::stop` 确认进程已结束。最终候选已在 Windows 11 WHP 完整 P8 和 Win10 22H2 smoke 中验证参数、控制通道和动态导出。
 - 继续由 `nvxd` 校验资产、组装 initramfs、处理 guest Ready 并管理执行协议。`RuntimeIdentity` 只比较调用方提供的身份。上游 `probe_hypervisor` 在 Windows 上查询 `WHvGetCapability`，可用于前置检查。保留使用产品资产和所选 vCPU 数的 128 MiB 实际启动探针及缓存。在 `vm::stop` 返回 `StillRunning` 时保留进程及运行记录，确认退出后再回收。
 
 依据见 [上游库指南](https://github.com/microsoft/nvx/blob/a6ec7d47ab00c056ebbec573365d69f8c978685c/doc/library.md)、[Windows 公共 API 快照](https://github.com/microsoft/nvx/blob/a6ec7d47ab00c056ebbec573365d69f8c978685c/nvx/public-api/windows.txt)、[当前启动适配层](../tools/nvxd/src/vm.rs)及[产品探针](../tools/nvxd/src/server.rs)。
@@ -60,8 +60,8 @@
 
 ### 4. OpenVMM 管道与 guest 启动补丁
 
-- **Windows 命名管道补丁具备替换候选。** 上游锁定版已包含 OpenVMM `03e8ae741`（#4585）。`PipeEventControl` 用独立完成事件处理 `STATUS_PENDING`，读取最终 I/O 状态，并在 `STATUS_NOT_SUPPORTED` 时回退到 `FSCTL_PIPE_EVENT_SELECT_OLD`。事件枚举也通过该实现。当前 fork pin 尚未包含 `03e8ae741`。在含 `03e8ae741` 的候选版本上验证 fork `a3b03508a` 的空读唤醒用例，以及目标 Win10 的控制台认证、挂载管道的连续连接和重连，再移除 `a3b03508a` 的生产补丁。保留该回归用例及独立的 Win10 CPUID 回退和 doorbell 探测。 [上游管道实现](https://github.com/microsoft/openvmm/blob/78536a30a9252d24343fb8419017d20a6d5f8b6a/support/pal/src/windows/pipe.rs) · [上游提交](https://github.com/microsoft/openvmm/pull/4585)
-- **`/proc`、`/sys` 启动检查已进入上游。** 提交 `6c612758` 已包含在复核基线。上游 `mount_pseudo` 校验已有挂载的文件系统类型，失败时调用 `nvx-exit`，并处理 `/dev/port` 尚未就绪的情况。可单独移植此函数，分别验收正常启动和挂载失败时的错误及退出。采用新基础 initramfs 时还要适配入口。上游在 `nvx_sandbox=1` 时执行 `/sbin/nvx-init`，传入时间服务 PID 及可选的端口公告服务 PID。fork 的附加归档替换 `/sbin/nvx-init-agent`，由启动脚本选用 `/dev/hvc2` 和 `layered` 模式。应验证候选 `/init` 实际选中产品 agent，并以 sidecar 收到 Ready、第一条命令成功退出作为证据。另验当前 `/dev/kmsg` 补建。 [上游 init](https://github.com/microsoft/nvx/blob/a6ec7d47ab00c056ebbec573365d69f8c978685c/guest/common/init) · [fork init](../guest/common/init) · [产品 initramfs 注入](../tools/nvxd-guest/src/initramfs.rs)
+- **Windows 命名管道补丁已由锁定的 OpenVMM 覆盖。** 最终 pin `2e29010618d44bec82ebc0970c2d92ac3fcadafc` 的祖先包含 `03e8ae741`（#4585）。`PipeEventControl` 用独立完成事件处理 `STATUS_PENDING`，读取最终 I/O 状态，并在 `STATUS_NOT_SUPPORTED` 时回退到 `FSCTL_PIPE_EVENT_SELECT_OLD`；事件枚举也通过该实现。目标 Win10 22H2 已通过空读唤醒回归和包含控制台认证、连接及故障重建的 8/8 smoke 模式。fork `a3b03508a` 不再作为生产补丁，回归用例以及独立的 Win10 CPUID 回退和 doorbell 探测继续保留。 [上游管道实现](https://github.com/microsoft/openvmm/blob/78536a30a9252d24343fb8419017d20a6d5f8b6a/support/pal/src/windows/pipe.rs) · [上游提交](https://github.com/microsoft/openvmm/pull/4585)
+- **`/proc`、`/sys` 启动检查已进入上游并完成产品验收。** 提交 `6c612758` 已包含在复核基线。上游 `mount_pseudo` 校验已有挂载的文件系统类型，失败时调用 `nvx-exit`，并处理 `/dev/port` 尚未就绪的情况。产品基础 initramfs 已适配入口；候选 `/init` 实际选中产品 agent，sidecar 收到 Ready 并成功执行首条命令。正常启动以及把 `/proc`、`/sys` 替换成普通文件的失败路径均已通过，`/dev/kmsg` 补建也纳入最终资产。 [上游 init](https://github.com/microsoft/nvx/blob/a6ec7d47ab00c056ebbec573365d69f8c978685c/guest/common/init) · [fork init](../guest/common/init) · [产品 initramfs 注入](../tools/nvxd-guest/src/initramfs.rs)
 
 ### 5. 控制通道和静态文件导出
 
@@ -88,7 +88,7 @@
 
 随后在 WSL Linux 用固定源码重建内核、Alpine initramfs 和 Ubuntu EROFS。两个独立工作目录生成的 EROFS 均为 837963776 字节，SHA-256 均为 `7c36a4e40bb0c1f839e492ed02addfb624ad1c5d149aedc27d3c9750f32cc473`。固定版本的 CA 包下载地址返回 404，重建使用经原锁 SHA-256 验证的缓存。重建的整组资产在 WHP 上通过快照双模式恢复和 512/4096 MiB 产品工作负载测试。新内核通过跨会话 SysV IPC 探针，用 50% CPU 配额测得 0.51 核，无配额测得 1.00 核。
 
-发布门禁仍待验证。现有 engine C++ smoke 在启动前报告 `E_NVX_ASSET_HASH_MISMATCH`，其编译时 Authenticode 锁对应旧资产，尚未进入该程序的网络测试。当前 engine 锁仍指向 `dbe041c9bc242411c10d5ca47c2de99b68857031`。Win10 管道、受限令牌启动及正式发布 P8 需要匹配的候选 CI 产物、锁和 engine 验收程序。
+该段结果是最终 CI 资产生成前的中间状态。最终 engine 候选已更新到匹配 `64f4b783` 的资产锁，C++ manifest、launch-args、sidecar smoke、受限令牌启动、正式 P8 和 Win10 管道验收均已通过；最终结果见下方“最终候选与发布验收”。
 
 **2026-12-01 追加验收。** 宿主 Windows `10.0.26300.0`，NVX 基于 `a9d0147dcace67946479ca9ad0f6daed48b58e73` 的工作树，OpenVMM 为 `2e29010618d44bec82ebc0970c2d92ac3fcadafc`。以下 SHA-256 对应本机运行的文件，可用于比对后续 CI 的产物。
 
@@ -105,13 +105,45 @@
 - 网络在共享和隔离两种模式下分别验证私网允许及拒绝，共四种组合。网关返回 DNS 应答，guest 访问宿主 loopback 非 DNS 监听被拒绝。两种传输协议均通过冲突 PID 检查、占用释放和宿主 loopback 实际收发。另验证 guest 只绑定 loopback 的 TCP 服务保持私有、宿主私网接口没有发布 TCP 服务。私网连通性的对照使用宿主自己绑定的 RFC 1918 接口。[网络验收](../tools/nvxd/tests/network_policy.py)
 - `faults.py` 的故障矩阵通过。杀掉用例持有的 VMM 后，新会话进入新一代 VM，guest OOM 后仍能执行命令，输出背压解除后完整收到 8,388,608 字节。
 - guest CI 的推送触发输入已包含 `nvx/**` 和固定 Rust 工具链，归档包含基础 initramfs provenance。CI 从 Ubuntu 快照 `20261103T100329Z` 补齐固定版本的 CA 包。本机运行相同下载步骤并校验了原锁摘要。
-- NVX 运行时代码和测试已固定在本地候选 `ff12bd682c2763901cce4832ac1de47be7d05cf8`。engine 的独立候选 `e4c0f136bde3fe722d073815fb92734d76d250cf` 更新了 P8 输入记录。本机从候选树枚举出 740 个受版本控制的输入，报告校验器的 12 个负向用例通过。OpenVMM 的命名管道空读唤醒回归在 Windows build 26300 通过，目标 Win10 22H2 仍待验收。
+- NVX 运行时代码和测试曾固定在中间候选 `ff12bd682c2763901cce4832ac1de47be7d05cf8`。engine 的独立候选 `e4c0f136bde3fe722d073815fb92734d76d250cf` 更新了 P8 输入记录。本机从候选树枚举出 740 个受版本控制的输入，报告校验器的 12 个负向用例通过。最终运行时锁前进到 `64f4b7837ced1e3ef26f8ac19ba817175c69d74b`，Win10 22H2 验收也已完成。
 - 在 Windows WHP 上将基础归档中的 `/proc`、`/sys` 分别替换为普通文件。两个用例均从产品 `/init` 收到对应挂载错误，VMM 报告 `guest-exit`，退出码为 1。WSL 的 5 项挂载分支测试通过。[WHP 挂载失败验收](../tools/nvxd/tests/init_mounts.py)
-- 发布清单校验的 7 项测试通过。使用上一版 `dbe041c9` 的两组正式 CI 产物回放，成功验证并生成 15 个文件的摘要。新版候选的两组资产仍待 CI 构建。
-- 两个 fork 已推送 `codex/nvx-02-acceptance` 候选分支。远端 NVX 为 `448c83b0c2f807a9db435848f0dd8a64dd36a1c3`，OpenVMM 为 `2e29010618d44bec82ebc0970c2d92ac3fcadafc`。`Fork CI` 和 `Fork guest assets` 手动触发均收到 HTTP 422 `Actions has been disabled for this repository.`。仓库权限查询返回 `enabled: true`，两个工作流均为 `active`，按 NVX 提交查询有 0 次运行。GitHub 请求编号为 `F9B6:3337EC:10C4DA:33FCA3:6B0EDCDA`。恢复 Actions 调度后，在同一候选分支重新触发并记录两次 run ID。
+- 发布清单校验的 7 项测试通过。使用上一版 `dbe041c9` 的两组正式 CI 产物回放，成功验证并生成 15 个文件的摘要；最终候选随后使用匹配 `64f4b783` 的正式 CI 资产重新完成双模式组装和校验。
+- 两个 fork 已推送 `codex/nvx-02-acceptance` 候选分支。Actions 在仓库设置中启用后恢复调度；此前的 HTTP 422 是恢复前的历史现象，不是最终状态。最终精确 head 的 `Fork CI`、`Fork guest assets` 和 `Fork release` 均成功，run ID 分别为 `46803584625`、`46803589863` 和 `46805025369`。
 - 随后将 VMM 进程退出和容量矩阵修复推送到同一候选分支，NVX 修订为 `46b35e24c884996c494f135f6742480548e32a3a`。本地从该提交构建的 engine smoke、受限令牌启动和完整 P8 均通过。P8 报告记录 59 个必需用例、0 个缺失用例和 0 个运行期间变更的输入。修复内容是关闭 sidecar 时唤醒等待启动回复的执行线程，以及明确使用 UTF-8 读取 PowerShell 主机信息。
 - 受限启动报告确认 `sandboxhost.exe`、`nvxd.exe`、OpenVMM 和其 console 子进程都在受限令牌和同一 Job 中运行，第二个隔离会话成功执行。P8 使用的本地 Win10 兼容包 SHA-256 为 `20aef940f0b5823c5b3609f6005f854d12d171723de147e0fb2938f56e52ce00`，大小 651,033,462 字节。包已通过 SSH 复制到 `win10-22h2` 来宾的 `C:\NVX-Acceptance\46b35e24`。2026-12-02 在该来宾内执行 `verify-candidate.ps1`，命名管道空读唤醒回归通过，8/8 Win10 smoke 模式通过。结果目录为 `C:\NVX-Acceptance\46b35e24\run-83c765d830a449788123879979d69e9f\nvx-win10-verify-46b35e24\results\20261202-101408`。
-- 候选分支已创建 GitHub PR [#1](https://github.com/longhun12346/nvx/pull/1)。为避免只支持 `productization` push 的 guest 工作流漏掉候选评审，`fork-guest.yml` 现在同时声明 `productization` push 路径和 `productization` base 的 pull request 触发。PR 创建后仓库仍未产生 workflow run，Actions API 继续报告 0 次候选运行。2026-12-02 通过 `gh` 复查历史 `productization` 成功运行、仓库工作流状态和权限接口，并重新写入 `enabled=true`、`allowed_actions=all`，手动触发 `Fork CI` 和 `Fork guest assets` 仍返回 HTTP 422 `Actions has been disabled for this repository.`。仓库级配置与工作流均为 active，现象仍指向仓库或上级账户的 Actions 调度限制，需在 GitHub 设置界面解除后再触发候选构建。
+- 候选分支已创建 GitHub PR [#1](https://github.com/longhun12346/nvx/pull/1)。为避免只支持 `productization` push 的 guest 工作流漏掉候选评审，`fork-guest.yml` 现在同时声明 `productization` push 路径和 `productization` base 的 pull request 触发。Actions 恢复后，PR 的 Fork CI、guest assets、coverage、issue、test-change 和 mutation 检查均能正常调度；最终运行时候选 `64f4b783` 的发布工作流也已成功。
+
+### 最终候选与发布验收（2026-12-02）
+
+运行时代码锁定为 NVX `64f4b7837ced1e3ef26f8ac19ba817175c69d74b`，OpenVMM 锁定为 `2e29010618d44bec82ebc0970c2d92ac3fcadafc`。后续迁移文档提交只更新审计记录，不改变这两个运行时修订，也不要求重发资产。engine 候选 `a35fbeb8056ffbea5f9bc9bf34ed3a4a142944da` 已在本地把 `sandbox/tools/nvx-runtime/nvx_dependency.json` 锁到该组合；按迁移评审约定，engine 候选不推送。
+
+最终精确 head 工作流均成功：
+
+| 工作流 | Run ID | 结果 |
+| --- | --- | --- |
+| Fork CI | [`46803584625`](https://github.com/longhun12346/nvx/actions/runs/46803584625) | `success` |
+| Fork guest assets | [`46803589863`](https://github.com/longhun12346/nvx/actions/runs/46803589863) | `success` |
+| Fork release | [`46805025369`](https://github.com/longhun12346/nvx/actions/runs/46805025369) | `success` |
+
+正式 release 为 [`nvx-runtime-64f4b783`](https://github.com/longhun12346/nvx/releases/tag/nvx-runtime-64f4b783)，状态为公开、非 draft、非 prerelease，目标提交为完整的 `64f4b7837ced1e3ef26f8ac19ba817175c69d74b`。发布锁使用以下 SHA-256：
+
+| 资产 | SHA-256 |
+| --- | --- |
+| `nvxd.exe` | `f62ff368693f347a7854f3255f32c8cb540e8534a075a3e1699672521555e114` |
+| `openvmm.exe` | `95a9e40dc9ccdee3d60b68f4ab4af2a44c17532ac2f99296f7b50c65f1d057e6` |
+| `whp-legacy-cpuid-probe.exe` | `f978a6a8b02f8f02d97149b3f42db611130b0c1ed75ea8eccdd1d938c9950eb9` |
+| `vmlinux` | `1cf1385b311201248a0fc71206fbfeda8937ebbf949721aec6ea995715d5b866` |
+| `initramfs.cpio.gz` | `ce5c50ef94e339caa05a0d5971ad7a845f910337fe6e7589382543b26fcd7344` |
+| `nvxd-guest` | `8e8bc699485cf4a275ea7d2744bd4eed69678bab7a09a41ab478d8b60f6fb821` |
+| `ubuntu-distro.erofs` | `388d2126d66d6480ae103f0ee377c39bab204d85e33969b216487f944a7854e7` |
+| package manifest | `027997dd35c078b4c236a7f3baf15dad5f39a1ae0a53aae830570f847f11ad64` |
+| release metadata | `62fb8af626c4eb2c7a33108ef53bfdbbccf395ff764511bf28f5bfced6752182` |
+
+两种发布模式 `SessionIsolation` 和 `TrustedShared` 均完成独立组装与校验；4/4 installed SDK 路径、5 个资产预检负例、12 个报告校验负例和 64/64 发布篡改负例通过。engine 的 `nvx_launch_args_test`、`nvx_runtime_manifest_test`、C++ smoke 和受限令牌启动通过。受限启动确认 `sandboxhost.exe`、`nvxd.exe`、OpenVMM 及其 console 子进程位于受限令牌和同一 Job 中。
+
+最终 P8 报告记录 59 个必需用例、59 个通过、0 个缺失、0 个意外结果和 0 个运行期间变化的输入。它覆盖共享和隔离会话、并行和取消、故障重建、严格撤权、网络、512/4096 MiB 工作负载、`1/2/4/8` vCPU、快照捕获与恢复、`/proc` 和 `/sys` 挂载失败以及 EROFS 运行时。报告为 `build/ci-acceptance-64f4b783/p8-final/stage-P8.json`，SHA-256 为 `4753872f89809dea07a6e74dcc3dd0a3f146e86516c698683519bf6b138c5def`。
+
+Win10 验收包 `nvx-win10-verify-64f4b783.zip` 的 SHA-256 为 `34df705864f6acab1127e7f40a0c16fe9e1e0451a9845d93dfa45c0607bdf9a2`。在 Windows 10 22H2 build 19045 中，包摘要、命名管道空读唤醒回归和 8/8 smoke 模式全部通过。来宾结果位于 `C:\NVX-Acceptance\64f4b783\run-9118115b73394d78ac8e18dc4a5dd323\nvx-win10-verify-64f4b783\results\20261202-121332`，已回收到 `build/ci-acceptance-64f4b783/win10-results`。
 
 ## 本轮上游增量的迁移影响
 
@@ -125,9 +157,9 @@
 
 engine 当前通过 `nvxd` 的 stdio v1 协议工作，不直接链接 NVX Rust 公共 API。因此，单纯把 fork 内部的启动、网络、文件映射和 guest 实现迁到上游 API，且保持协议版本、请求字段、事件字段、sidecar 参数和“一个 sidecar 共享一台 VM”的语义时，不需要重写 `NvxExecBackend` 的执行流程。engine 仍需做依赖和发布侧的配合：
 
-- 更新 `sandbox/tools/nvx-runtime/nvx_dependency.json` 的 NVX/OpenVMM 修订、CI/release 资产哈希和 `protocolVersion`，重新生成 `nvx_source_lock.h`，并用新资产组运行发布校验。`nvx_runtime_manifest.cpp` 会校验清单版本、源码修订、策略字段和资产摘要。
-- 更新构建和验收脚本对源码布局的假设。当前 `build-nvxd.ps1`、`make-nvx-release.ps1`、`verify-nvx-vm.ps1`、`verify-nvx-release-p8.ps1`、Win10 打包脚本和锁定清单仍把旧 checkout、Cargo lock、CI 构件和 guest 输入作为固定来源。NVX 从 `nvx-rs/` 移到 `nvx/` 时，至少检查缓存键、输入哈希清单、源码变更触发路径和 `--manifest-path`。
-- 重新跑 C++ manifest、launch-args、sidecar smoke、受限启动和 P8。`NvxExecBackend` 的协议单测可以保留，但必须用新 sidecar 和新 guest 资产跑真实 VM，确认 `probe`、`session.open`、`exec`、`signal`、`session.close`、端口和故障回收语义没有变化。
+- `sandbox/tools/nvx-runtime/nvx_dependency.json` 已更新 NVX/OpenVMM 修订、CI/release 资产哈希和 `protocolVersion`；生成的源码锁和 `nvx_runtime_manifest.cpp` 校验覆盖清单版本、源码修订、策略字段和资产摘要。
+- 构建和验收入口已按 `nvx/` 布局及锁定的适配器源码树复核。`verify-nvx-vm.ps1` 从固定提交识别 `nvx` 或兼容旧锁的 `nvx-rs` 布局，并把 crate、adapter、Cargo lock、测试脚本和资产记入 P8 输入摘要；CI 触发路径和 Win10 打包使用当前 `nvx/` 资产路径。
+- C++ manifest、launch-args、sidecar smoke、受限启动和 P8 已使用新 sidecar 与 guest 资产在真实 VM 中重跑，确认 `probe`、`session.open`、`exec`、`signal`、`session.close`、端口和故障回收语义不变。
 
 只有下列产品决策会要求 engine 的功能代码同步修改：
 
@@ -141,7 +173,7 @@ engine 当前通过 `nvxd` 的 stdio v1 协议工作，不直接链接 NVX Rust 
 
 **切换依据为候选产品的验收报告。** 下列定向测试对应固定的上游源码。首次产品冷启动要使用同组 CI 资产中的 Alpine 基础 initramfs、产品 guest agent 和 Ubuntu EROFS。在新状态目录中禁用能力缓存（`--capability-cache none`），验证探针、会话 Ready 和首次执行。
 
-上一轮曾从 `a82a9623` 在 Windows 运行定向测试。VM 测试 64 通过、5 忽略，VM 配置 44 通过，网络 30 通过，EROFS 输入摘要与 Python 预编译 7 通过。补充复核通过文件导出 9 项、VM 退出报告 3 项、内核配置 26 项以及发布清单、归档和来源校验 8 项，`check-kernel-config` 也通过。Linux guest 控制通道和 Win10 管道的运行验证仍待完成。下列项目需要在迁移候选上补齐端到端证据。
+上一轮曾从 `a82a9623` 在 Windows 运行定向测试。VM 测试 64 通过、5 忽略，VM 配置 44 通过，网络 30 通过，EROFS 输入摘要与 Python 预编译 7 通过。补充复核通过文件导出 9 项、VM 退出报告 3 项、内核配置 26 项以及发布清单、归档和来源校验 8 项，`check-kernel-config` 也通过。下表定义的端到端证据已由最终候选 `64f4b783`、完整 P8、正式 release 和 Win10 22H2 验收补齐。
 
 | 阶段 | 验收条件 |
 | --- | --- |

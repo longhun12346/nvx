@@ -51,6 +51,67 @@ class ReleaseSourceCollectionTests(unittest.TestCase):
         linux_source.assert_called_once_with(config)
 
 
+class UbuntuSourceIndexScopeTests(unittest.TestCase):
+    @staticmethod
+    def record(name, digest="a" * 64):
+        return {
+            "source_name": name,
+            "source_version": "1.0",
+            "directory": f"pool/main/{name[0]}/{name}",
+            "index_url": "https://archive.ubuntu.com/example/Sources.xz",
+            "index_sha256": "b" * 64,
+            "index_release_url": "https://archive.ubuntu.com/example/InRelease",
+            "index_release_sha256": "c" * 64,
+            "files": [{"name": f"{name}_1.0.dsc", "size": 10, "sha256": digest,
+                       "url": f"https://archive.ubuntu.com/{name}_1.0.dsc"}],
+        }
+
+    def load(self, requirements, incoming, fallback=None):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(collect_ubuntu_sources, "download_verified"),
+            patch.object(UbuntuBuildConstants, "SOURCE_INDEXES",
+                         [("archive", "updates", "main"), ("archive", "security", "main")]),
+            patch.object(collect_ubuntu_sources, "_load_authenticated_source_index",
+                         side_effect=[(records, []) for records in incoming]) as indexes,
+            patch.object(collect_ubuntu_sources, "_launchpad_source_record",
+                         return_value=(fallback, [])) as launchpad,
+        ):
+            records, _ = collect_ubuntu_sources._load_source_records(
+                Path(directory), requirements)
+        self.assertEqual(indexes.call_count, 2)
+        return records, launchpad
+
+    def test_conflicts_in_unshipped_packages_do_not_block_guest_sources(self):
+        wanted = self.record("wanted")
+        records, fallback = self.load(
+            [{"source_name": "wanted", "source_version": "1.0"}],
+            [{("wanted", "1.0"): wanted, ("unused", "1.0"): self.record("unused")},
+             {("wanted", "1.0"): wanted, ("unused", "1.0"): self.record("unused", "d" * 64)}])
+        self.assertEqual(records, {("wanted", "1.0"): wanted})
+        fallback.assert_not_called()
+
+    def test_conflicting_required_checksums_still_fail(self):
+        with self.assertRaisesRegex(common.ScriptError, "disagree about wanted"):
+            self.load(
+                [{"source_name": "wanted", "source_version": "1.0"}],
+                [{("wanted", "1.0"): self.record("wanted")},
+                 {("wanted", "1.0"): self.record("wanted", "d" * 64)}])
+
+    def test_unfiltered_index_loading_keeps_conflict_checks(self):
+        with self.assertRaisesRegex(common.ScriptError, "disagree about unused"):
+            self.load([], [{("unused", "1.0"): self.record("unused")},
+                           {("unused", "1.0"): self.record("unused", "d" * 64)}])
+
+    def test_missing_required_version_uses_exact_publication_fallback(self):
+        wanted = self.record("wanted")
+        records, fallback = self.load(
+            [{"source_name": "wanted", "source_version": "1.0"}],
+            [{("unused", "1.0"): self.record("unused")}, {}], wanted)
+        self.assertEqual(records, {("wanted", "1.0"): wanted})
+        self.assertEqual(fallback.call_args.args[-2:], ("wanted", "1.0"))
+
+
 class UbuntuSourceValidationTests(unittest.TestCase):
     def test_ubuntu_source_requirements_deduplicate_binary_manifests(self):
         with tempfile.TemporaryDirectory() as temporary:

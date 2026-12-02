@@ -22,6 +22,14 @@ on:
         description: Full commit hash (40 hex) of the commit whose CI outputs to publish
         required: true
         type: string
+      binaries_run:
+        description: Exact-source Fork CI run ID (optional; overrides automatic discovery)
+        required: false
+        type: string
+      guest_run:
+        description: Exact-source Fork guest assets run ID (optional; overrides automatic discovery)
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -37,6 +45,8 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
       SHA: ${{ inputs.sha }}
+      REQUESTED_BINARIES_RUN: ${{ inputs.binaries_run }}
+      REQUESTED_GUEST_RUN: ${{ inputs.guest_run }}
     steps:
       - name: Checkout publication tools
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -55,6 +65,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m unittest discover -s scripts -p test_release_metadata.py
+          python -m unittest discover -s scripts -p test_release_ci_runs.py
           [[ "${SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "sha must be a full lowercase commit hash"; exit 1; }
           echo "TAG=nvx-runtime-${SHA:0:8}" >> "${GITHUB_ENV}"
 
@@ -65,12 +76,11 @@ jobs:
           # the tag (HTTP 403 "Resource not accessible by integration"), but it can attach files to a draft.
           draft=$(gh release view "${TAG}" --json isDraft,assets --jq 'select(.isDraft and (.assets | length == 0)) | "yes"' 2>/dev/null || true)
           test "${draft}" = "yes" || { echo "release ${TAG} must exist as an empty draft; a published release is never changed"; exit 1; }
-          binaries=$(gh run list --workflow fork-ci.yml --commit "${SHA}" --status success --json databaseId --jq '.[0].databaseId // empty')
-          guest=$(gh run list --workflow fork-guest.yml --commit "${SHA}" --status success --json databaseId --jq '.[0].databaseId // empty')
-          test -n "${binaries}" || { echo "no successful Fork CI run for ${SHA}"; exit 1; }
-          test -n "${guest}" || { echo "no successful Fork guest assets run for ${SHA}"; exit 1; }
-          echo "BINARIES_RUN=${binaries}" >> "${GITHUB_ENV}"
-          echo "GUEST_RUN=${guest}" >> "${GITHUB_ENV}"
+          # run.headSha on a pull_request is its head, while checkout builds the
+          # synthetic merge commit. Explicit IDs also avoid stale list results.
+          python scripts/release_ci_runs.py --repo "${GH_REPO}" --revision "${SHA}" \
+            --binary-run "${REQUESTED_BINARIES_RUN}" --guest-run "${REQUESTED_GUEST_RUN}" \
+            >> "${GITHUB_ENV}"
 
       - name: Download artifacts for inventory and revision verification
         run: |

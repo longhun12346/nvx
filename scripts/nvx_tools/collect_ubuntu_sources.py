@@ -356,6 +356,10 @@ def _load_source_records(
         UbuntuBuildConstants.ARCHIVE_KEYRING_SHA256,
     )
     records: dict[tuple[str, str], SourceRecord] = {}
+    required_keys = {
+        (requirement["source_name"], requirement["source_version"])
+        for requirement in requirements
+    }
     indexes: list[SourceMetadata] = [
         {
             "role": "ubuntu-archive-keyring",
@@ -374,7 +378,16 @@ def _load_source_records(
             suite,
             component,
         )
-        _merge_source_records(records, loaded)
+        # Different pockets may disagree about unrelated packages (for example
+        # signed kernel repacks). Authenticate each complete index, but only
+        # merge packages this guest actually ships. Conflicting required source
+        # checksums remain fatal.
+        selected = (
+            {key: value for key, value in loaded.items() if key in required_keys}
+            if required_keys
+            else loaded
+        )
+        _merge_source_records(records, selected)
         indexes.extend(metadata)
     for requirement in requirements:
         key = (

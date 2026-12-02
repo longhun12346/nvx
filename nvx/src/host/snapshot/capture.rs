@@ -14,8 +14,7 @@ use super::{
 use crate::hex::hex;
 use crate::host::platform::{self, open_regular, read_at_most, sync_dir, write_private};
 use crate::host::process::Exited;
-use crate::host::vm_directory::{OUTCOME, VmDir};
-use crate::host::vm::create_private_dir;
+use crate::host::vm_directory::{OUTCOME, VmDir, create_private_dir};
 use crate::{Error, ErrorKind, Result};
 
 /// Longest outcome report of a capture's VM that the capture reads, in bytes.

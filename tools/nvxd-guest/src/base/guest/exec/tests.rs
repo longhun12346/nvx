@@ -272,11 +272,18 @@ fn concurrent_executions_progress_independently() {
 #[test]
 fn a_stalled_sink_stalls_only_its_own_execution_and_loses_nothing() {
     const LENGTH: usize = 256 * 1024;
-    let mut stalled = start(
-        shell(&format!("head -c {LENGTH} /dev/zero")),
-        false,
-        Options::new(),
-    );
+    // A runner's default pipe can be larger than LENGTH. Own its capacity so that withheld
+    // stdout credit really blocks the writer, and announce launch before testing the stall.
+    let (pipes, ends) = Pipes::new(false).unwrap();
+    let capacity = fcntl(&ends.stdout, FcntlArg::F_SETPIPE_SZ(MAX_EVENT_BYTES as i32)).unwrap();
+    assert!((capacity as usize) < LENGTH);
+    let command = shell(&format!("printf ready >&2; exec head -c {LENGTH} /dev/zero"))
+        .stdout(ends.stdout)
+        .stderr(ends.stderr)
+        .new_process_group();
+    let mut stalled = Execution::new(
+        command.spawn().unwrap(), pipes, Options::new().process_group(),
+    ).unwrap();
     let mut other = start(shell("printf done"), false, Options::new());
     stalled.grant(Stream::Stderr, MAX_EVENT_BYTES);
     other.grant(Stream::Stdout, MAX_EVENT_BYTES);
@@ -293,12 +300,14 @@ fn a_stalled_sink_stalls_only_its_own_execution_and_loses_nothing() {
         }
     }
     assert_eq!(other_record.output[0], b"done");
-    // The stalled program fills its pipe and blocks, and its execution waits for the caller.
-    std::thread::sleep(Duration::from_millis(200));
-    while stalled_record.launch.is_none() {
-        assert!(stalled_record.pump(&mut stalled, false));
+    // Synchronize with launch and drain any late control/stderr events; a fixed sleep does not
+    // establish quiescence on a busy CI runner.
+    stalled_record.drive_until(&mut stalled, false, |record, _| {
+        record.launch.is_some() && record.output[1] == b"ready"
+    });
+    while stalled_record.pump(&mut stalled, false) {
+        assert!(started.elapsed() < PATIENCE);
     }
-    assert!(!stalled_record.pump(&mut stalled, false));
     assert!(stalled.status().is_none());
     assert!(stalled_record.output[0].is_empty());
     assert!(

@@ -81,9 +81,9 @@ jobs:
       - name: Check workload profiles and dependency closure
         run: python3 scripts/test_workloads.py
 
-      # The live Ubuntu pool retired this version. Prime the builder's normal verified cache
-      # from the archive at the date of the product lock, preserving the image's input identity.
-      - name: Recover the locked CA package from the Ubuntu snapshot
+      # Superseded package versions disappear from the live Ubuntu pool.
+      # Populate the builder's verified cache from the snapshot used for this lock.
+      - name: Fetch the locked Ubuntu packages from the snapshot
         working-directory: scripts
         run: |
           python3 - <<'PY'
@@ -91,11 +91,10 @@ jobs:
           from nvx_tools.common import cache_root, download_verified
           from nvx_tools.ubuntu import load_package_lock
 
-          package = next(p for p in load_package_lock() if p["name"] == "ca-certificates")
-          if package["version"] == "20260816ubuntu0.26.04.1":
+          cache = cache_root() / BuildConstants.DOWNLOAD_DIRECTORY_NAME / Ubuntu.PACKAGE_CACHE_DIRECTORY_NAME
+          for package in load_package_lock():
               pool = package["url"].split("/pool/", 1)[1]
               url = f"{Ubuntu.SNAPSHOT_ARCHIVE_URL}/20261103T100329Z/pool/{pool}"
-              cache = cache_root() / BuildConstants.DOWNLOAD_DIRECTORY_NAME / Ubuntu.PACKAGE_CACHE_DIRECTORY_NAME
               download_verified(url, cache / pool.rsplit("/", 1)[1], package["sha256"])
           PY
 

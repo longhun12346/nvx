@@ -118,12 +118,12 @@
 //! use std::path::Path;
 //! use std::time::Duration;
 //!
-//! use nvx::gpt::Expected;
-//! use nvx::guest::cgroup::Layout;
-//! use nvx::guest::mappings::{Access, Mapping};
-//! use nvx::guest::root::{self, Assembly, Device, Image, OverlayMode, Resources, Upper};
-//! use nvx::protocol::export::HostExport;
-//! use nvx::protocol::root::DISTRO_MMIO_BASE;
+//! use runtime_adapter::base::gpt::Expected;
+//! use runtime_adapter::base::guest::cgroup::Layout;
+//! use runtime_adapter::base::guest::mappings::{Access, Mapping};
+//! use runtime_adapter::base::guest::root::{self, Assembly, Device, Image, OverlayMode, Resources, Upper};
+//! use runtime_adapter::base::protocol::export::HostExport;
+//! use runtime_adapter::base::protocol::root::DISTRO_MMIO_BASE;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let layout = Layout::new("/sys/fs/cgroup/agent", "/sys/fs/cgroup/container")?;

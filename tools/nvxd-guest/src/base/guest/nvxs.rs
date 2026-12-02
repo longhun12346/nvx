@@ -22,9 +22,9 @@
 //! ```no_run
 //! use std::fs::File;
 //!
-//! use nvx::guest::nvxs::{GuestConnection, GuestConnectionError};
-//! use nvx::protocol::OUTER_RECEIVE_WINDOW;
-//! use nvx::protocol::nvxs::GuestEvent;
+//! use runtime_adapter::base::guest::nvxs::{GuestConnection, GuestConnectionError};
+//! use runtime_adapter::base::protocol::OUTER_RECEIVE_WINDOW;
+//! use runtime_adapter::base::protocol::nvxs::GuestEvent;
 //!
 //! /// Serves the session on `console`, a control console that the caller opened for reading and
 //! /// writing, in raw mode.

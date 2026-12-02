@@ -47,12 +47,15 @@ def main():
         second = call("session.open", session="b", workspace=str(workspace), memoryMiB=1024)
         if first["runtimeId"] != second["runtimeId"]:
             raise RuntimeError("independently authorizing the same workspace replaced the VM")
+        before_mounts = call("diagnostics")["stats"]["sharesAdded"]
         execute("a", "reader", "test \"$(cat /workspace/mounts/data/marker)\" = shared; "
                 "! touch /workspace/mounts/data/forbidden 2>/dev/null; echo private >/tmp/a-only")
         sidecar.succeeded(["reader"], deadline)
         execute("b", "writer", "test ! -e /tmp/a-only; "
                 "echo updated >/workspace/mounts/data/marker; echo host >/workspace/authorized")
         sidecar.succeeded(["writer"], deadline)
+        if call("diagnostics")["stats"]["sharesAdded"] != before_mounts + 2:
+            raise RuntimeError("each independently authorized source export must be counted once")
         # A host file at a directory mount target forces the private bind to
         # fail after its VMM export has already been created.
         blocked = workspace / "mounts/blocked"

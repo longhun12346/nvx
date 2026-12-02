@@ -81,8 +81,8 @@
 //! reports.
 //!
 //! ```no_run
-//! use nvx::guest::exec::{Event, Execution, Options, Pipes, Stream};
-//! use nvx::guest::spawn::Command;
+//! use runtime_adapter::base::guest::exec::{Event, Execution, Options, Pipes, Stream};
+//! use runtime_adapter::base::guest::spawn::Command;
 //!
 //! # fn main() -> std::io::Result<()> {
 //! let (pipes, ends) = Pipes::new(false)?;
@@ -626,8 +626,8 @@ impl Execution {
     /// use std::os::unix::process::CommandExt;
     /// use std::process::{Command, Stdio};
     ///
-    /// use nvx::guest::exec::{Event, Execution, Options, Pipes};
-    /// use nvx::guest::process::Child;
+    /// use runtime_adapter::base::guest::exec::{Event, Execution, Options, Pipes};
+    /// use runtime_adapter::base::guest::process::Child;
     ///
     /// # fn main() -> std::io::Result<()> {
     /// let (stdout, stdout_writer) = std::io::pipe()?;

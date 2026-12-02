@@ -36,9 +36,9 @@
 //! ```no_run
 //! use std::time::Duration;
 //!
-//! use nvx::guest::cgroup::{ExecutionCgroup, Layout, Scope};
-//! use nvx::guest::process::Child;
-//! use nvx::guest::spawn::Command;
+//! use runtime_adapter::base::guest::cgroup::{ExecutionCgroup, Layout, Scope};
+//! use runtime_adapter::base::guest::process::Child;
+//! use runtime_adapter::base::guest::spawn::Command;
 //!
 //! # fn main() -> std::io::Result<()> {
 //! let layout = Layout::new("/sys/fs/cgroup/agent", "/sys/fs/cgroup/workloads")?;

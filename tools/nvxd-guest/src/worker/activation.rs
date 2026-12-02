@@ -96,7 +96,11 @@ pub const ACTIVATION_PROBE: &str = "activation";
 ///
 /// A cause that this build of the adapter does not know ends it with `ACTIVATION_PROTOCOL`.
 pub fn failure_status(failure: &GuestRestoreFailure) -> u8 {
-    match failure.cause() {
+    cause_status(failure.cause())
+}
+
+fn cause_status(cause: &GuestRestoreCause) -> u8 {
+    match cause {
         GuestRestoreCause::Expired => status::ACTIVATION_DEADLINE,
         GuestRestoreCause::Request | GuestRestoreCause::Accept => status::ACTIVATION_PROTOCOL,
         GuestRestoreCause::Record(_) | GuestRestoreCause::Cold | GuestRestoreCause::Missing => {
@@ -117,6 +121,10 @@ pub fn failure_status(failure: &GuestRestoreFailure) -> u8 {
         _ => status::ACTIVATION_PROTOCOL,
     }
 }
+
+#[cfg(test)]
+#[path = "activation/tests.rs"]
+mod restore_tests;
 
 /// A clone's activation, as the worker's session drives it, with the inputs of the root's
 /// assembly that the clone's template captured, the application that awaits the activation's
@@ -347,10 +355,15 @@ impl CloneState {
         };
         self.cgroups = Some(operations.cgroups());
         self.apply(operations, &accepted);
-        let applied = self.applied.as_ref().expect("the record applied");
-        let result = match &applied.result {
-            Ok(_) => Ok(()),
-            Err(error) => Err(error.to_string().into()),
+        let applied = self.applied.take().expect("the record applied");
+        let result = match applied.result {
+            Ok(_) => {
+                // Keep the identity and view for become_ready. A failure is terminal, so its
+                // owned, typed error can move into GuestRestore without losing its status class.
+                self.applied = Some(applied);
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
         };
         match self.activation.complete(Instant::now(), result) {
             Ok(_) => None,

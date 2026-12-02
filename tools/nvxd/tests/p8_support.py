@@ -95,7 +95,7 @@ class VmmHandle:
         self.api.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
         self.api.QueryFullProcessImageNameW.argtypes = [
             wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
-        self.handle = self.api.OpenProcess(0x100001 | 0x1000, False, pid)
+        self.handle = self.api.OpenProcess(0x100001 | 0x1000 | 0x0800, False, pid)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
         path = ctypes.create_unicode_buffer(32768)
@@ -111,6 +111,24 @@ class VmmHandle:
         if self.api.WaitForSingleObject(self.handle, 0) != 0:
             if not self.api.TerminateProcess(self.handle, 1):
                 raise ctypes.WinError(ctypes.get_last_error())
+
+    def suspend(self):
+        api = ctypes.WinDLL("ntdll")
+        api.NtSuspendProcess.argtypes = [wintypes.HANDLE]
+        api.NtSuspendProcess.restype = wintypes.LONG
+        status = api.NtSuspendProcess(self.handle)
+        if status < 0:
+            raise RuntimeError(f"cannot suspend test-owned VMM: NTSTATUS {status:#x}")
+
+    def resume(self):
+        if self.api.WaitForSingleObject(self.handle, 0) == 0:
+            return  # A failed test's bounded teardown may already have killed this process.
+        api = ctypes.WinDLL("ntdll")
+        api.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        api.NtResumeProcess.restype = wintypes.LONG
+        status = api.NtResumeProcess(self.handle)
+        if status < 0 and self.api.WaitForSingleObject(self.handle, 0) != 0:
+            raise RuntimeError(f"cannot resume test-owned VMM: NTSTATUS {status:#x}")
 
     def wait(self, seconds=15):
         if self.api.WaitForSingleObject(self.handle, int(seconds * 1000)) != 0:

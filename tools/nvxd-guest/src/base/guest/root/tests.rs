@@ -908,7 +908,7 @@ fn new_upper_and_work_directories_have_mode_0755_whatever_the_umask() {
     // The umask is the process's, so the test runs alone in a process of its own.
     if crate::base::guest::managed_agent::isolate_process_test(
         "NVX_ROOT_UMASK_TEST_CHILD",
-        "guest::root::tests::new_upper_and_work_directories_have_mode_0755_whatever_the_umask",
+        "base::guest::root::tests::new_upper_and_work_directories_have_mode_0755_whatever_the_umask",
     ) {
         return;
     }
@@ -1413,7 +1413,7 @@ fn a_runtime_directory_where_a_directory_is_bound_is_refused() {
     let distro = runtime.join(DISTRO_DIRECTORY);
     fs::create_dir(&source).unwrap();
     fs::create_dir_all(&distro).unwrap();
-    let test = "guest::root::tests::a_runtime_directory_where_a_directory_is_bound_is_refused";
+    let test = "base::guest::root::tests::a_runtime_directory_where_a_directory_is_bound_is_refused";
     let output = std::process::Command::new("unshare")
         .args(["--user", "--map-root-user", "--mount", "--propagation"])
         .args(["private", "sh", "-c"])

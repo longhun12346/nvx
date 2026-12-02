@@ -1,6 +1,7 @@
 # nvxd
 
 See the [upstream migration guide](../../doc/nvx-upstream-migration.md) for component compatibility, migration steps, and release verification.
+See the [migration review fixes](../../doc/nvx-migration-review-fixes.md) for the cleanup/cache fixes and their separate regression evidence.
 
 > **Status: migration in progress.** The guest adapter's control connection, runtime identity and
 > VM launch path now use the `nvx` 0.2 public API. The engine's protocol and launch arguments remain
@@ -45,11 +46,15 @@ See the [upstream migration guide](../../doc/nvx-upstream-migration.md) for comp
 >
 > Cold start: the first `session.open` of a fresh sidecar, which boots the VM and mounts the workspace, takes about
 > 0.24 s on the Win11 development host (the previous stack took 0.19 s; before the prewarm it was 0.69 s) and about
-> 0.8 s on the nested Windows 10 VM (nested, not physical; the previous stack 0.59 s). The digests of the files a
-> launch uses, the EROFS identity and the composed initramfs are computed once per process, on parallel threads,
-> and prewarming starts with the process; nothing is cached across processes, so every launch re-verifies the
-> files it uses (about 85 ms of the remaining cost, deliberately kept). `NVXD_TRACE_PHASES=1` prints the phase
-> timings and `tests/cold_start.py` measures 12 fresh starts.
+> 0.8 s on the nested Windows 10 VM (nested, not physical; the previous stack 0.59 s). Those are measurements
+> of the earlier acceptance baseline, not a performance guarantee for the current cache-integrity fix.
+> Every warm lookup now hashes all five input assets in parallel; length and modification time are not
+> trusted as content identity. Prewarming starts with the process. The runtime identity, EROFS UUID and
+> composed initramfs are cached per asset-content set, guest build and output directory. Each set uses
+> a separate content-addressed archive, so changing an agent never overwrites a previous runtime's archive;
+> composition also rechecks the input digests. This correctness-first policy adds hashing cost, especially
+> for the distro layer. `NVXD_TRACE_PHASES=1` prints the phase timings and `tests/cold_start.py` measures
+> 12 fresh starts.
 >
 > Build: `cargo build --release` here; the guest agent is built from `tools/nvxd-guest` (a fork-owned copy of upstream's runtime adapter)
 > (`--features guest --target x86_64-unknown-linux-musl --bin nvxd-guest`, linker
@@ -101,6 +106,17 @@ budgets. Mode migration requires draining the old group and creating a new VM.
 
 An isolated close cancels its executions, destroys its guest context, then
 removes source exports without waiting for unrelated sessions to idle.
+If its executions outlive the five-second close wait, the caller receives
+`E_SESSION_CLOSE_FAILED`. The sidecar keeps ownership of the original guest
+session and exports; repeating close reports `state=closing` and
+`cleanupPending=true`. Maintenance waits only for that close's original execution
+IDs, destroys its namespace, then revokes its exports. A same-name reopen gets a
+new guest session and cannot be destroyed by the old cleanup. Pending and active
+cleanup fence idle retirement; `diagnostics` reports their count and pending age.
+Disconnect invalidates the generation and discards pending cleanup by stopping
+the whole VM. The final guest stop has a separate one-second reply window,
+followed by a five-second verified process-exit window; an unconfirmed exit is
+reported as a failure and its process record is retained.
 An unprovable revoke or cleanup failure retires the whole group and gives all
 affected executions terminal events. An unsuccessful private bind rolls its
 new source export back; failed rollback also retires the group.
@@ -125,6 +141,23 @@ of the initramfs. The cleanup fault injection (`tests/isolated_cleanup_faults.py
 `--diagnostic-agent`) uses a second agent built with the `fault-observer` feature;
 the production agent is built without it. Diagnostic helpers are not part of the
 production runtime.
+
+Migration regression commands (select the same five runtime assets as above):
+
+```text
+cargo test --locked --manifest-path tools/nvxd/Cargo.toml
+cargo test --locked --manifest-path tools/nvxd-guest/Cargo.toml --features host
+# On Linux, including the executable process tests and documentation:
+cargo test --locked --manifest-path tools/nvxd-guest/Cargo.toml --features guest
+# On a WHP host with the freshly built production sidecar and agent:
+py -3 tools/nvxd/tests/isolated_close_timeout.py --nvxd <nvxd.exe> --repo <checkout> --initrd <base-initramfs>
+```
+
+The close-timeout regression pins and suspends only its own VMM. It covers a
+same-name reopen before deferred cleanup, dynamic export cleanup with a surviving
+peer, the last-session timeout and disconnect while cleanup is pending. It is an
+additional standalone regression, not a claim that the full engine P8 or Win10
+acceptance was rerun.
 
 ## Diagnostics
 

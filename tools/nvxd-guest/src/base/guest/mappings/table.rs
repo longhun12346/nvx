@@ -49,7 +49,7 @@ use crate::base::protocol::{self, GuestHostMap, MAX_HOST_MAPPINGS, ProtocolError
 /// ```no_run
 /// use std::path::Path;
 ///
-/// use nvx::guest::mappings::{
+/// use runtime_adapter::base::guest::mappings::{
 ///     Mapper, MappingTable, Reserved, SourceRoot, TableError, TargetRoot,
 /// };
 ///

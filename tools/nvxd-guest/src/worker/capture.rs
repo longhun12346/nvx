@@ -396,6 +396,10 @@ fn attached<S: Read + Write, T>(
     Ok((captured, connection.session().clone()))
 }
 
+#[cfg(test)]
+#[path = "capture/tests.rs"]
+mod capture_tests;
+
 // The copied capture harness predates NVX 0.2's packet-supplied restore record and its device
 // descriptors. Keep it available for historical comparison behind the explicit legacy feature.
 #[cfg(all(test, target_arch = "wasm32"))]

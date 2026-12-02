@@ -42,6 +42,10 @@ use crate::live;
 
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(30);
+/// Shutdown must not inherit a normal session's long reply wait from a stalled guest.
+const STOP_GUEST_TIMEOUT: Duration = Duration::from_secs(1);
+/// The verified VMM process must confirm exit even after the graceful guest stop failed.
+const STOP_PROCESS_TIMEOUT: Duration = Duration::from_secs(5);
 const EXEC_CHUNK: u32 = 16 * 1024;
 const EXEC_INPUT_FRAMES: u32 = 4;
 const EXEC_OUTPUT_FRAMES: u32 = 8;
@@ -722,7 +726,7 @@ fn launch_and_serve(
             }));
             pump(&mut client, commands, events, config.generation);
         }
-        let _ = client.stop(Instant::now() + SESSION_TIMEOUT);
+        let _ = client.stop(Instant::now() + STOP_GUEST_TIMEOUT);
         setup
     })();
     let stop = vm::stop(
@@ -730,7 +734,7 @@ fn launch_and_serve(
         &launched.outputs,
         |_| false,
         Instant::now(),
-        Instant::now() + START_TIMEOUT,
+        Instant::now() + STOP_PROCESS_TIMEOUT,
     );
     if stop.is_ok() {
         config.live_processes.fetch_sub(1, Ordering::SeqCst);
@@ -874,28 +878,20 @@ fn adapter_root_config(config: &VmConfig, vm: &NvxVmConfig, distro_sectors: u64)
     root
 }
 
-/// SHA-256 identity of an artifact, computed once per file version: the runtime identity names
-/// the artifacts by digest, and hashing the 25 MB OpenVMM on every launch would be wasted work.
+/// SHA-256 identity of an artifact. The digest is deliberately computed from file contents on
+/// every warm lookup: deployment assets may be replaced in place while preserving size and
+/// timestamps, and those metadata values are not an identity boundary.
 fn artifact_identity(path: &std::path::Path) -> Result<ArtifactIdentity, (String, String)> {
+    let digest = artifact_digest(path)?;
+    ArtifactIdentity::sha256(&digest).map_err(|e| classify(&e))
+}
+
+fn artifact_digest(path: &std::path::Path) -> Result<String, (String, String)> {
     use sha2::{Digest, Sha256};
-    use std::collections::HashMap;
     use std::io::Read;
-    use std::sync::{Mutex, OnceLock};
-    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, u64, u64), String>>> = OnceLock::new();
     let asset = |e: &dyn std::fmt::Display| {
         failure("E_BACKEND_START_ASSET", format!("cannot read {}: {e}", path.display()))
     };
-    let metadata = std::fs::metadata(path).map_err(|e| asset(&e))?;
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |age| age.as_nanos() as u64);
-    let key = (path.to_path_buf(), metadata.len(), modified);
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(digest) = cache.lock().unwrap().get(&key) {
-        return ArtifactIdentity::sha256(digest).map_err(|e| classify(&e));
-    }
     let mut file = std::fs::File::open(path).map_err(|e| asset(&e))?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
@@ -906,9 +902,7 @@ fn artifact_identity(path: &std::path::Path) -> Result<ArtifactIdentity, (String
         }
         hasher.update(&buffer[..count]);
     }
-    let digest: String = hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-    cache.lock().unwrap().insert(key, digest.clone());
-    ArtifactIdentity::sha256(&digest).map_err(|e| classify(&e))
+    Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// What a launch needs that depends only on the contents of the artifacts: the runtime identity
@@ -922,39 +916,64 @@ pub struct Warm {
     initramfs: PathBuf,
 }
 
-type WarmKey = Vec<(PathBuf, u64, u64)>;
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct WarmKey {
+    inputs: Vec<(PathBuf, String)>,
+    guest_build: String,
+    directory: PathBuf,
+}
 type WarmCell = Arc<std::sync::OnceLock<Result<Arc<Warm>, (String, String)>>>;
 
-fn warm_key(config: &VmConfig) -> WarmKey {
-    [&config.openvmm, &config.kernel, &config.initrd, &config.guest_agent, &config.distro]
-        .into_iter()
-        .map(|path| {
-            let metadata = std::fs::metadata(path).ok();
-            let length = metadata.as_ref().map_or(0, |m| m.len());
-            let modified = metadata
-                .and_then(|m| m.modified().ok())
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |age| age.as_nanos() as u64);
-            (path.clone(), length, modified)
-        })
-        .collect()
+fn warm_key(config: &VmConfig) -> Result<WarmKey, (String, String)> {
+    let inputs = std::thread::scope(|scope| {
+        let hashes: Vec<_> = [&config.openvmm, &config.kernel, &config.initrd, &config.guest_agent, &config.distro]
+            .into_iter()
+            .map(|path| scope.spawn(move || artifact_digest(path).map(|digest| (path.clone(), digest))))
+            .collect();
+        hashes.into_iter().map(joined).collect::<Result<Vec<_>, _>>()
+    })?;
+    Ok(WarmKey {
+        inputs,
+        guest_build: config.guest_build.clone(),
+        directory: config.store.parent().unwrap_or(&config.store).join("warm"),
+    })
+}
+
+impl WarmKey {
+    /// Each asset set gets its own immutable composed archive. Another warm entry must never
+    /// overwrite an archive that an earlier runtime identity still references.
+    fn initramfs_path(&self) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        for (path, digest) in &self.inputs {
+            let path = path.to_string_lossy();
+            hash.update((path.len() as u64).to_le_bytes());
+            hash.update(path.as_bytes());
+            hash.update(digest.as_bytes());
+        }
+        hash.update(self.guest_build.as_bytes());
+        self.directory.join(format!("initramfs-{:x}.cpio.gz", hash.finalize()))
+    }
 }
 
 fn warm_assets(config: &VmConfig) -> Result<Arc<Warm>, (String, String)> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
     static WARM: OnceLock<Mutex<HashMap<WarmKey, WarmCell>>> = OnceLock::new();
-    let key = warm_key(config);
+    let key = warm_key(config)?;
     let cell = {
         let mut cache = WARM.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
-        cache.entry(key).or_default().clone()
+        cache.entry(key.clone()).or_default().clone()
     };
-    cell.get_or_init(|| compute_warm(config).map(Arc::new)).clone()
+    cell.get_or_init(|| compute_warm(config, &key).map(Arc::new)).clone()
 }
 
 /// Starts computing the warm assets in the background, so that the first launch finds them done.
 pub fn prewarm(config: &VmConfig) -> Option<JoinHandle<()>> {
-    let config = config.clone();
+    let mut config = config.clone();
+    // Workload/probe launches get children of the configured store. Match their parent here:
+    // the output directory is part of the cache key, so warming the parent's warm/ is useless.
+    config.store = config.store.join("prewarm");
     std::thread::Builder::new().name("nvxd-prewarm".to_owned()).spawn(move || {
         let _ = warm_assets(&config);
     }).ok()
@@ -966,11 +985,11 @@ fn joined<T>(
     handle.join().unwrap_or_else(|_| Err(failure("E_BACKEND_START", "a prewarm thread panicked")))
 }
 
-fn compute_warm(config: &VmConfig) -> Result<Warm, (String, String)> {
-    let dir = config.store.parent().unwrap_or(&config.store).join("warm");
+fn compute_warm(config: &VmConfig, key: &WarmKey) -> Result<Warm, (String, String)> {
+    let dir = &key.directory;
     std::fs::create_dir_all(&dir)
         .map_err(|e| failure("E_BACKEND_START", format!("cannot create {}: {e}", dir.display())))?;
-    let initramfs_path = dir.join("initramfs.cpio.gz");
+    let initramfs_path = key.initramfs_path();
     let artifacts = Artifacts::new(&config.openvmm, &config.kernel, &config.initrd);
     artifacts.probe().map_err(|e| classify_adapter(&e))?;
     let (openvmm, kernel, image, composed) = std::thread::scope(|scope| {
@@ -991,6 +1010,9 @@ fn compute_warm(config: &VmConfig) -> Result<Warm, (String, String)> {
     let (openvmm, kernel) = (openvmm?, kernel?);
     let erofs_identity = image?;
     composed?;
+    if &warm_key(config)? != key {
+        return Err(failure("E_BACKEND_START_ASSET", "runtime assets changed while composing the initramfs"));
+    }
     let initrd = artifact_identity(&initramfs_path)?;
     let initrd_digest = initrd
         .as_str()
@@ -1300,3 +1322,6 @@ fn lose_all(running: &mut BTreeMap<u64, Running>, events: &impl Fn(Event) -> boo
 
 #[allow(dead_code)]
 fn _unused(_: RecvTimeoutError) {}
+
+#[cfg(test)]
+mod tests;

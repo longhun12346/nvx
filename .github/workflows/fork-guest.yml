@@ -114,6 +114,9 @@ jobs:
           test -n "${channel}"
           rustup toolchain install "${channel}" --profile minimal --target x86_64-unknown-linux-musl
 
+      - name: Test the product guest adapter
+        run: cargo test --locked --manifest-path tools/nvxd-guest/Cargo.toml --features guest
+
       # The Alpine rootfs of the base initramfs is installed under `unshare`, which Ubuntu 24.04
       # runners refuse to unprivileged users unless the AppArmor user-namespace restriction is lifted.
       - name: Allow unprivileged user namespaces for the Alpine rootfs install

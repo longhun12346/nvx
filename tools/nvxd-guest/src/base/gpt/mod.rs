@@ -43,7 +43,7 @@
 //! ```no_run
 //! use std::fs::File;
 //!
-//! use nvx::gpt::{Disk, Expected};
+//! use runtime_adapter::base::gpt::{Disk, Expected};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let image = File::open("disk.img")?;

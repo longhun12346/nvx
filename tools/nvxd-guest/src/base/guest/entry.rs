@@ -90,9 +90,9 @@
 //! ```no_run
 //! use std::os::unix::ffi::OsStrExt;
 //!
-//! use nvx::guest::entry::{Entry, Identity, MachineId};
-//! use nvx::guest::spawn::Command;
-//! use nvx::protocol::cmdline;
+//! use runtime_adapter::base::guest::entry::{Entry, Identity, MachineId};
+//! use runtime_adapter::base::guest::spawn::Command;
+//! use runtime_adapter::base::protocol::cmdline;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let machine_id = MachineId::generate("/run/nvx/workload-machine-id")?;

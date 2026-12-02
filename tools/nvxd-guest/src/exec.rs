@@ -81,9 +81,6 @@ pub const MAX_EXECUTIONS: usize = 8;
 /// cancels an execution whose stream would exceed them, so that its host holds no more.
 pub const MAX_CAPTURE: usize = 16 * 1024 * 1024;
 
-/// The code of a cause that the framing does not know, which no side decodes.
-const UNKNOWN_CAUSE: u8 = 0xff;
-
 /// The flag of an outcome whose standard output lost bytes.
 const STDOUT_TRUNCATED: u8 = 1;
 /// The flag of an outcome whose standard error lost bytes.
@@ -423,7 +420,6 @@ impl<'a> HostMessage<'a> {
             peer::Message::Credit { pool, units } => Self::Credit(key, pool, units),
             peer::Message::Input { length } => Self::Input(key, &buffer[..length]),
             peer::Message::InputEnd => Self::InputEnd(key),
-            _ => return None,
         })
     }
 
@@ -511,7 +507,6 @@ impl<'a> GuestMessage<'a> {
             runner::Message::End(stream) => Self::End(key, stream),
             runner::Message::InputClosed => Self::InputClosed(key),
             runner::Message::Terminal(outcome) => Self::Terminal(key, outcome),
-            _ => return None,
         })
     }
 
@@ -1047,7 +1042,7 @@ fn stream_code(stream: Stream) -> u8 {
     }
 }
 
-/// Returns the code of `cause`, or [`UNKNOWN_CAUSE`] for one that the framing does not know.
+/// Returns the pinned wire code of each cause in the adapter's execution engine.
 fn cause_code(cause: Cause) -> u8 {
     match cause {
         Cause::Cancelled => 1,
@@ -1055,7 +1050,6 @@ fn cause_code(cause: Cause) -> u8 {
         Cause::TimedOut => 3,
         Cause::Reset => 4,
         Cause::Disconnected => 5,
-        _ => UNKNOWN_CAUSE,
     }
 }
 

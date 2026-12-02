@@ -107,7 +107,7 @@
 //! ```no_run
 //! use std::path::Path;
 //!
-//! use nvx::guest::mappings::{Access, Mapper, Mapping, Reserved, SourceRoot, TargetRoot};
+//! use runtime_adapter::base::guest::mappings::{Access, Mapper, Mapping, Reserved, SourceRoot, TargetRoot};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let root = TargetRoot::open(Path::new("/newroot"))?;

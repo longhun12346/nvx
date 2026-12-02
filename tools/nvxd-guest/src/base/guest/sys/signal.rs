@@ -336,7 +336,7 @@ mod tests {
         // to the whole process, so the test runs in a process of its own.
         if crate::base::guest::managed_agent::isolate_process_test(
             "NVX_SIGPIPE_WRITE_TEST_CHILD",
-            "guest::sys::signal::tests::a_write_without_a_reader_fails_without_sigpipe",
+            "base::guest::sys::signal::tests::a_write_without_a_reader_fails_without_sigpipe",
         ) {
             return;
         }
@@ -419,7 +419,7 @@ mod tests {
         // A child that another test thread forks would end the wait early with its `SIGCHLD`.
         if crate::base::guest::managed_agent::isolate_process_test(
             "NVX_CHILD_SIGNAL_WAIT_TEST_CHILD",
-            "guest::sys::signal::tests::a_child_signal_wait_times_out_and_restores_the_mask",
+            "base::guest::sys::signal::tests::a_child_signal_wait_times_out_and_restores_the_mask",
         ) {
             return;
         }

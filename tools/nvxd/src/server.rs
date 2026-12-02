@@ -30,7 +30,7 @@ use crate::outbound::Writer;
 use crate::plan;
 use crate::ports;
 use crate::protocol;
-use crate::registry::{Accept, Cancel, Closed, Registry, Terminal};
+use crate::registry::{Accept, Cancel, Registry, Terminal};
 use crate::vm::{Event, ExitOutcome, Resources, Vm, VmConfig};
 use crate::winmem::VmmMemory;
 
@@ -128,6 +128,53 @@ struct Removal {
     generation: u64,
 }
 
+/// A session whose execution outlived the caller's close deadline. The session is no longer
+/// accepting work, but its guest namespace and exports must remain owned until the last execution
+/// has reported its terminal state.
+struct PendingSessionCleanup {
+    session: String,
+    info: SessionInfo,
+    running: Vec<String>,
+    generation: u64,
+    queued_at: Instant,
+}
+
+impl PendingSessionCleanup {
+    fn ready(&self, generation: u64, running: &[String]) -> bool {
+        self.generation == generation && !self.running.iter().any(|id| running.contains(id))
+    }
+}
+
+/// Namespace teardown must precede export revocation. A failure is fail-closed for the whole VM.
+fn cleanup_isolated_session(
+    info: SessionInfo,
+    close: impl FnOnce(u64) -> Result<(), String>,
+    mut remove: impl FnMut(&plan::Share) -> Result<(), String>,
+) -> Result<(), String> {
+    let id = info.guest_session.ok_or("deferred cleanup requires an isolated session")?;
+    close(id)?;
+    for share in info.shares.into_iter().chain(info.workspace_share) {
+        remove(&share)?;
+    }
+    Ok(())
+}
+
+/// Balances the retirement fence while a close or deferred cleanup runs outside `inner`.
+struct ClosingGuestSession<'a>(&'a AtomicUsize);
+
+impl<'a> ClosingGuestSession<'a> {
+    fn begin(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for ClosingGuestSession<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// What the worker needs to run an execution. Kept apart from the registry so the lifecycle state
 /// machine stays free of VM types.
 #[derive(Clone)]
@@ -157,6 +204,8 @@ struct Inner {
     next_child: u64,
     /// Exports whose removal failed and is retried.
     removals: Vec<Removal>,
+    /// Isolated sessions waiting for their last running execution to finish.
+    pending_session_cleanups: Vec<PendingSessionCleanup>,
 }
 
 /// Counters of what this sidecar has done since it started.
@@ -261,6 +310,7 @@ impl Context {
                 guest_targets: HashSet::new(),
                 next_child: 0,
                 removals: Vec::new(),
+                pending_session_cleanups: Vec::new(),
             }),
             wake: Condvar::new(),
             worker_running: AtomicBool::new(false),
@@ -530,9 +580,11 @@ impl Context {
             "maxRunning": inner.registry.max_running(),
             "maxRunningPerSession": inner.registry.max_running_per_session(),
             "queued": inner.registry.queued_len(),
-            "cleanupPending": inner.removals.len(),
-            "closingGuestSessions": self.closing_guest_sessions.load(Ordering::Relaxed),
-            "cleanupOldestMs": 0,
+            "cleanupPending": inner.removals.len() + inner.pending_session_cleanups.len(),
+            "closingGuestSessions": inner.pending_session_cleanups.len()
+                + self.closing_guest_sessions.load(Ordering::Relaxed),
+            "cleanupOldestMs": inner.pending_session_cleanups.iter()
+                .map(|cleanup| cleanup.queued_at.elapsed().as_millis() as u64).max().unwrap_or(0),
             "outbound": {
                 "frames": writer.frames(),
                 "refused": writer.refused(),
@@ -827,7 +879,6 @@ impl Context {
                             break;
                         }
                     }
-                    self.stats.lock().unwrap().shares_added += 1;
                     shares.push(plan::Share { mount, child, source_target, target });
                 }
             }
@@ -853,6 +904,49 @@ impl Context {
                 self.inner.lock().unwrap().removals.push(removal);
             }
         }
+    }
+
+    /// Completes session cleanup that was deferred because a close deadline expired.
+    fn try_session_cleanups(&self) {
+        // Like open/close, deferred namespace teardown must not race VM creation or another close.
+        // Retirement is fenced by the pending records until this pass finishes.
+        let _lifecycle = self.lifecycle.lock().unwrap();
+        let Some(vm) = self.vm_now() else { return };
+        let pending = {
+            let mut inner = self.inner.lock().unwrap();
+            let generation = inner.registry.generation();
+            inner.pending_session_cleanups.retain(|cleanup| cleanup.generation == generation);
+            let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut inner.pending_session_cleanups)
+                .into_iter()
+                .partition(|cleanup| cleanup.ready(vm.generation, inner.registry.running_ids()));
+            // Keep retirement fenced even while ready records are outside the mutex for I/O.
+            self.closing_guest_sessions.fetch_add(ready.len(), Ordering::SeqCst);
+            inner.pending_session_cleanups = waiting;
+            ready
+        };
+        for cleanup in pending {
+            let _closing = ClosingGuestSession(&self.closing_guest_sessions);
+            if self.inner.lock().unwrap().registry.generation() != cleanup.generation {
+                continue;
+            }
+            let result = cleanup_isolated_session(
+                cleanup.info,
+                |id| vm.vm.session_close(id),
+                |share| {
+                    vm.vm.mount_remove(&cleanup.session, &share.mount.id, &share.child, &share.source_target)
+                        .map_err(|(_, problem)| problem)?;
+                    self.stats.lock().unwrap().shares_removed += 1;
+                    Ok(())
+                },
+            );
+            if let Err(problem) = result {
+                self.mark_vm_lost(
+                    vm.generation,
+                    format!("deferred isolated session {} cleanup failed: {problem}", cleanup.session),
+                );
+            }
+        }
+        self.retire_if_idle();
     }
 
     /// Boots the VM that every session will share. Called only with `lifecycle` held.
@@ -965,10 +1059,13 @@ impl Context {
             inner.waiters.clear();
             inner.guest_targets.clear();
             inner.removals.clear();
+            inner.pending_session_cleanups.clear();
             inner.next_child = 0;
         }
         eprintln!("nvxd: the VM was lost: {detail}");
-        self.retire_if_idle();
+        // A lost generation must be killed even if another close still owns its cleanup fence.
+        // No namespace cleanup can restore trust in it, and it must not be reused by a new open.
+        self.retire_vm_if_idle(true);
     }
 
     /// Runs the capability check now; the answer is kept for `probe` and for the first boot.
@@ -1170,6 +1267,7 @@ impl Context {
     /// long task gets an answer instead of silence. Also run from the maintenance tick.
     pub fn expire_queued_pass(&self) {
         self.expire_queued();
+        self.try_session_cleanups();
         self.try_removals();
     }
 
@@ -1423,22 +1521,28 @@ impl Context {
             return Err(fail(protocol::REASON_PROTOCOL, "session is required"));
         }
         let _lifecycle = self.lifecycle.lock().unwrap();
-        let (closed, running, removed): (Closed, Vec<String>, Option<SessionInfo>) = {
+        let (closed, running, removed, closing) = {
             let mut inner = self.inner.lock().unwrap();
             if !inner.sessions.contains_key(name) {
                 // Closing is idempotent (plan 3.3.2): a caller whose first close reply was lost
                 // must be able to repeat it and learn that the session is gone.
+                let pending = inner.pending_session_cleanups.iter().any(|cleanup| cleanup.session == name);
                 return Ok(json!({
-                    "closed": true, "state": "closed", "cleanupPending": false, "alreadyClosed": true,
+                    "closed": true, "state": if pending { "closing" } else { "closed" },
+                    "cleanupPending": pending, "alreadyClosed": true,
                 }));
             }
+            // Fence retirement before removing the last session. The execution worker can go
+            // idle while this close waits, before a timed-out cleanup is handed to maintenance.
+            let closing = inner.sessions.get(name).filter(|info| info.guest_session.is_some())
+                .map(|_| ClosingGuestSession::begin(&self.closing_guest_sessions));
             let closed = inner.registry.close_session(name);
             let running = closed.running.clone();
             let removed = inner.sessions.remove(name);
             for id in &closed.cancelled_queued {
                 inner.specs.remove(id);
             }
-            (closed, running, removed)
+            (closed, running, removed, closing)
         };
         // Queued work is already terminal; report it once, here.
         let generation = self.inner.lock().unwrap().registry.generation();
@@ -1477,12 +1581,17 @@ impl Context {
                 // A session that is still working past the deadline keeps its namespaces: the
                 // caller is told, rather than a keeper being killed under a running command.
                 if cleanup_pending {
+                    self.inner.lock().unwrap().pending_session_cleanups.push(PendingSessionCleanup {
+                        session: name.to_owned(),
+                        info,
+                        running,
+                        generation: vm.generation,
+                        queued_at: Instant::now(),
+                    });
                     return Err(fail("E_SESSION_CLOSE_FAILED", "isolated session cleanup timed out"));
                 }
                 // The namespace is destroyed before its exports are taken back.
-                self.closing_guest_sessions.fetch_add(1, Ordering::Relaxed);
                 let closed = vm.vm.session_close(id);
-                self.closing_guest_sessions.fetch_sub(1, Ordering::Relaxed);
                 if let Err(problem) = closed {
                     self.mark_vm_lost(vm.generation, format!("isolated session {name} close failed: {problem}"));
                     return Err(fail("E_SESSION_CLOSE_FAILED", problem));
@@ -1521,6 +1630,7 @@ impl Context {
                 return Err(fail("E_SESSION_CLOSE_FAILED", problem));
             }
         }
+        drop(closing);
         self.retire_if_idle();
         Ok(json!({
             "closed": true,
@@ -1531,25 +1641,31 @@ impl Context {
 
     /// Retires the VM once no session and no execution refers to it.
     fn retire_if_idle(&self) -> bool {
-        let idle = {
-            let inner = self.inner.lock().unwrap();
-            inner.registry.is_idle() && inner.vm_present
-        };
-        if !idle {
-            self.wake.notify_all();
-            return false;
-        }
-        // Two threads can reach this at once (the worker going idle and the last close), and
-        // stopping the same VM twice would deprovision it twice.
-        if self.retiring.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-            return false;
-        }
+        self.retire_vm_if_idle(false)
+    }
+
+    /// Forced retirement follows generation invalidation (VM loss or shutdown), which discards
+    /// cleanup ownership. Normal retirement must wait for every namespace and export cleanup.
+    fn retire_vm_if_idle(&self, discard_cleanup: bool) -> bool {
         // Take the VM out of the slot before stopping it: `diagnostics` reads that slot, and a
-        // VM whose stop is still in flight must already look gone.
+        // VM whose stop is still in flight must already look gone. Check the fences and take the
+        // slot under the same lock, so a concurrent close cannot add ownership in between.
         let vm = {
             let mut inner = self.inner.lock().unwrap();
+            if !inner.registry.is_idle() || !inner.vm_present
+                || (!discard_cleanup && (!inner.pending_session_cleanups.is_empty()
+                    || self.closing_guest_sessions.load(Ordering::SeqCst) != 0))
+            {
+                self.wake.notify_all();
+                return false;
+            }
+            // Two threads can reach this at once; stopping twice would deprovision twice.
+            if self.retiring.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                return false;
+            }
             inner.vm_present = false;
             inner.waiters.clear();
+            inner.pending_session_cleanups.clear();
             self.vm.lock().unwrap().take()
         };
         let Some(vm) = vm else {
@@ -1663,9 +1779,10 @@ impl Context {
             inner.sessions.clear();
             inner.specs.clear();
             inner.waiters.clear();
+            inner.pending_session_cleanups.clear();
         }
         self.wake.notify_all();
-        self.retire_if_idle();
+        self.retire_vm_if_idle(true);
     }
 }
 
@@ -1843,4 +1960,7 @@ fn digest_of(
     }
     hash
 }
+
+#[cfg(test)]
+mod tests;
 

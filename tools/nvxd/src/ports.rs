@@ -356,17 +356,32 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_udp_socket_of_this_process_is_found_by_port_and_pid() {
-        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        // UDP and TCP have independent port namespaces: an ephemeral UDP port may already be
+        // occupied by an unrelated TCP listener. Own both endpoints instead of assuming the
+        // machine's TCP table is empty, and use distinct addresses to catch protocol mixups.
+        let (tcp, socket) = (0..16).find_map(|_| {
+            let tcp = std::net::TcpListener::bind(("0.0.0.0", 0)).unwrap();
+            match std::net::UdpSocket::bind(("127.0.0.1", tcp.local_addr().unwrap().port())) {
+                Ok(socket) => Some((tcp, socket)),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+                Err(error) => panic!("cannot bind the UDP test socket: {error}"),
+            }
+        }).expect("a port available to both TCP and UDP");
         let port = socket.local_addr().unwrap().port();
         let found = listeners(Transport::Udp, port).unwrap();
         assert!(
             found.iter().any(|l| l.pid == std::process::id() && !l.wildcard),
             "{found:?}"
         );
-        // The same number as a TCP port is a different thing.
-        assert!(listeners(Transport::Tcp, port).unwrap().is_empty());
+        assert!(listeners(Transport::Tcp, port).unwrap().iter()
+            .any(|l| l.pid == std::process::id() && l.wildcard));
         drop(socket);
-        assert!(listeners(Transport::Udp, port).unwrap().is_empty());
+        assert!(!listeners(Transport::Udp, port).unwrap().iter()
+            .any(|l| l.pid == std::process::id() && !l.wildcard));
+        // Closing the UDP endpoint cannot close the separately owned TCP endpoint.
+        assert!(listeners(Transport::Tcp, port).unwrap().iter()
+            .any(|l| l.pid == std::process::id() && l.wildcard));
+        drop(tcp);
     }
 
     #[cfg(windows)]

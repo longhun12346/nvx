@@ -11,15 +11,17 @@
 //! the table that the disk held when the kernel found it; [`read_disk`] neither compares them
 //! with the table that it reads nor asks the kernel to reread the table.
 //!
+//! The public GPT reader can also read a disk image with known geometry:
+//!
 //! ```no_run
 //! use std::fs::File;
 //!
-//! use nvx::gpt::Expected;
+//! use runtime_adapter::base::gpt::{Disk, Expected};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let device = File::open("/dev/vda")?;
+//! let device = File::open("disk.img")?;
 //! let expected = Expected::new().disk_guid("8d2f3a4e-1c5b-4e7a-9f60-2b3c4d5e6f70".parse()?);
-//! let disk = nvx::guest::gpt::read_disk(&device, &expected)?;
+//! let disk = Disk::read(&device, 512, device.metadata()?.len(), &expected)?;
 //! let configuration = disk.read_first_partition(&device, 64 * 1024)?;
 //! println!("the first partition holds {} bytes of configuration", configuration.len());
 //! # Ok(())

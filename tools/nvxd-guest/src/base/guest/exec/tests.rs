@@ -411,7 +411,7 @@ fn a_program_that_closes_its_input_ends_the_writes_without_sigpipe() {
     // process of its own.
     if crate::base::guest::managed_agent::isolate_process_test(
         "NVX_EXEC_SIGPIPE_TEST_CHILD",
-        "guest::exec::tests::a_program_that_closes_its_input_ends_the_writes_without_sigpipe",
+        "base::guest::exec::tests::a_program_that_closes_its_input_ends_the_writes_without_sigpipe",
     ) {
         return;
     }
@@ -442,7 +442,7 @@ fn a_program_that_closes_its_input_ends_the_writes_without_sigpipe() {
 fn concurrent_writers_meet_closed_inputs_without_sigpipe() {
     if crate::base::guest::managed_agent::isolate_process_test(
         "NVX_EXEC_SIGPIPE_THREADS_TEST_CHILD",
-        "guest::exec::tests::concurrent_writers_meet_closed_inputs_without_sigpipe",
+        "base::guest::exec::tests::concurrent_writers_meet_closed_inputs_without_sigpipe",
     ) {
         return;
     }
@@ -998,7 +998,7 @@ fn a_failed_start_ends_the_program_and_its_cgroup_even_without_descriptors() {
     // process of its own.
     if crate::base::guest::managed_agent::isolate_process_test(
         "NVX_EXEC_DESCRIPTOR_LIMIT_TEST_CHILD",
-        "guest::exec::tests::a_failed_start_ends_the_program_and_its_cgroup_even_without_descriptors",
+        "base::guest::exec::tests::a_failed_start_ends_the_program_and_its_cgroup_even_without_descriptors",
     ) {
         return;
     }
@@ -1036,7 +1036,7 @@ fn a_failed_start_ends_the_program_and_its_cgroup_even_without_descriptors() {
 #[test]
 fn a_failed_start_ends_a_program_that_joined_another_process_group() {
     const TEST: &str =
-        "guest::exec::tests::a_failed_start_ends_a_program_that_joined_another_process_group";
+        "base::guest::exec::tests::a_failed_start_ends_a_program_that_joined_another_process_group";
     // The test runs its own executable again as the program, with this variable naming a process
     // group and a file. The program joins that group, which leaves the group that it led,
     // creates the file to say so, and waits to be ended.
@@ -1339,7 +1339,7 @@ fn a_failed_adoption_ends_the_program_and_its_cgroup_without_descriptors() {
     // As for a failed start, the lowered descriptor limit runs this test in a process of its own.
     if crate::base::guest::managed_agent::isolate_process_test(
         "NVX_EXEC_ADOPT_DESCRIPTOR_LIMIT_TEST_CHILD",
-        "guest::exec::tests::a_failed_adoption_ends_the_program_and_its_cgroup_without_descriptors",
+        "base::guest::exec::tests::a_failed_adoption_ends_the_program_and_its_cgroup_without_descriptors",
     ) {
         return;
     }
@@ -1372,7 +1372,7 @@ fn adopted_ends_are_pipe_ends_that_go_the_way_of_their_streams() {
     // started meanwhile could keep them, so this test runs in a process of its own.
     if crate::base::guest::managed_agent::isolate_process_test(
         "NVX_EXEC_ADOPTED_ENDS_TEST_CHILD",
-        "guest::exec::tests::adopted_ends_are_pipe_ends_that_go_the_way_of_their_streams",
+        "base::guest::exec::tests::adopted_ends_are_pipe_ends_that_go_the_way_of_their_streams",
     ) {
         return;
     }
@@ -1747,7 +1747,7 @@ fn a_failed_group_lookup_is_an_error_that_sends_no_second_signal() {
     // that the thread starts, so the test runs in a process of its own.
     if crate::base::guest::managed_agent::isolate_process_test(
         "NVX_EXEC_DENIED_GETPGID_TEST_CHILD",
-        "guest::exec::tests::a_failed_group_lookup_is_an_error_that_sends_no_second_signal",
+        "base::guest::exec::tests::a_failed_group_lookup_is_an_error_that_sends_no_second_signal",
     ) {
         return;
     }

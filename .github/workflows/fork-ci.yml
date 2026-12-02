@@ -70,6 +70,10 @@ jobs:
       - name: Test
         run: cargo "+${{ steps.rust.outputs.channel }}" test --locked --release
 
+      - name: Test the host adapter and its documentation
+        working-directory: tools/nvxd-guest
+        run: cargo "+${{ steps.rust.outputs.channel }}" test --locked --release --features host
+
       # The guest agent the sidecar boots is a static musl executable; building it from Windows
       # needs only rust-lld, no Linux tools.
       - name: Build the guest agent (static musl)

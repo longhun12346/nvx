@@ -12,8 +12,8 @@
 //! ```no_run
 //! use std::process::ExitStatus;
 //!
-//! use nvx::guest::process::Child;
-//! use nvx::guest::spawn::Command;
+//! use runtime_adapter::base::guest::process::Child;
+//! use runtime_adapter::base::guest::spawn::Command;
 //!
 //! /// The caller's own `waitpid(-1, WNOHANG)` loop, which returns the ID and the status of one
 //! /// child that has ended.
@@ -37,8 +37,8 @@
 //! [pidfd](Child::pidfd) polls readable:
 //!
 //! ```no_run
-//! use nvx::guest::process::Child;
-//! use nvx::guest::spawn::Command;
+//! use runtime_adapter::base::guest::process::Child;
+//! use runtime_adapter::base::guest::spawn::Command;
 //!
 //! # fn main() -> std::io::Result<()> {
 //! let spawned = Command::new(c"/bin/true".to_owned(), vec![c"true".to_owned()]).spawn()?;

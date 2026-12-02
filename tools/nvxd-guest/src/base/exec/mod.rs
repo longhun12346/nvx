@@ -113,7 +113,7 @@
 //! ```
 //! use std::time::{Duration, Instant};
 //!
-//! use nvx::exec::{
+//! use runtime_adapter::base::exec::{
 //!     peer, runner, Key, Limits, Peer, Runner, Settlement, Status, Stream, Timers, Window,
 //! };
 //!

@@ -512,7 +512,7 @@ fn a_generated_machine_id_has_mode_0444_whatever_the_umask() {
     // The umask is the process's, so the test runs alone in a process of its own.
     if crate::base::guest::managed_agent::isolate_process_test(
         "NVX_ENTRY_UMASK_TEST_CHILD",
-        "guest::entry::tests::a_generated_machine_id_has_mode_0444_whatever_the_umask",
+        "base::guest::entry::tests::a_generated_machine_id_has_mode_0444_whatever_the_umask",
     ) {
         return;
     }
@@ -929,7 +929,7 @@ fn a_denied_umask_fails_the_proc_stage_and_runs_nothing() {
     // that the thread starts, so the test runs in a process of its own.
     if crate::base::guest::managed_agent::isolate_process_test(
         "NVX_ENTRY_DENIED_UMASK_TEST_CHILD",
-        "guest::entry::tests::a_denied_umask_fails_the_proc_stage_and_runs_nothing",
+        "base::guest::entry::tests::a_denied_umask_fails_the_proc_stage_and_runs_nothing",
     ) {
         return;
     }
@@ -1015,7 +1015,7 @@ fn an_entered_program_ignores_and_blocks_no_signal_of_its_caller_s() {
     // Ignoring a signal changes the whole process, so the test runs in a process of its own.
     if crate::base::guest::managed_agent::isolate_process_test(
         "NVX_ENTRY_SIGNALS_TEST_CHILD",
-        "guest::entry::tests::an_entered_program_ignores_and_blocks_no_signal_of_its_caller_s",
+        "base::guest::entry::tests::an_entered_program_ignores_and_blocks_no_signal_of_its_caller_s",
     ) {
         return;
     }
@@ -1453,7 +1453,7 @@ fn check_search(entry: &Entry, root: &Path) {
 fn privileged_entries_see_their_own_view_and_identity() {
     if crate::base::guest::managed_agent::isolate_process_test(
         "NVX_ENTRY_PRIVILEGED_TEST_CHILD",
-        "guest::entry::tests::privileged_entries_see_their_own_view_and_identity",
+        "base::guest::entry::tests::privileged_entries_see_their_own_view_and_identity",
     ) {
         return;
     }
@@ -1582,7 +1582,7 @@ fn privileged_entries_see_their_own_view_and_identity() {
 fn privileged_runtime_binds_are_removed_before_a_teardown() {
     if crate::base::guest::managed_agent::isolate_process_test(
         "NVX_ENTRY_TEARDOWN_TEST_CHILD",
-        "guest::entry::tests::privileged_runtime_binds_are_removed_before_a_teardown",
+        "base::guest::entry::tests::privileged_runtime_binds_are_removed_before_a_teardown",
     ) {
         return;
     }

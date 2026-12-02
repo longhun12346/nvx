@@ -12,13 +12,33 @@ pub(crate) fn isolate_process_test(marker: &str, test: &str) -> bool {
     if std::env::var_os(marker).is_some() {
         return false;
     }
-    let status = std::process::Command::new(
+    let test = if test.starts_with("guest::") {
+        format!("base::{test}")
+    } else {
+        test.to_owned()
+    };
+    let output = std::process::Command::new(
         std::env::current_exe().expect("the test executable has a path"),
     )
-    .args(["--exact", test, "--nocapture", "--include-ignored"])
+    .args(["--exact", &test, "--nocapture", "--include-ignored"])
     .env(marker, "1")
-    .status()
+    .output()
     .expect("the isolated test process starts");
-    assert!(status.success(), "the isolated test process failed");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "the isolated test must execute exactly once: {}\n{stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
     true
+}
+
+#[test]
+#[should_panic(expected = "the isolated test must execute exactly once")]
+fn an_unknown_exact_test_cannot_silently_pass() {
+    isolate_process_test(
+        "NVXD_MISSING_PROCESS_TEST",
+        "guest::missing_module::a_test_that_does_not_exist",
+    );
 }

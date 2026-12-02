@@ -41,7 +41,7 @@
 //! ```no_run
 //! use std::fs::File;
 //!
-//! use nvx::guest::spawn::Command;
+//! use runtime_adapter::base::guest::spawn::Command;
 //!
 //! # fn main() -> std::io::Result<()> {
 //! let spawned = Command::new(c"/bin/echo".to_owned(), vec![c"echo".to_owned(), c"hi".to_owned()])
@@ -199,8 +199,8 @@ impl LaunchStage {
     /// could not read.
     ///
     /// ```
-    /// use nvx::exec::{LaunchFailure, Outcome};
-    /// use nvx::guest::spawn::LaunchStage;
+    /// use runtime_adapter::base::exec::{LaunchFailure, Outcome};
+    /// use runtime_adapter::base::guest::spawn::LaunchStage;
     ///
     /// /// Returns whether the program of `outcome` did not start because its working directory
     /// /// was missing or out of its reach.

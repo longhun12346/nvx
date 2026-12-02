@@ -21,6 +21,13 @@ Differences from upstream's copy (carry these over by diff when the adapter chan
 - `src/bin/nvxd-guest-probe.rs` (feature `session-probe`): the guest probe of the P8 gate; the feature
   `fault-observer` builds the diagnostic agent of the cleanup fault injection.
 - `src/bin/nvxd-guest.rs`: the binary name in the usage text.
+- `src/base/guest/*` test names and documentation use the product's `base` module
+  paths. The isolated process test harness requires exactly one test to run, so
+  stale copied paths cannot silently pass with zero executed tests.
+- `src/worker/activation.rs` keeps owned application errors through packet
+  completion, preserving the root/workload/export/network exit-status classes.
+  Packet application and workload-admission regressions run on x86_64 Linux,
+  rather than depending on the historical, disabled 0.1 protocol tests.
 
 Build (static `x86_64-unknown-linux-musl`, from Windows with `rust-lld`, no WSL or Docker, about ten
 seconds):

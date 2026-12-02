@@ -132,7 +132,7 @@
 //! ```
 //! use std::num::NonZeroU64;
 //!
-//! use nvx::activation::{
+//! use runtime_adapter::base::activation::{
 //!     ActivationRecord, Configuration, ExpectedResources, Identity, Image, MachineIdMode,
 //!     OverlayMode, RestoreSection, StoreGeneration, TemplateReference, TransactionId, Upper,
 //!     WorkloadIdentity, WorkloadView,

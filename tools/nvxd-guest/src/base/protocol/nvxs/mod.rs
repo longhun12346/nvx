@@ -66,8 +66,8 @@
 //! # Example
 //!
 //! ```
-//! use nvx::protocol::CAPABILITY_LEN;
-//! use nvx::protocol::nvxs::{HostEvent, HostSession, Identity, RecordType, encode_record};
+//! use runtime_adapter::base::protocol::CAPABILITY_LEN;
+//! use runtime_adapter::base::protocol::nvxs::{HostEvent, HostSession, Identity, RecordType, encode_record};
 //!
 //! let mut host = HostSession::new();
 //! let mut to_broker = Vec::new();

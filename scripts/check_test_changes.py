@@ -72,6 +72,9 @@ LABEL_DESCRIPTION = "Changes existing tests, test data, or test wiring"
 COMMENT_MARKER = "<!-- nvx-test-changes -->"
 # GitHub refuses comments longer than 65536 characters.
 COMMENT_LIMIT = 60000
+# GitHub refuses a job summary larger than 1 MiB. Leave room for the runner's
+# encoding and framing.
+SUMMARY_LIMIT = 900000
 ROWS_PER_SECTION = 50
 
 TEST_CODE = "test code"
@@ -2707,6 +2710,17 @@ def summary_lines(comparison: Comparison) -> list[str]:
     return lines
 
 
+def summary_body(comparison: Comparison, repository: str | None) -> str:
+    """Renders as much of the full report as GitHub's job summary accepts."""
+    body = render(comparison, repository, len(comparison.flagged) or 1)
+    if len(body.encode("utf-8")) <= SUMMARY_LIMIT:
+        return body
+    notice = "\n\n> Report truncated to fit GitHub's job summary limit.\n"
+    available = SUMMARY_LIMIT - len(notice.encode("utf-8"))
+    prefix = body.encode("utf-8")[:available].decode("utf-8", errors="ignore")
+    return prefix.rsplit("\n", 1)[0] + notice
+
+
 # Publication.
 
 Runner = Callable[[Sequence[str], str | None], subprocess.CompletedProcess[str]]
@@ -2739,6 +2753,8 @@ class GitHub:
         """Calls the REST API; returns None for an HTTP status that tolerate
         lists, and raises FlagError for any other failure."""
         arguments = ["gh", "api", "--method", method, *options, endpoint]
+        if method != "GET":
+            arguments.append("--silent")
         stdin = None
         if body is not None:
             arguments += ["--input", "-"]
@@ -2841,7 +2857,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.report.write_text(body, encoding="utf-8")
         if args.summary is not None:
             with args.summary.open("a", encoding="utf-8") as summary:
-                summary.write(render(comparison, args.repository, len(flagged) or 1))
+                summary.write(summary_body(comparison, args.repository))
         if args.github_output is not None:
             with args.github_output.open("a", encoding="utf-8") as output:
                 output.write(f"flagged={'true' if flagged else 'false'}\n")

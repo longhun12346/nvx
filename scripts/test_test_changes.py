@@ -1491,6 +1491,22 @@ class RenderTests(unittest.TestCase):
         self.assertNotIn("@someone", body)
         self.assertIn("\\|", body)
 
+    def test_job_summaries_fit_the_runner_limit(self) -> None:
+        comparison = changes.Comparison("a" * 40, "b" * 40)
+        comparison.changes = [
+            changes.Change(
+                changes.TEST_CODE,
+                "removed",
+                "test",
+                f"fn test_{index} with {'x' * 1000}",
+                changes.Location("src/a.rs", index + 1),
+            )
+            for index in range(3000)
+        ]
+        body = changes.summary_body(comparison, "owner/repo")
+        self.assertLessEqual(len(body.encode("utf-8")), changes.SUMMARY_LIMIT)
+        self.assertIn("Report truncated", body)
+
 
 class FakeGh:
     """Answers gh's calls from a script of responses."""
@@ -1509,8 +1525,15 @@ class FakeGh:
             argument for argument in arguments[2:] if argument.startswith("repos/")
         )
         self.calls.append((method, endpoint, stdin))
+        if method != "GET":
+            self.assert_silent(arguments)
         status, stdout, stderr = self.responses.get((method, endpoint), (0, "", ""))
         return subprocess.CompletedProcess(list(arguments), status, stdout, stderr)
+
+    @staticmethod
+    def assert_silent(arguments: Sequence[str]) -> None:
+        if "--silent" not in arguments:
+            raise AssertionError("write API call is not silent")
 
 
 class PublishTests(unittest.TestCase):

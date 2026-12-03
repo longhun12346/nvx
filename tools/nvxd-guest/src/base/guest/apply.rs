@@ -14,6 +14,11 @@
 #[cfg(all(test, target_arch = "wasm32"))]
 mod tests;
 
+// Product-owned application must be tested separately from nvx-init's application.
+#[cfg(test)]
+#[path = "apply/restore_tests.rs"]
+mod restore_tests;
+
 use std::fmt;
 use std::fs;
 use std::io;

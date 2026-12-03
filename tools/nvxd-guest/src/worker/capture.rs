@@ -400,9 +400,10 @@ fn attached<S: Read + Write, T>(
 #[path = "capture/tests.rs"]
 mod capture_tests;
 
-// The copied capture harness predates NVX 0.2's packet-supplied restore record and its device
-// descriptors. Keep it available for historical comparison behind the explicit legacy feature.
-#[cfg(all(test, target_arch = "wasm32"))]
+// These invariants still exercise the live capture adapter: its template inputs, status mapping
+// and the NVXS attachment/acknowledgement gate used by capture_on_terminal. Packet-supplied
+// restore records do not replace that gate, so keep these tests enabled on the actual guest target.
+#[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::net::Shutdown;
@@ -447,6 +448,7 @@ mod tests {
             (CaptureStage::GenerationId, 26),
             (CaptureStage::Capture, 27),
             (CaptureStage::Release, 28),
+            (CaptureStage::Repair, 29),
         ];
         for (stage, status) in stages {
             assert_eq!(stage_status(stage), status, "{stage}");
@@ -497,12 +499,12 @@ mod tests {
     #[test]
     fn a_template_s_devices_are_those_of_a_root_and_the_host_filesystem() {
         let devices = devices();
-        assert_eq!(devices.distro.mmio, DISTRO_MMIO_BASE);
-        assert_eq!(devices.scratch.mmio, SCRATCH_MMIO_BASE);
-        assert_eq!(
-            (devices.distro.sectors, devices.scratch.sectors),
-            (None, None)
-        );
+        // NVX 0.2's capture descriptor names MMIO windows only. Sector bounds belong to the
+        // template's root inputs, which the activation applies, not to the capture descriptor.
+        assert_eq!(devices.distro, DISTRO_MMIO_BASE);
+        assert_eq!(devices.scratch, SCRATCH_MMIO_BASE);
+        let template = root_template(&RootConfig::default(), None);
+        assert_eq!((template.distro.sectors, template.scratch.sectors), (None, None));
         assert_eq!(devices.filesystem_tag, "microvm");
     }
 
@@ -520,8 +522,8 @@ mod tests {
         // its export, if its record has one, through the host filesystem device that the capture
         // found unmounted.
         let devices = devices();
-        assert_eq!(template.distro, devices.distro);
-        assert_eq!(template.scratch, devices.scratch);
+        assert_eq!(template.distro.mmio, devices.distro);
+        assert_eq!(template.scratch.mmio, devices.scratch);
         assert_eq!(template.filesystem_tag, devices.filesystem_tag);
         // A configuration that sizes the devices sizes the clone's.
         let sized = RootConfig {

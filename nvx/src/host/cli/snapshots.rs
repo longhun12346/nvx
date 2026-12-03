@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::args::{Parser, Receiver, Spec, Syntax, choice};
+use super::args::{Parser, Receiver, Spec, Syntax};
 use super::deadline::Deadline;
 use super::sandbox::{self, Source};
 use super::session::{ExecRequest, Session};
@@ -51,6 +51,11 @@ positional arguments:
 options:
   -h, --help  show this help message and exit",
 };
+
+/// The name by which usage errors refer to the operation of the snapshot command.
+const OPERATION: &str = "snapshot_operation";
+/// The operations, in the order in which usage messages list them.
+const OPERATIONS: [&str; 2] = ["capture", "restore"];
 
 /// The parser of the restore command.
 const RESTORE_SYNTAX: Syntax = Syntax {
@@ -102,9 +107,9 @@ options:
 };
 
 /// The options of `sandbox` that only an execution or a cold boot takes, which a restore lacks:
-/// a restore's NIC and CPU profile come from its snapshot, which `snapshot capture --net` gives a
-/// NIC, so it takes no `--net` or `--cpu-profile`.
-const NOT_RESTORED: [&str; 11] = [
+/// a restore's NIC, processors, and CPU profile come from its snapshot, which `snapshot capture
+/// --net` gives a NIC, so it takes no `--net`, `--processors`, or `--cpu-profile`.
+const NOT_RESTORED: [&str; 12] = [
     "--cwd",
     "--environment",
     "--environment-file",
@@ -115,6 +120,7 @@ const NOT_RESTORED: [&str; 11] = [
     "--cmdline",
     "--dry-run",
     "--net",
+    "--processors",
     "--cpu-profile",
 ];
 
@@ -152,11 +158,18 @@ impl Receiver for RestoreOptions {
 /// Parses a `snapshot` command, and returns it with the arguments that its parser does not
 /// recognize.
 pub(super) fn parse(arguments: &[String]) -> Result<(Command, Vec<String>)> {
-    let (index, mut extras) = Parser::new(&[], &[Spec::one("snapshot_operation")])
+    let (index, mut extras) = Parser::new(&[], &[Spec::one(OPERATION)])
         .split_command(arguments, &mut |_: &'static str, _: Option<&str>| Ok(()))
         .map_err(|stop| Exit::from_stop(stop, &SYNTAX))?;
-    let operation = choice(&arguments[index], &["capture", "restore"])
-        .map_err(|message| Exit::usage(&SYNTAX, ErrorCode::ArgumentInvalid, message))?;
+    let operation = arguments[index].as_str();
+    if !OPERATIONS.contains(&operation) {
+        return Err(Exit::invalid_choice(
+            &SYNTAX,
+            OPERATION,
+            operation,
+            &OPERATIONS,
+        ));
+    }
     let arguments = &arguments[index + 1..];
     if operation == "capture" {
         let (options, unrecognized) = capture::parse(arguments)?;
@@ -237,13 +250,17 @@ fn restore(root: Option<&str>, options: RestoreOptions) -> Result {
 /// and deprovision of the sandbox refuses one before it removes anything, and a workload that is
 /// not a valid exec request: each restored start sends the workload as one, not as boot tokens, so
 /// it may contain whitespace, which `sandbox provision` refuses. It then opens the snapshot, so
-/// that a missing one provisions nothing.
+/// that one that the store does not hold fails with `not-found`, as [`LockedSnapshot::open`]
+/// says, and provisions nothing. A store or state directory that cannot be resolved fails with its
+/// I/O error, which names it.
 pub(super) fn restore_source(
     snapshot: Name,
     store_dir: &str,
     options: &sandbox::Options,
 ) -> Result<(Source, Option<NicConfig>)> {
-    let store = paths::resolve(Path::new(store_dir)).map_err(Exit::from_os_error)?;
+    let store_dir = Path::new(store_dir);
+    let store =
+        paths::resolve(store_dir).map_err(|error| io_error(ErrorCode::Io, &error, store_dir))?;
     outside_store(
         &store,
         Path::new(options.state_dir.as_deref().unwrap_or_default()),
@@ -349,6 +366,7 @@ impl Store {
             })?;
         Ok(LockedSnapshot {
             store: self,
+            name: name.clone(),
             dir: self.entries.dir().join(directory),
             _lock: lock,
         })
@@ -358,6 +376,7 @@ impl Store {
 #[derive(Debug)]
 pub(super) struct LockedSnapshot<'a> {
     store: &'a Store,
+    name: Name,
     dir: PathBuf,
     _lock: LockedState,
 }
@@ -368,8 +387,26 @@ impl LockedSnapshot<'_> {
         StateDir::create(&temporary_path(&self.store.staging.dir().join("snapshot"))?)
     }
 
+    /// Opens the snapshot of this lock's name, as [`Snapshot::open`] checks it.
+    ///
+    /// Fails with [`ErrorCode::NotFound`], naming the snapshot and the store, if the store holds no
+    /// snapshot of the name, as when none was captured under it, and otherwise as
+    /// [`Snapshot::open`] fails, naming the snapshot's entry in the store. The lock keeps captures
+    /// from publishing the snapshot meanwhile.
     pub(super) fn open(&self) -> Result<Snapshot> {
         self.store.check()?;
+        if let Err(error) = fs::symlink_metadata(&self.dir)
+            && error.kind() == io::ErrorKind::NotFound
+        {
+            return Err(Exit::error(
+                ErrorCode::NotFound,
+                format!(
+                    "the snapshot store {} holds no snapshot named {}",
+                    self.store.root.dir().display(),
+                    self.name.0
+                ),
+            ));
+        }
         Snapshot::open(&self.dir).map_err(Into::into)
     }
 
@@ -440,9 +477,11 @@ impl LockedSnapshot<'_> {
 }
 
 /// Refuses `dir` in the snapshot store at `root`, once the links of both are resolved: the view
-/// of a restore in that directory could take the files of the store's snapshots for its own.
+/// of a restore in that directory could take the files of the store's snapshots for its own. A
+/// path that cannot be resolved fails with its I/O error, which names it.
 fn outside_store(root: &Path, dir: &Path) -> Result {
-    let resolve = |path: &Path| paths::resolve(path).map_err(Exit::from_os_error);
+    let resolve =
+        |path: &Path| paths::resolve(path).map_err(|error| io_error(ErrorCode::Io, &error, path));
     if resolve(dir)?.starts_with(resolve(root)?) {
         return Err(Exit::error(
             ErrorCode::Unsupported,

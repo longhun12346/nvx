@@ -512,9 +512,14 @@ fn capture_geometry_mismatches_roll_back_only_the_new_files() {
             } else {
                 geometry.physical_block_size *= 2;
             }
+            let requested = format!(
+                ", not the requested {} bytes in {}-byte logical and {}-byte physical blocks",
+                geometry.length, geometry.logical_block_size, geometry.physical_block_size
+            );
             let error = create(&cold_runtime(), &config, None, &vm).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
             assert!(error.to_string().contains("actual geometry"), "{error}");
+            assert!(error.to_string().contains(&requested), "{error}");
             assert!(
                 error.to_string().contains(if scratch_disk {
                     CAPTURE_SCRATCH
@@ -1761,6 +1766,31 @@ fn a_failed_removal_is_added_to_the_error_unless_the_entry_is_gone() {
     );
     let source = std::error::Error::source(&error).unwrap();
     assert_eq!(source.to_string(), "the original failure");
+}
+
+#[test]
+fn a_created_file_that_cannot_be_removed_is_added_to_the_error() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = || Error::unsupported("the original failure");
+
+    let absent = directory.path().join("absent");
+    let error = remove_created_file(original(), "the activation record", &absent);
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert_eq!(error.to_string(), "the original failure");
+    assert!(std::error::Error::source(&error).is_none());
+
+    let undeletable = directory.path().join(ACTIVATION_RECORD);
+    fs::create_dir(&undeletable).unwrap();
+    let error = remove_created_file(original(), "the activation record", &undeletable);
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    let prefix = format!(
+        "the original failure; cannot remove the activation record {}: ",
+        undeletable.display()
+    );
+    assert!(error.to_string().starts_with(&prefix), "{error}");
+    let source = std::error::Error::source(&error).unwrap();
+    assert_eq!(source.to_string(), "the original failure");
+    assert!(undeletable.is_dir());
 }
 
 #[test]

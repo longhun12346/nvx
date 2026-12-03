@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 use crate::harness::mode;
 use crate::harness::{
     Content, FOREIGN_HYPERVISOR, FOREIGN_HYPERVISOR_REFUSAL, HYPERVISOR, Hosts, LAYER, OPENVMM,
-    Outcome, PROVENANCE, Root, SCRATCH, UUID, canonical, entries, in_parallel, is_hex, json,
+    Outcome, PROVENANCE, Root, SCRATCH, UNRESOLVABLE, UNRESOLVABLE_QUOTED, UUID, canonical,
+    entries, in_parallel, is_hex, json,
 };
 use crate::openvmm::{
     NO_NETWORK, NetworkPolicy, Options, WORKLOAD, assert_endpoint, assert_opened_distro,
@@ -572,6 +573,17 @@ fn configurations() -> Vec<Configuration> {
             },
             |options| options.with("--cpu-profile", ["host"]),
         ),
+        // Each start boots the processors that the provision recorded.
+        configuration(
+            "processors",
+            vec!["--processors", "4"],
+            {
+                let mut config = minimal_config();
+                config["processors"] = json!(4);
+                config
+            },
+            |options| options.with("--processors", ["4"]),
+        ),
         one_share,
         caller,
         several,
@@ -989,6 +1001,22 @@ fn executions() -> Vec<Execution> {
     existing
         .files
         .push(("reports/existing.json", Content::Text("{}\n")));
+    // A `..` cancels the missing directory before it, as the CLI resolves every host path.
+    let mut through_missing = execution(
+        "outcome report through a missing directory",
+        &[
+            "--entrypoint",
+            "/bin/sh",
+            "--arg=-c",
+            "--arg",
+            "exit 5",
+            "--outcome-report",
+            "{root/missing/../reports/exec-through-missing.json}",
+        ],
+        5,
+        "",
+    );
+    through_missing.report = Some(("reports/exec-through-missing.json", "exit", 5));
     vec![
         execution(
             "echo",
@@ -1079,6 +1107,7 @@ fn executions() -> Vec<Execution> {
             "unsupported",
             vec!["outcome report", "{root/missing}"],
         ),
+        through_missing,
     ]
 }
 
@@ -1700,6 +1729,20 @@ fn not_a_directory(root: &Root) {
     assert_eq!(root.snapshot(), before);
 }
 
+/// Every operation fails for a state directory that the host cannot resolve with the I/O error of
+/// its resolution, which names the directory, and creates nothing.
+fn unresolvable_state_directory(root: &Root) {
+    let before = root.snapshot();
+    let mut outcomes = vec![root.nvx(&provision(UNRESOLVABLE, &[]))];
+    for operation in ["start", "exec", "stop", "deprovision"] {
+        outcomes.push(root.nvx(&sandbox::<&str>(operation, UNRESOLVABLE, &[])));
+    }
+    for outcome in &outcomes {
+        assert_refused(root, outcome, "io", &[&format!("{UNRESOLVABLE_QUOTED}: ")]);
+    }
+    assert_eq!(root.snapshot(), before);
+}
+
 /// Deprovision removes the files of NVX, but keeps a state directory that holds another, which it
 /// names.
 fn foreign_file(root: &Root) {
@@ -1839,7 +1882,7 @@ fn concurrent_starts(root: &Root) {
 type Refusal = (&'static str, fn(&Root));
 
 /// The refusals of the lifecycle operations.
-const REFUSALS: [Refusal; 11] = [
+const REFUSALS: [Refusal; 12] = [
     ("operations without a sandbox", operations_without_a_sandbox),
     (
         "refusals of a running sandbox",
@@ -1850,6 +1893,7 @@ const REFUSALS: [Refusal; 11] = [
     ("malformed configuration", malformed_configuration),
     ("unusable guest RAM", unusable_guest_ram),
     ("not a directory", not_a_directory),
+    ("unresolvable state directory", unresolvable_state_directory),
     ("foreign file", foreign_file),
     (
         "dry runs of lifecycle operations",
@@ -2126,6 +2170,27 @@ fn shares_beside_its_own_files_provision_and_start() {
     for operation in ["start", "stop", "deprovision"] {
         root.nvx(&sandbox::<&str>(operation, "{root/control/state}", &[]))
             .assert_silent_success();
+    }
+}
+
+/// A deprovision whose working directory is the sandbox's state directory removes it, as one from
+/// any other directory does, whether `--state-dir` spells the state directory as `.` or in full:
+/// on Windows, which keeps open the current directory of each process, it first moves its own out
+/// of the state directory (microsoft/nvx#2447).
+#[test]
+fn deprovision_removes_the_state_directory_in_which_it_runs() {
+    let root = Root::new();
+    for state in [".", "{root/state}"] {
+        root.nvx(&provision("{root/state}", &[]))
+            .assert_silent_success();
+        let arguments = sandbox("deprovision", &root.expand(state), &["--timeout", "5"]);
+        let output = root
+            .command(&arguments)
+            .current_dir(root.below("state"))
+            .output()
+            .unwrap();
+        Outcome::new(arguments, output).assert_silent_success();
+        assert!(!root.below("state").exists(), "{state}");
     }
 }
 

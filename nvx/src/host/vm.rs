@@ -29,8 +29,9 @@ use crate::guest_restore::{
 };
 use crate::host::config::{
     BlockGeometry, CaptureConfig, ConsoleAttachment, DiskCapture, NetworkConfig, NicConfig,
-    RootConfig, UpperConfig, VmConfig, check_argument_nuls, check_endpoint, console_arguments,
-    fit_process_command_line, reject_disk_path, runtime_arguments,
+    RootConfig, UpperConfig, VmConfig, check_argument_nuls, check_endpoint, check_required_paths,
+    console_arguments, fit_process_command_line, is_invalid_required_path, reject_disk_path,
+    runtime_arguments,
 };
 use crate::host::filesystem;
 use crate::host::network;
@@ -38,7 +39,7 @@ use crate::host::paths::absolute;
 use crate::host::platform;
 use crate::host::report::{self, Report};
 use crate::host::restore::ReadyListener;
-use crate::host::runtime::{Hypervisor, Runtime, RuntimeIdentity};
+use crate::host::runtime::{Hypervisor, Runtime, RuntimeIdentity, differing_parts};
 use crate::host::snapshot::{CaptureContext, HostTime, Snapshot, mib_bytes};
 use crate::host::spawn;
 #[cfg(feature = "cli")]
@@ -141,17 +142,11 @@ impl fmt::Debug for SavedVm {
 /// [`ErrorKind::Io`](crate::ErrorKind::Io), retaining its original I/O source.
 pub fn verify(saved: &SavedVm, runtime: &RuntimeIdentity) -> Result<Process> {
     if saved.runtime != *runtime {
-        let parts: Vec<&str> = saved
-            .runtime
-            .differences(runtime)
-            .iter()
-            .map(|part| part.name())
-            .collect();
         return Err(Error::new(
             crate::ErrorKind::RuntimeMismatch,
             format!(
                 "the saved VM runtime does not match the current runtime, which differs in {}",
-                parts.join(", ")
+                differing_parts(&saved.runtime.differences(runtime))
             ),
         ));
     }
@@ -404,7 +399,7 @@ impl Prepared {
     /// [`MAX_RECORD_BYTES`](crate::guest_restore::MAX_RECORD_BYTES), or arguments that no longer
     /// fit the command line, and with [`ErrorKind::Io`](crate::ErrorKind::Io) when the file
     /// cannot be created, as when it exists, made private, or written, after which it removes
-    /// what it created.
+    /// what it created and adds to the error a removal that fails.
     pub fn supply_activation_record(&mut self, record: &[u8]) -> Result<()> {
         if self.ready.is_none() {
             return Err(Error::unsupported(
@@ -459,8 +454,7 @@ impl Prepared {
         })();
         if let Err(error) = written {
             drop(file);
-            let _ = fs::remove_file(&path);
-            return Err(error);
+            return Err(remove_created_file(error, "the activation record", &path));
         }
         self.arguments = arguments;
         Ok(())
@@ -621,7 +615,7 @@ pub fn create(
     }
     let resolve = |path: &Path| -> Result<PathBuf> {
         // Keep invalid spellings for the renderer's existing required-path checks.
-        if path.as_os_str().is_empty() || path.as_os_str().to_string_lossy().contains('\0') {
+        if is_invalid_required_path(path) {
             return Ok(path.to_owned());
         }
         absolute(path).map_err(|error| {
@@ -766,16 +760,15 @@ pub fn create(
             drop(log);
             drop(ready);
             for path in created.iter().rev() {
-                error = after_removal(error, "created VM entry", path, fs::remove_file(path));
+                error = remove_created_file(error, "created VM entry", path);
             }
             if created_view {
                 error = after_removal(error, "created restore view", &view, fs::remove_dir(&view));
             }
-            Err(after_removal(
+            Err(remove_created_file(
                 error,
                 "the created VM log",
                 &outputs.log,
-                fs::remove_file(&outputs.log),
             ))
         }
     }
@@ -792,16 +785,10 @@ fn restore_arguments(
 ) -> Result<Vec<OsString>> {
     check_endpoint(&outputs.endpoint, "endpoint")?;
     check_endpoint(ready, "restore-ready endpoint")?;
-    for (name, path) in [
+    check_required_paths([
         ("Runtime.openvmm", runtime.openvmm.as_path()),
         ("report", outputs.outcome.as_path()),
-    ] {
-        if path.as_os_str().is_empty() || path.as_os_str().to_string_lossy().contains('\0') {
-            return Err(Error::unsupported(format!(
-                "{name} must name a path without a NUL"
-            )));
-        }
-    }
+    ])?;
     for endpoint in std::iter::once(&outputs.endpoint).chain(outputs.console.as_ref()) {
         if endpoint == ready
             || (runtime.hypervisor == Hypervisor::Whp && endpoint.eq_ignore_ascii_case(ready))
@@ -1172,8 +1159,10 @@ fn capture_disk(
     let actual = crate::host::sandbox::block_geometry(&file, path, "capture disk")?;
     if actual != expected {
         return Err(Error::unsupported(format!(
-            "capture disk {} has actual geometry {actual:?}, not requested {expected:?}",
-            path.display()
+            "capture disk {} has actual geometry {}, not the requested {}",
+            path.display(),
+            actual.describe(),
+            expected.describe()
         )));
     }
     Ok(actual)
@@ -1215,6 +1204,12 @@ fn after_removal(error: Error, what: &str, path: &Path, removal: io::Result<()>)
         .with_source(error),
         _ => error,
     }
+}
+
+/// Removes the file at `path`, which `what` names and which the operation that failed with
+/// `error` created, and adds to `error` a removal that fails, as [`after_removal`] does.
+fn remove_created_file(error: Error, what: &str, path: &Path) -> Error {
+    after_removal(error, what, path, fs::remove_file(path))
 }
 
 /// Refuses an existing output entry without opening, replacing, or removing it.

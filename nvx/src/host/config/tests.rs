@@ -5,6 +5,7 @@ use std::error::Error as _;
 use std::time::Duration;
 
 use super::*;
+use crate::ErrorKind;
 use crate::host::filesystem::{Bind, ExportChild, Owner};
 use crate::host::network::{Access, EgressRule, Protocol};
 use crate::host::runtime::{
@@ -14,7 +15,6 @@ use crate::host::runtime::{
 use crate::protocol::view::MachineIdMode;
 use crate::protocol::{cmdline, parse_host_mapping_count};
 use crate::uuid::Uuid;
-use crate::{ErrorCode, ErrorKind};
 
 /// Returns the path of `name` in a directory that doesn't exist.
 pub(super) fn missing(name: &str) -> PathBuf {
@@ -365,51 +365,6 @@ fn an_export_passes_the_check_of_the_targets_that_its_root_reserves() {
 }
 
 #[test]
-fn invariant_settings_have_one_form() {
-    let settings = Invariants::new()
-        .with("isolation.seccomp", "strict")
-        .unwrap()
-        .with("limits.pids", "512")
-        .unwrap()
-        .with("isolation.seccomp", "relaxed")
-        .unwrap();
-    assert_eq!(settings.len(), 2);
-    assert!(!settings.is_empty());
-    assert_eq!(settings.get("isolation.seccomp"), Some("relaxed"));
-    assert_eq!(settings.get("limits.cpu"), None);
-    assert_eq!(
-        settings.iter().collect::<Vec<_>>(),
-        [("isolation.seccomp", "relaxed"), ("limits.pids", "512")]
-    );
-    let long_name = "a".repeat(Invariants::MAX_NAME_LEN + 1);
-    let long_value = "v".repeat(Invariants::MAX_VALUE_LEN + 1);
-    for (name, value) in [
-        ("", "value"),
-        ("Isolation", "value"),
-        ("1st", "value"),
-        ("with space", "value"),
-        (long_name.as_str(), "value"),
-        ("name", long_value.as_str()),
-        ("name", "line\nbreak"),
-        ("name", "tab\there"),
-        ("name", "é"),
-    ] {
-        let error = Invariants::new().with(name, value).unwrap_err();
-        assert_eq!(error.code(), ErrorCode::Unsupported, "{name:?} {value:?}");
-    }
-    assert!(Invariants::new().with("name", "").is_ok());
-    let mut full = Invariants::new();
-    for index in 0..Invariants::MAX_SETTINGS {
-        full = full.with(&format!("setting{index}"), "1").unwrap();
-    }
-    assert!(full.clone().with("setting0", "2").is_ok());
-    assert_eq!(
-        full.with("another", "1").unwrap_err().message(),
-        "a template holds at most 64 invariant settings"
-    );
-}
-
-#[test]
 fn block_geometries_hold_whole_blocks_of_power_of_two_sizes() {
     let valid = BlockGeometry {
         length: 64 * 1024 * 1024,
@@ -441,26 +396,6 @@ fn block_geometries_hold_whole_blocks_of_power_of_two_sizes() {
         ),
     ] {
         assert_eq!(geometry.problem().as_deref(), Some(expected));
-    }
-}
-
-#[test]
-fn capture_invariants_serde_cannot_bypass_their_checked_form() {
-    let invariants = Invariants::new().with("isolation.mode", "strict").unwrap();
-    assert_eq!(
-        serde_json::from_str::<Invariants>(&serde_json::to_string(&invariants).unwrap()).unwrap(),
-        invariants
-    );
-    for settings in [
-        BTreeMap::from([("Invalid".to_owned(), "value".to_owned())]),
-        BTreeMap::from([("valid".to_owned(), "\n".to_owned())]),
-        (0..=Invariants::MAX_SETTINGS)
-            .map(|index| (format!("setting{index}"), String::new()))
-            .collect(),
-    ] {
-        assert!(
-            serde_json::from_value::<Invariants>(serde_json::to_value(settings).unwrap()).is_err()
-        );
     }
 }
 
@@ -1916,16 +1851,6 @@ fn cold_boot_arguments_refuse_non_raw_block_extensions() {
 }
 
 #[test]
-fn legacy_container_path_preserves_its_extension_policy() {
-    for extension in ["vhd", "vhdx", "vmgs", "iso"] {
-        let name = format!("disk.{extension}");
-        let error = super::reject_container_path(Path::new(&name), &name).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unsupported);
-    }
-    super::reject_container_path(Path::new("disk.vmdk"), "disk.vmdk").unwrap();
-}
-
-#[test]
 fn an_explicit_deny_all_network_keeps_its_nic() {
     let mut config = cold(blockless());
     config.network = Some(NetworkConfig {
@@ -2237,4 +2162,25 @@ fn unreserved_command_line_checks_refuse_only_what_no_launch_takes() {
         "{message}"
     );
     assert!(!message.contains("held in reserve"), "{message}");
+}
+
+#[test]
+fn required_paths_refuse_the_first_empty_or_nul_holding_path_by_name() {
+    let named = Path::new("/runtime/openvmm");
+    assert!(!is_invalid_required_path(named));
+    assert!(is_invalid_required_path(Path::new("")));
+    assert!(is_invalid_required_path(Path::new("/runtime/open\0vmm")));
+    check_required_paths([("Runtime.openvmm", named), ("report", Path::new("/report"))]).unwrap();
+    check_required_paths([]).unwrap();
+    let error = check_required_paths([
+        ("Runtime.openvmm", named),
+        ("Runtime.kernel", Path::new("")),
+        ("report", Path::new("/re\0port")),
+    ])
+    .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert_eq!(
+        error.to_string(),
+        "Runtime.kernel must name a path without a NUL"
+    );
 }

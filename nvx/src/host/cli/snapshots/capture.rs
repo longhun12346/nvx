@@ -14,15 +14,20 @@ use crate::host::cli::args::{Parser, Receiver, Spec, Syntax, choice, integer};
 use crate::host::cli::deadline::{Deadline, RETRY_INTERVAL};
 use crate::host::cli::run::processors;
 use crate::host::cli::sandbox::{
-    Artifacts, HYPERVISORS, MAX_MEMORY_MIB, check_hypervisor, error_with_cause, hypervisor,
+    Artifacts, HYPERVISORS, MAX_MEMORY_MIB, check_hypervisor, error_with_cause,
+    exited_during_startup, hypervisor, wait_for_exit,
 };
-use crate::host::cli::store::{LockedState, StateDir, StateFile, is_random_staging, split_staging};
+use crate::host::cli::session::closes;
+use crate::host::cli::store::{
+    LockedState, StateDir, StateFile, is_random_staging, is_u64_suffix, split_staging,
+};
 use crate::host::cli::{Exit, Result, check_interrupt, io_error, output};
 use crate::host::config::{
     BlockGeometry, Boot, Capacity, CaptureConfig, ConsoleAttachment, DiskCapture, Invariants,
     NetworkConfig, RootConfig, VmConfig,
 };
 use crate::host::network::{Access, NetworkPolicy};
+use crate::host::paths;
 use crate::host::process::{Exited, KILL_TIMEOUT, Process};
 use crate::host::runtime::{LaunchOptions, Runtime};
 use crate::host::sandbox::LOGICAL_BLOCK_SIZE;
@@ -183,7 +188,7 @@ pub(in crate::host::cli) fn parse(arguments: &[String]) -> Result<(Options, Vec<
 pub(in crate::host::cli) fn run(root: Option<&str>, options: Options) -> Result {
     check_hypervisor(options.hypervisor)?;
     {
-        let store = Store::create(Path::new(&options.store_dir))?;
+        let store = create_store(&options)?;
         let deadline = Deadline::after(f64::from(options.timeout));
         let _lock = store.root.lock(deadline)?;
         remove_capture(&store, deadline)?;
@@ -207,13 +212,25 @@ pub(in crate::host::cli) fn run(root: Option<&str>, options: Options) -> Result 
     output::print_stdout("Snapshot captured").map_err(Exit::from_os_error)
 }
 
+/// Creates the store that `--store-dir` names, or opens it if it exists, where the option resolves
+/// as `provision` resolves the state directory that it creates, with [`paths::resolve_to_create`]:
+/// a `..` after a missing directory cancels that directory, and a link names its target, as
+/// `snapshot restore` resolves its `--store-dir`. A path that does not resolve fails as an I/O
+/// error that names it.
+fn create_store(options: &Options) -> Result<Store> {
+    let path = Path::new(&options.store_dir);
+    let store =
+        paths::resolve_to_create(path).map_err(|error| io_error(ErrorCode::Io, &error, path))?;
+    Store::create(&store)
+}
+
 /// Runs a single launch. The spawn callback consumes exactly the journaled preparation.
 fn capture(
     options: &Options,
     runtime: &Runtime,
     spawn: impl FnOnce(Prepared) -> crate::Result<Process>,
 ) -> Result {
-    let store = Store::create(Path::new(&options.store_dir))?;
+    let store = create_store(options)?;
     let deadline = Deadline::after(f64::from(options.timeout));
     // This persistent outer lock protects removal of the inner VM directory and its lock file.
     let _capture_lock = store.root.lock(deadline)?;
@@ -298,19 +315,30 @@ fn capture(
         Ok(exited) => exited,
         Err(Exit::Interrupted) => return Err(Exit::Interrupted),
         Err(error) => {
+            // OpenVMM closes its control session as it ends the VM, as one that refuses its
+            // configuration does: as a start does, the capture lets it exit on its own until the
+            // deadline, and then fails as such a start fails, with OpenVMM's report and log.
+            let ended = error.code() == Some(ErrorCode::Exited);
+            if ended && let Err(Exit::Interrupted) = wait_for_exit(&process, deadline) {
+                return Err(Exit::Interrupted);
+            }
             let now = Instant::now();
-            vm::stop(&process, &outputs, |_| false, now, now + KILL_TIMEOUT)
-                .and_then(|stopped| stopped.report.map(|_| ()))
-                .map_err(|cleanup| {
-                    Exit::error(
-                        cleanup.code(),
-                        format!(
-                            "{}; ending its capture VM failed: {}",
-                            error.message().unwrap_or_default(),
-                            error_with_cause(cleanup).message().unwrap_or_default()
-                        ),
-                    )
-                })?;
+            let cleanup_failed = |cleanup: crate::Error| {
+                Exit::error(
+                    cleanup.code(),
+                    format!(
+                        "{}; ending its capture VM failed: {}",
+                        error.message().unwrap_or_default(),
+                        error_with_cause(cleanup).message().unwrap_or_default()
+                    ),
+                )
+            };
+            let stopped = vm::stop(&process, &outputs, |_| false, now, now + KILL_TIMEOUT)
+                .map_err(cleanup_failed)?;
+            let report = stopped.report.map_err(cleanup_failed)?;
+            if stopped.self_exited && ended {
+                return Err(exited_during_startup(report, None, &outputs.log));
+            }
             return Err(error);
         }
     };
@@ -481,9 +509,7 @@ fn capture_temporary(name: &str) -> bool {
         DESCRIPTION_FILE,
     ]
     .contains(&file)
-        && suffix
-            .parse::<u64>()
-            .is_ok_and(|value| value.to_string() == suffix)
+        && is_u64_suffix(suffix)
 }
 
 /// Uses authentication and the actual held process, never the capture acknowledgement as exit.
@@ -541,12 +567,15 @@ fn request_and_wait(
     }
 }
 
-/// Keeps control failures explicit, including the distinction between timeout and I/O.
+/// Keeps control failures explicit, including the distinction between timeout and I/O. A session
+/// that OpenVMM closed or broke, as it does once it ends, fails with `exited`, as one whose
+/// OpenVMM had exited does.
 fn control_error(error: SessionError) -> Exit {
-    let code = match error {
+    let code = match &error {
         SessionError::TimedOut => ErrorCode::TimedOut,
-        SessionError::Io(_) | SessionError::Refused(_) => ErrorCode::Io,
         SessionError::Closed | SessionError::ProcessExited => ErrorCode::Exited,
+        SessionError::Io(error) if closes(error) => ErrorCode::Exited,
+        SessionError::Io(_) | SessionError::Refused(_) => ErrorCode::Io,
         _ => ErrorCode::Protocol,
     };
     Exit::error(code, format!("capture control failed: {error}"))

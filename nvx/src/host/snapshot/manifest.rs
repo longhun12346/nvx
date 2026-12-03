@@ -10,7 +10,6 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::ops::RangeInclusive;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -20,8 +19,18 @@ use super::wire::{self, Field, Message, WireError};
 use crate::error::{Error, ErrorCode, Result};
 use crate::host::platform;
 use crate::host::process::BootId;
-use crate::host::runtime::Hypervisor;
+use crate::host::runtime::{Hypervisor, SHA256_LEN};
 pub use crate::host::sandbox::geometry::BlockGeometry;
+use crate::net::GUEST_PREFIX_LENGTHS;
+
+mod network;
+mod resources;
+
+use network::{RawNetwork, check_network, decode_network};
+use resources::{
+    check_order, decode_attachment, decode_device, decode_expansion_range, decode_memory_range,
+    decode_topology,
+};
 
 /// Name of the manifest in a snapshot's directory.
 pub const MANIFEST_NAME: &str = "manifest.bin";
@@ -130,9 +139,6 @@ pub(super) const MAX_CPUID_ENTRIES: usize = 1024;
 
 pub(in crate::host) use crate::host::config::PROCESSOR_COUNTS;
 
-/// Bytes of a SHA-256 digest.
-const SHA256_LEN: usize = 32;
-
 /// Bytes of a host or boot identity.
 const HOST_IDENTITY_LEN: usize = 16;
 
@@ -141,11 +147,6 @@ const SNAPSHOT_ID_LEN: usize = 16;
 
 /// Bytes of an Ethernet MAC address, an IEEE 802 EUI-48.
 const MAC_LEN: usize = 6;
-
-/// IPv4 prefix lengths of a NIC: those that OpenVMM's microVM network identity accepts
-/// (`MICROVM_NETWORK_PREFIX_LENGTHS`), since a /31 or /32 network has no address for both the
-/// guest and the gateway beside its network and broadcast addresses.
-const IPV4_PREFIX_LENGTHS: RangeInclusive<u8> = 1..=30;
 
 /// Longest vendor or generation of a CPU profile ID, in bytes. OpenVMM bounds neither; NVX
 /// bounds the words that a manifest and a key carry, well above those of any built-in profile.
@@ -527,7 +528,7 @@ impl Nic {
         {
             return Some("has a NIC without a network profile or a policy mode".to_owned());
         }
-        if !IPV4_PREFIX_LENGTHS.contains(&self.prefix_length)
+        if !GUEST_PREFIX_LENGTHS.contains(&self.prefix_length)
             || self
                 .ipv6
                 .is_some_and(|ipv6| !(1..=128).contains(&ipv6.prefix_length))
@@ -1206,227 +1207,6 @@ fn decode_contract(data: &[u8]) -> Result<RawContract, String> {
     Ok(raw)
 }
 
-/// Decodes `openvmm.snapshot.SnapshotMemoryRange` into its start, length, and file offset.
-fn decode_memory_range(data: &[u8]) -> Result<(u64, u64, u64), String> {
-    let what = "its memory range";
-    let wire = field_error(what);
-    let mut range = (0, 0, 0);
-    decode(data, what, &[1, 2, 3], &[], |field| {
-        let value = field.uint64().map_err(&wire)?;
-        match field.number {
-            1 => range.0 = value,
-            2 => range.1 = value,
-            3 => range.2 = value,
-            _ => unreachable!("the message refuses unknown fields"),
-        }
-        Ok(())
-    })?;
-    Ok(range)
-}
-
-/// Decodes `openvmm.snapshot.SnapshotMemoryExpansionRange`, a range that a restore may add, into
-/// its start and length: it has no file offset.
-fn decode_expansion_range(data: &[u8]) -> Result<(u64, u64), String> {
-    let what = "its memory expansion range";
-    let wire = field_error(what);
-    let mut range = (0, 0);
-    decode(data, what, &[1, 2], &[], |field| {
-        let value = field.uint64().map_err(&wire)?;
-        match field.number {
-            1 => range.0 = value,
-            2 => range.1 = value,
-            _ => unreachable!("the message refuses unknown fields"),
-        }
-        Ok(())
-    })?;
-    Ok(range)
-}
-
-/// Decodes `openvmm.snapshot.SnapshotProcessorTopology`.
-fn decode_topology(data: &[u8]) -> Result<Topology, String> {
-    let what = "its processor topology";
-    let wire = field_error(what);
-    let mut topology = Topology::default();
-    decode(data, what, &[1, 2, 3, 4, 5], &[], |field| {
-        match field.number {
-            1 => topology.sockets = field.uint32().map_err(&wire)?,
-            2 => topology.dies_per_socket = field.uint32().map_err(&wire)?,
-            3 => topology.cores_per_die = field.uint32().map_err(&wire)?,
-            4 => topology.threads_per_core = field.uint32().map_err(&wire)?,
-            5 => topology.apic_ids = field.packed_uint32().map_err(&wire)?,
-            _ => unreachable!("the message refuses unknown fields"),
-        }
-        Ok(())
-    })?;
-    Ok(topology)
-}
-
-/// Decodes `openvmm.snapshot.SnapshotDevice`, the device at `index` of the machine, and returns
-/// it with its order.
-fn decode_device(data: &[u8], index: usize) -> Result<(Device, u32), String> {
-    let what = format!("its device {index}");
-    let wire = field_error(&what);
-    let mut device = Device {
-        stable_id: String::new(),
-        kind: String::new(),
-        state_unit: String::new(),
-        transport: String::new(),
-        ranges: Vec::new(),
-        irq: None,
-        feature_banks: Vec::new(),
-        queue_count: 0,
-        queue_max_sizes: Vec::new(),
-    };
-    let mut order = 0;
-    decode(data, &what, &[1, 2, 3, 4, 6, 7, 8, 9, 10], &[5], |field| {
-        match field.number {
-            1 => device.stable_id = field.text().map_err(&wire)?.to_owned(),
-            2 => device.state_unit = field.text().map_err(&wire)?.to_owned(),
-            3 => device.kind = field.text().map_err(&wire)?.to_owned(),
-            4 => order = field.uint32().map_err(&wire)?,
-            5 => {
-                let range = decode_device_range(field.bytes().map_err(&wire)?, index)?;
-                push_bounded(
-                    &mut device.ranges,
-                    range,
-                    MAX_DEVICE_RANGES,
-                    &format!("the ranges of {what}"),
-                )?;
-            }
-            6 => device.irq = Some(field.uint32().map_err(&wire)?),
-            7 => device.transport = field.text().map_err(&wire)?.to_owned(),
-            8 => device.feature_banks = field.packed_uint32().map_err(&wire)?,
-            9 => device.queue_count = field.uint32().map_err(&wire)?,
-            10 => device.queue_max_sizes = field.packed_uint32().map_err(&wire)?,
-            _ => unreachable!("the message refuses unknown fields"),
-        }
-        Ok(())
-    })?;
-    Ok((device, order))
-}
-
-/// Decodes `openvmm.snapshot.SnapshotDeviceRange`, a range of the device at `index`.
-fn decode_device_range(data: &[u8], index: usize) -> Result<DeviceRange, String> {
-    let what = format!("a range of its device {index}");
-    let wire = field_error(&what);
-    let mut space = String::new();
-    let mut range = DeviceRange {
-        space: AddressSpace::Mmio,
-        start: 0,
-        length: 0,
-    };
-    decode(data, &what, &[1, 2, 3], &[], |field| {
-        match field.number {
-            1 => space = field.text().map_err(&wire)?.to_owned(),
-            2 => range.start = field.uint64().map_err(&wire)?,
-            3 => range.length = field.uint64().map_err(&wire)?,
-            _ => unreachable!("the message refuses unknown fields"),
-        }
-        Ok(())
-    })?;
-    range.space = AddressSpace::parse(&space)
-        .ok_or_else(|| format!("{what} is in the unknown address space {space:?}"))?;
-    Ok(range)
-}
-
-/// Decodes `openvmm.snapshot.SnapshotAttachment`, the host attachment at `index`, which a key does
-/// not hold, so that the form of each of its fields is checked, and returns what a restore reads
-/// of it.
-fn decode_attachment(data: &[u8], index: usize) -> Result<Attachment, String> {
-    let what = format!("its attachment {index}");
-    let wire = field_error(&what);
-    let mut attachment = Attachment::default();
-    decode(data, &what, &[1, 2, 3, 4, 5, 6, 7, 8], &[], |field| {
-        match field.number {
-            1 => attachment.stable_id = field.text().map_err(&wire)?.to_owned(),
-            4 => attachment.reconnect_policy = field.text().map_err(&wire)?.to_owned(),
-            2 | 5 => {
-                field.text().map_err(&wire)?;
-            }
-            3 => {
-                field.boolean().map_err(&wire)?;
-            }
-            6 => {
-                if field.bytes().map_err(&wire)?.len() > MAX_ATTACHMENT_IDENTITY_LEN {
-                    return Err(format!(
-                        "{what} has an identity of more than {MAX_ATTACHMENT_IDENTITY_LEN} bytes"
-                    ));
-                }
-            }
-            7 | 8 => {
-                field.uint64().map_err(&wire)?;
-            }
-            _ => unreachable!("the message refuses unknown fields"),
-        }
-        Ok(())
-    })?;
-    Ok(attachment)
-}
-
-/// The network of the machine contract, as its fields encode it.
-#[derive(Default)]
-struct RawNetwork {
-    /// Field 9.
-    profile: String,
-    /// Field 1.
-    ipv4: u32,
-    /// Field 2.
-    prefix_length: u32,
-    /// Field 3.
-    gateway: u32,
-    /// Field 4.
-    guest_mac: Vec<u8>,
-    /// Field 5.
-    gateway_mac: Vec<u8>,
-    /// Field 6.
-    policy_mode: String,
-    /// Field 7.
-    policy_digest: Vec<u8>,
-    /// Field 8.
-    policy_required: bool,
-    /// Field 10.
-    policy_encoding_version: u32,
-    /// Field 11.
-    ipv6: Vec<u8>,
-    /// Field 12.
-    ipv6_prefix_length: u32,
-    /// Field 13.
-    ipv6_gateway: Vec<u8>,
-}
-
-/// Decodes `openvmm.snapshot.SnapshotMicrovmNetwork`.
-fn decode_network(data: &[u8]) -> Result<RawNetwork, String> {
-    let what = "its network";
-    let wire = field_error(what);
-    let mut raw = RawNetwork::default();
-    decode(
-        data,
-        what,
-        &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
-        &[],
-        |field| {
-            match field.number {
-                1 => raw.ipv4 = field.uint32().map_err(&wire)?,
-                2 => raw.prefix_length = field.uint32().map_err(&wire)?,
-                3 => raw.gateway = field.uint32().map_err(&wire)?,
-                4 => raw.guest_mac = field.bytes().map_err(&wire)?.to_vec(),
-                5 => raw.gateway_mac = field.bytes().map_err(&wire)?.to_vec(),
-                6 => raw.policy_mode = field.text().map_err(&wire)?.to_owned(),
-                7 => raw.policy_digest = field.bytes().map_err(&wire)?.to_vec(),
-                8 => raw.policy_required = field.boolean().map_err(&wire)?,
-                9 => raw.profile = field.text().map_err(&wire)?.to_owned(),
-                10 => raw.policy_encoding_version = field.uint32().map_err(&wire)?,
-                11 => raw.ipv6 = field.bytes().map_err(&wire)?.to_vec(),
-                12 => raw.ipv6_prefix_length = field.uint32().map_err(&wire)?,
-                13 => raw.ipv6_gateway = field.bytes().map_err(&wire)?.to_vec(),
-                _ => unreachable!("the message refuses unknown fields"),
-            }
-            Ok(())
-        },
-    )?;
-    Ok(raw)
-}
-
 /// A sandbox block of the machine contract, as its fields encode it.
 #[derive(Default)]
 struct RawBlock {
@@ -1716,22 +1496,6 @@ fn check_cpu_profile(raw: Option<RawCpuProfile>) -> Result<CpuProfile, Problem> 
     })
 }
 
-/// Checks that the decoded devices `raw` are in their order, and returns them.
-fn check_order(raw: Vec<(Device, u32)>) -> Result<Vec<Device>, Problem> {
-    raw.into_iter()
-        .enumerate()
-        .map(|(index, (device, order))| {
-            if order as usize == index {
-                Ok(device)
-            } else {
-                Err(invalid(format!(
-                    "lists device {index} with the order {order}"
-                )))
-            }
-        })
-        .collect()
-}
-
 /// Checks the decoded sandbox blocks `raw`: a template's read-only `distro`, whose identity is
 /// unbound, then its fresh scratch. Returns their geometries, which [`Machine::problem`] checks.
 fn check_blocks(raw: Vec<RawBlock>) -> Result<(BlockGeometry, BlockGeometry), Problem> {
@@ -1759,55 +1523,6 @@ fn check_blocks(raw: Vec<RawBlock>) -> Result<(BlockGeometry, BlockGeometry), Pr
         physical_block_size: block.geometry.2,
     };
     Ok((geometry(&distro), geometry(&scratch)))
-}
-
-/// Checks the decoded network `raw`, and returns the fixed NIC, which [`Machine::problem`]
-/// checks.
-fn check_network(raw: RawNetwork) -> Result<Nic, Problem> {
-    let mac = |bytes: &[u8]| <[u8; MAC_LEN]>::try_from(bytes).ok();
-    let (Some(guest_mac), Some(gateway_mac)) = (mac(&raw.guest_mac), mac(&raw.gateway_mac)) else {
-        return Err(invalid("has a NIC whose MAC addresses are not 6 bytes"));
-    };
-    let prefix_length = u8::try_from(raw.prefix_length)
-        .map_err(|_| invalid("has a NIC with an invalid prefix length"))?;
-    let ipv6 = match (
-        raw.ipv6.as_slice(),
-        raw.ipv6_prefix_length,
-        raw.ipv6_gateway.as_slice(),
-    ) {
-        ([], 0, []) => None,
-        (address, prefix_length, gateway) => {
-            let (Ok(address), Ok(prefix_length), Ok(gateway)) = (
-                <[u8; 16]>::try_from(address),
-                u8::try_from(prefix_length),
-                <[u8; 16]>::try_from(gateway),
-            ) else {
-                return Err(invalid("has a NIC with an invalid IPv6 identity"));
-            };
-            Some(Ipv6Identity {
-                address: Ipv6Addr::from(address),
-                prefix_length,
-                gateway: Ipv6Addr::from(gateway),
-            })
-        }
-    };
-    let digest = <[u8; SHA256_LEN]>::try_from(raw.policy_digest.as_slice())
-        .map_err(|_| invalid("has a NIC whose policy digest is not 32 bytes"))?;
-    Ok(Nic {
-        profile: raw.profile,
-        guest_mac,
-        gateway_mac,
-        ipv4: Ipv4Addr::from(raw.ipv4),
-        prefix_length,
-        gateway: Ipv4Addr::from(raw.gateway),
-        ipv6,
-        policy: PolicyIdentity {
-            mode: raw.policy_mode,
-            digest,
-            required: raw.policy_required,
-            encoding_version: raw.policy_encoding_version,
-        },
-    })
 }
 
 #[cfg(test)]

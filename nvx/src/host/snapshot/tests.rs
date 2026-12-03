@@ -1462,6 +1462,15 @@ impl RestoreFixture {
         fixture
     }
 
+    /// Makes the snapshot one that `backend` captured, rather than KVM, and the fixture's runtime
+    /// one that restores it under that backend.
+    #[cfg(all(feature = "cli", any(target_os = "linux", windows)))]
+    pub(in crate::host) fn captured_by(&mut self, backend: Hypervisor) {
+        self.snapshot.spec.contract().source_hypervisor = backend.as_str().to_owned();
+        self.runtime.hypervisor = backend;
+        self.write_metadata();
+    }
+
     #[cfg(any(target_os = "linux", windows))]
     pub(in crate::host) fn retime(&mut self, now: super::HostTime) {
         self.now = now;
@@ -1577,6 +1586,7 @@ impl RestoreFixture {
     fn write_metadata(&mut self) {
         let manifest = SnapshotManifest::parse(&self.snapshot.spec.encode()).unwrap();
         let mut context = context();
+        context.hypervisor = manifest.hypervisor();
         let processors = self.snapshot.spec.vp_count;
         context.capture.processors = Capacity {
             boot: u64::from(match manifest.machine.boot_processors {
@@ -1629,6 +1639,16 @@ impl RestoreFixture {
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{field}: {error}");
         assert!(error.message().contains(field), "{field}: {error}");
+    }
+
+    /// Checks that the restore is refused as unsupported with exactly `message`.
+    fn refused_as(&self, message: &str) {
+        let error = self
+            .opened()
+            .accepts(&self.config, &self.runtime, &self.now)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        assert_eq!(error.message(), message);
     }
 }
 
@@ -1836,13 +1856,20 @@ fn snapshot_accepts_refuses_each_image_block_size_mismatch() {
     for logical in [true, false] {
         let mut fixture = RestoreFixture::new(false);
         let block = &mut fixture.snapshot.spec.contract().blocks[0];
+        // The fixture's placeholder has the requested image's block sizes.
+        let image = (block.logical_block_size, block.physical_block_size);
         if logical {
             block.logical_block_size *= 2;
         } else {
             block.physical_block_size *= 2;
         }
+        let placeholder = (block.logical_block_size, block.physical_block_size);
         fixture.write_metadata();
-        fixture.refused("image block sizes");
+        fixture.refused_as(&format!(
+            "snapshot image block sizes differ from the placeholder's: {}-byte logical and \
+             {}-byte physical blocks, not {}-byte logical and {}-byte physical blocks",
+            image.0, image.1, placeholder.0, placeholder.1
+        ));
     }
 }
 
@@ -1851,14 +1878,30 @@ fn snapshot_accepts_refuses_each_scratch_geometry_mismatch() {
     for field in 0..3 {
         let mut fixture = RestoreFixture::new(false);
         let block = &mut fixture.snapshot.spec.contract().blocks[1];
+        // The fixture's dormant scratch has the requested scratch's geometry.
+        let scratch = (
+            block.length,
+            block.logical_block_size,
+            block.physical_block_size,
+        );
         match field {
             0 => block.length *= 2,
             1 => block.logical_block_size *= 2,
             2 => block.physical_block_size *= 2,
             _ => unreachable!(),
         }
+        let dormant = (
+            block.length,
+            block.logical_block_size,
+            block.physical_block_size,
+        );
         fixture.write_metadata();
-        fixture.refused("scratch geometry");
+        fixture.refused_as(&format!(
+            "snapshot scratch geometry differs from the dormant scratch's: {} bytes in {}-byte \
+             logical and {}-byte physical blocks, not {} bytes in {}-byte logical and {}-byte \
+             physical blocks",
+            scratch.0, scratch.1, scratch.2, dormant.0, dormant.1, dormant.2
+        ));
     }
 }
 
@@ -2093,6 +2136,41 @@ fn snapshot_accepts_refuses_every_runtime_identity_part_independently() {
         change(&mut fixture.runtime.identity);
         fixture.refused("runtime identity");
     }
+}
+
+/// A refusal of another runtime identity names the parts that differ as messages list them: by
+/// the names that `IdentityPart` displays, in the order of the identity's fields, joined with
+/// commas.
+#[test]
+fn snapshot_accepts_names_the_runtime_identity_parts_that_differ() {
+    /// Returns the message with which `accepts` refuses the runtime identity that `change` makes
+    /// of the fixture's.
+    fn refusal(change: impl FnOnce(&mut RuntimeIdentity)) -> String {
+        let mut fixture = RestoreFixture::new(false);
+        change(&mut fixture.runtime.identity);
+        let error = fixture
+            .opened()
+            .accepts(&fixture.config, &fixture.runtime, &fixture.now)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        error.message().to_owned()
+    }
+    assert_eq!(
+        refusal(|identity| {
+            identity.openvmm = artifact('d');
+            identity.initramfs = artifact('d');
+        }),
+        "snapshot runtime identity differs in OpenVMM, initramfs"
+    );
+    assert_eq!(
+        refusal(|identity| {
+            identity.openvmm = artifact('d');
+            identity.kernel = artifact('d');
+            identity.initramfs = artifact('d');
+            identity.compatibility = CompatibilityIdentity::new("other-v1").unwrap();
+        }),
+        "snapshot runtime identity differs in OpenVMM, kernel, initramfs, compatibility"
+    );
 }
 
 #[test]

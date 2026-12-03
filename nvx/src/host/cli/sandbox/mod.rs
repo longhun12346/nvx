@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use super::artifacts::{Located, OPENVMM_VARIABLE, locate};
 use super::download::{self, Hold};
 use super::session::ExecRequest;
-use super::{Exit, Result, io_error, output};
+use super::{Exit, Result, io_error, output, warn};
 use crate::ErrorCode;
 use crate::host::artifacts::{Guest, KERNEL_NAME, require_artifact};
 use crate::host::filesystem::{ExportPlan, PlannedExport, ReservedTargets};
@@ -39,17 +39,19 @@ use crate::host::sandbox::options::{SandboxOperation, SandboxOptions, sandbox_mo
 use crate::protocol::export::{EXPORT_DIRECTORY, ExportMode};
 use crate::protocol::root::RootUpper;
 
-pub(crate) use self::lifecycle::ProvisionConfig;
+use self::lifecycle::ProvisionConfig;
 #[cfg(windows)]
 pub(super) use self::lifecycle::remove_abandoned_vm_directories;
-pub(super) use self::lifecycle::{copy_openvmm_outcome, validate_outcome_destination};
+pub(super) use self::lifecycle::{
+    copy_openvmm_outcome, exited_during_startup, validate_outcome_destination, wait_for_exit,
+};
 pub(super) use self::options::sandbox_network;
 pub(super) use self::options::{
-    HYPERVISORS, MAX_MEMORY_MIB, MOUNT_OWNERS, OPTIONS, check_hypervisor, hypervisor, parse,
+    HYPERVISORS, MAX_MEMORY_MIB, OPTIONS, check_hypervisor, hypervisor, mount_owner, parse,
     path_text,
 };
 pub(crate) use self::options::{Options, path_string};
-pub(crate) use self::state::Source;
+pub(super) use self::state::Source;
 use self::state::{NetworkRecord, RecordedDistro, check_images, check_workload};
 
 /// The artifacts of a sandbox, found when an operation first needs them.
@@ -199,7 +201,7 @@ pub(super) fn restore_once(root: Option<&str>, options: Options, source: Source)
     match (restored, removed) {
         (Err(error), Err(removal)) => {
             if let Some(message) = removal.message() {
-                output::print_stderr(&format!("warning: {message}"));
+                warn(message);
             }
             Err(error)
         }
@@ -210,10 +212,8 @@ pub(super) fn restore_once(root: Option<&str>, options: Options, source: Source)
 /// Runs the operation of `options`, recording `source` with the sandbox that it provisions.
 fn run_from(root: Option<&str>, options: Options, source: Option<&Source>) -> Result {
     let operation = options.operation;
-    if !matches!(
-        operation,
-        SandboxOperation::Run | SandboxOperation::Provision
-    ) && (options.layer_format.is_some() || options.ram_upper_percent.is_some())
+    if !operation.launches()
+        && (options.layer_format.is_some() || options.ram_upper_percent.is_some())
     {
         return Err(Exit::error(
             ErrorCode::Unsupported,
@@ -221,22 +221,22 @@ fn run_from(root: Option<&str>, options: Options, source: Option<&Source>) -> Re
         ));
     }
     // A provisioned sandbox starts on the CPU profile that its provision recorded.
-    if !matches!(
-        operation,
-        SandboxOperation::Run | SandboxOperation::Provision
-    ) && options.cpu_profile.is_some()
-    {
+    if !operation.launches() && options.cpu_profile.is_some() {
         return Err(Exit::error(
             ErrorCode::Unsupported,
             "--cpu-profile is only valid for sandbox run or provision",
         ));
     }
+    // A provisioned sandbox starts with the processors that its provision recorded.
+    if !operation.launches() && options.processors.is_some() {
+        return Err(Exit::error(
+            ErrorCode::Unsupported,
+            "--processors is only valid for sandbox run or provision",
+        ));
+    }
     // A sandbox runs on the hypervisor that its run or provision names, which every start of one
     // that this host's operating system cannot run would fail on.
-    if matches!(
-        operation,
-        SandboxOperation::Run | SandboxOperation::Provision
-    ) {
+    if operation.launches() {
         check_hypervisor(options.hypervisor)?;
     }
     if options.ram_upper_percent.is_some() && options.upper != Some(RootUpper::Ram) {
@@ -266,10 +266,10 @@ fn run_from(root: Option<&str>, options: Options, source: Option<&Source>) -> Re
     };
     let environment = checks.check()?;
     let artifacts = Artifacts { root };
-    // A run holds the lock of the downloads into a checkout from before it reads the distro
+    // A run holds the lock of the downloads into a checkout from before it checks the distro
     // layer, which may be a release's, until its VM is ready, so that no download replaces the
     // layer or the artifacts meanwhile. It reports a failure to take it where it decides to
-    // download, after its options. A provision holds it while it reads the layer and records the
+    // download, after its options. A provision holds it while it binds the layer and records the
     // sandbox, where it can take it: it runs no artifact, so it needs no artifact root. Ctrl-C
     // ends the wait for a download, and the command with it.
     let early = match operation {
@@ -280,10 +280,7 @@ fn run_from(root: Option<&str>, options: Options, source: Option<&Source>) -> Re
         },
         _ => None,
     };
-    let launch = if matches!(
-        operation,
-        SandboxOperation::Run | SandboxOperation::Provision
-    ) {
+    let launch = if operation.launches() {
         let rules = options.network.egress_rules()?;
         let mounts = sandbox_mounts(&options.mounts, &options.policy_paths, options.mount_owner)?;
         let layers = options
@@ -333,8 +330,8 @@ fn run_from(root: Option<&str>, options: Options, source: Option<&Source>) -> Re
         if let Some(export) = &export {
             export.check(ReservedTargets::CONTAINER_ROOT)?;
         }
-        // `run` and `provision` verify the distro layer explicitly, at the path given;
-        // `provision` records its binding, which `start` checks without reading the layer again.
+        // `run` and `provision` verify the distro manifest at the path given;
+        // `provision` records its binding, which `start` checks from metadata alone.
         let binding = DistroBinding::verify(&layer)?;
         // The network's policy is checked before anything launches or is recorded.
         sandbox_network(&options.network, &rules)?;
@@ -469,6 +466,7 @@ fn recorded<'a>(
     ProvisionConfig {
         hypervisor: hypervisor(options.hypervisor),
         cpu_profile: options.cpu_profile.as_deref(),
+        processors: options.processors,
         memory_mib: options.memory_mib,
         cmdline: &options.cmdline,
         ram_upper_percent: options.ram_upper_percent,

@@ -229,7 +229,7 @@ and restore) and the runtime state on demand, after waiting for pending
 checks, for CI and test harnesses. Its boot check
 also fails when the kernel's boot-time W+X audit reports a writable and
 executable mapping. `nvx-time exhaustive` runs the CI-only exhaustive check
-(checks X1 to X6 on every online CPU); it reports and exits, and production
+(checks X1 to X7 on every online CPU); it reports and exits, and production
 boots never run it. The
 `--report-only` flag (or the `nvx_time_abi=report-only` kernel command-line
 token) reports violations without powering off, for runs against VMMs that
@@ -387,8 +387,8 @@ host, which remains supported.
 The inventory was built from the configuration that CI's kernel build
 resolved before it existed, which set 1,131 symbols, 1,055 of them `y` and
 503 with a prompt: it keeps what an NVX component, contract, or workload
-needs, and leaves the rest off (#344). The generated configuration sets 767
-symbols: 174 inventory settings and 593 derived ones, 52 of which have a
+needs, and leaves the rest off (#344). The generated configuration sets 781
+symbols: 173 inventory settings and 608 derived ones, 53 of which have a
 prompt. The checked-in file had also drifted from what `olddefconfig`
 resolved: it omitted 130 symbols that the build set, such as the wireless and
 Ethernet vendor menus, and listed four that the build never set, among them
@@ -639,7 +639,8 @@ and their target's runtime: musl and LLVM's `libunwind` on Linux, and the
 Microsoft C runtime on Windows.
 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) lists each of these with
 its license, and the crates at the versions that the lockfile pins. Unit tests
-in `scripts/test_nvx_tools.py` fail when the lockfile gains a crate that they
+in [test_nvx_build_constants.py](../scripts/test_nvx_build_constants.py)
+fail when the lockfile gains a crate that they
 do not classify as linked into `bin/nvx` or not, or when the notices lack a
 linked crate at its pinned version or a runtime that the binaries link. Release
 packages ship the notices, and
@@ -724,12 +725,13 @@ The project source archive includes `nvx` and excludes its generated
 `target/` tree.
 `SHA256SUMS` has sorted `SHA256  relative/path` entries using POSIX separators
 for every packaged file, including `SOURCE-MANIFEST.json`, except
-`SHA256SUMS` itself.
+`SHA256SUMS` itself. It uses LF line endings, including after the final entry,
+on every platform.
 
 ## Building the packaged Linux source
 
 The Linux corresponding-source archive contains the patched
-`linux-6.18.38/` tree and the exact `vmlinux.config` used for the distributed
+`linux-7.3.7/` tree and the exact `vmlinux.config` used for the distributed
 kernel.
 
 On a Linux host with the kernel build dependencies installed, run from the
@@ -738,8 +740,8 @@ archive root:
 ```bash
 mkdir build
 cp vmlinux.config build/.config
-make -C linux-6.18.38 O="$PWD/build" olddefconfig
-make -C linux-6.18.38 O="$PWD/build" -j"$(nproc)" vmlinux
+make -C linux-7.3.7 O="$PWD/build" olddefconfig
+make -C linux-7.3.7 O="$PWD/build" -j"$(nproc)" vmlinux
 ```
 
 The normal repository workflow performs the same build through

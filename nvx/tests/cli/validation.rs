@@ -4,7 +4,7 @@
 
 use crate::harness::{
     Content, FOREIGN_HYPERVISOR, FOREIGN_HYPERVISOR_REFUSAL, Hosts, LAYER, Outcome, Root, SCRATCH,
-    UUID, in_parallel,
+    UNRESOLVABLE, UNRESOLVABLE_QUOTED, UUID, in_parallel,
 };
 use crate::lifecycle::{provision, sandbox};
 
@@ -22,9 +22,9 @@ const MANIFEST: &str = "distro.erofs.manifest.json";
 const SYSTEMD_MANIFEST: Content = Content::Text(
     r#"{"format": 1, "artifact": "distro.erofs", "artifact_sha256": "8a475efd5fd711d481a9a19de6d12b88dff0cd81cb8135ffcd5b65b062c7bf04", "packages": [{"name": "busybox", "version": "1"}, {"name": "systemd", "version": "1"}]}"#,
 );
-/// A manifest of another layer than the distro layer of a root, whose digest it names.
+/// A manifest that names another layer than the distro layer of a root.
 const MISMATCHED_MANIFEST: Content = Content::Text(
-    r#"{"format": 1, "artifact": "distro.erofs", "artifact_sha256": "0000000000000000000000000000000000000000000000000000000000000000", "packages": []}"#,
+    r#"{"format": 1, "artifact": "other.erofs", "artifact_sha256": "8a475efd5fd711d481a9a19de6d12b88dff0cd81cb8135ffcd5b65b062c7bf04", "packages": []}"#,
 );
 /// A manifest of the distro layer of a root without its packages.
 const PACKAGELESS_MANIFEST: Content = Content::Text(
@@ -453,6 +453,20 @@ fn sandbox_refusals() -> Vec<Refusal> {
                 "host",
             ],
             &["--cpu-profile", "run or provision"],
+        ),
+        // A provisioned sandbox starts with the processors that its provision recorded.
+        refusal(
+            "processors outside run",
+            "unsupported",
+            [
+                "sandbox",
+                "start",
+                "--state-dir",
+                "{root/state}",
+                "--processors",
+                "4",
+            ],
+            &["--processors", "run or provision"],
         ),
         refusal(
             "policy file with rules",
@@ -1016,6 +1030,36 @@ fn run_refusals() -> Vec<Refusal> {
                 "{root/state}",
             ],
             &["{root/missing}"],
+        ),
+        // A store or state directory that the host cannot resolve fails with the I/O error of its
+        // resolution, which names it.
+        refusal(
+            "run: restore from a store that cannot be resolved",
+            "io",
+            [
+                "run",
+                "--restore-snapshot",
+                "base",
+                "--store-dir",
+                UNRESOLVABLE,
+                "--state-dir",
+                "{root/state}",
+            ],
+            &[UNRESOLVABLE_QUOTED],
+        ),
+        refusal(
+            "run: restore into a state directory that cannot be resolved",
+            "io",
+            [
+                "run",
+                "--restore-snapshot",
+                "base",
+                "--store-dir",
+                "{root/store}",
+                "--state-dir",
+                UNRESOLVABLE,
+            ],
+            &[UNRESOLVABLE_QUOTED],
         ),
         // The restore's sandbox needs a directory that the run creates, outside the store, and
         // removes once it ends.

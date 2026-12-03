@@ -159,7 +159,7 @@ share; version 2's own tests pin its frames.
 
 ### `nvx::protocol::cmdline`
 
-The kernel command line as Linux 6.18 reads it, for the readers that need the
+The kernel command line as Linux 7.3 reads it, for the readers that need the
 kernel's view of it: `parameters` splits it into `Parameter`s as `parse_args`
 and `next_arg` do, at the bytes that `is_space` accepts, with double quotes, up
 to a NUL or `--`, and `Parameter::is_named` compares names as `parameq` does,
@@ -209,7 +209,8 @@ init, and no `nvx_share=` token, which binds a live share. It returns the
 The host's mapping table on the wire, which `nvx::protocol` re-exports: the
 `HostMap` entries that `encode_maps_payloads` encodes into `MAPS` payloads of
 at most the caller's length, 1 to `MAX_HOST_MAPPINGS` entries in all, each path
-at most `MAX_MAP_PATH_BYTES` bytes, and the decoders of a payload,
+at most `MAX_MAP_PATH_BYTES` bytes, and the decoders of a payload, which both
+refuse a payload that announces more than `MAX_HOST_MAPPINGS` entries:
 `decode_maps_payload`, which reads its paths as UTF-8, and
 `decode_guest_maps_payload`, which reads them as a Linux guest's bytes. The
 `nvx_maps=` boot token, `nvx::protocol::MAPS_TOKEN`, announces how many
@@ -385,7 +386,11 @@ boot tokens and the protocol that they read, which NVX compares and never
 interprets: a caller changes it whenever it can no longer drive the guests that
 it started under the earlier one. `differences` names the `IdentityPart`s in
 which two identities differ. A caller saves it with each VM, in a `SavedVm`,
-which `vm::verify` checks against the current one.
+which `vm::verify` checks against the current one. The messages that list the
+parts that differ, such as the refusals of `vm::verify` and
+`Snapshot::accepts`, name them as `IdentityPart` displays them, `OpenVMM`,
+`kernel`, `initramfs`, and `compatibility`, in the order of the identity's
+fields, joined with commas.
 
 `Hypervisor` names the hypervisor that OpenVMM runs a VM on: KVM or MSHV on
 Linux, or WHP on Windows. It displays, parses, and serializes as its OpenVMM
@@ -515,10 +520,10 @@ the connection opened, a `PeerMismatch` of the endpoint's server, a capability
 that the VM `Rejected`, a session that the VM `Closed` or `Reset`, a `Protocol`
 that the VM broke, another `Io` failure, or a connection that an earlier
 failure `Ended`. `ConnectionError::is_lost` tells a closed or reset session,
-after which the caller may connect again. It keeps its description and its
-original cause, and converts into the crate's `Error`, whose source it then is:
-`TimedOut`, `Exited`, and `Io` keep their kinds, and any other failure is
-`Protocol`.
+after which the caller may connect again. It keeps its description and the
+original cause of a failure that has one, which an `Exited` failure does not,
+and converts into the crate's `Error`, whose source it then is: `TimedOut`,
+`Exited`, and `Io` keep their kinds, and any other failure is `Protocol`.
 
 `Console::connect`, or `Launched::console`, connects to the boot console of a
 VM launched with a `ConsoleAttachment::Listener`, with the same check of the
@@ -565,13 +570,15 @@ NIC's presence, and its address, which an unnamed address inherits; the boot
 console's attachment, a listener for a console captured as one, and a listener
 or none for one captured disconnected; and the same backend, CPU profile, and
 runtime identity. Its refusals are `Unsupported`, and a time contract that is
-not eligible at `now` is `Unavailable`. `Snapshot::accepts_configuration`,
-internal to `nvx::host`, makes those of these checks that the configuration
-and the snapshot decide alone, all but the backend, CPU profile, runtime
-identity, and time, so that `snapshot restore` can refuse them before it
-provisions anything. `Snapshot::nic` returns the captured
-NIC's presence and address, never a network policy: each restore supplies its
-own.
+not eligible at `now` is `Unavailable`. The refusal of another runtime identity
+names the parts that differ, as `vm::verify` does.
+`Snapshot::accepts_configuration`, internal to `nvx::host`, makes those of
+these checks that the configuration and the snapshot decide alone, all but the
+backend, CPU profile, runtime identity, and time, and
+`Snapshot::accepts_hypervisor`, also internal, the backend's check alone, so
+that `snapshot restore` can refuse them before it provisions anything.
+`Snapshot::nic` returns the captured NIC's presence and address, never a
+network policy: each restore supplies its own.
 
 `SnapshotManifest::read` reads the `manifest.bin` that OpenVMM wrote for a
 capture, strictly: of the snapshot ID that OpenVMM's SaveVM records, which a
@@ -670,7 +677,10 @@ runtime's files and the VM's outputs, and `process_command_line_units` and
 `fit_process_command_line` count and check the Windows command line of any
 program against `PROCESS_COMMAND_LINE_LIMIT`; the module's private
 `command_line` submodule holds them, with the Windows quoting rules that they
-count. `COMMAND_LINE_BUDGET` is the
+count. Its private `disk_path` submodule holds the refusals of a block
+device's path that OpenVMM could not attach as the requested raw image: one
+with a comma, a semicolon, or unbalanced brackets, or with the extension of a
+container format. `COMMAND_LINE_BUDGET` is the
 1,024-byte x86 kernel command-line budget, including the terminating NUL.
 
 A capture's `CaptureConfig` gives the processors and the memory that its VM
@@ -682,7 +692,9 @@ interpreting them. `CaptureConfig::check` checks it without reading the host,
 and `CaptureConfig::identity` returns the `CaptureIdentity` that names the
 snapshots of a capture of a `VmConfig` on a `Runtime`: a SHA-256 digest of what
 tells captures apart, from the values alone. The module's private `identity`
-submodule holds that identity and the digest that makes it.
+submodule holds that identity and the digest that makes it, and its private
+`invariants` submodule holds `Invariants`, with the check of a setting's name
+and value that the snapshot key applies too.
 
 ### `nvx::host::restore`
 
@@ -1089,22 +1101,21 @@ file, that each refusal names, a fragment of its reason, and its error code.
 
 ## Distro bindings
 
-Three separate checks guard the distro layer of a sandbox, and only explicit
-verification reads it. The bindings and the seals that they record are private
-to the crate, for the CLI:
+The control plane verifies the distro layer's SHA-256 digest against its
+trusted manifest before staging it. Three sandbox checks operate without
+reading the layer's contents. Their bindings and seals are private to the
+crate, for the CLI:
 
 - `options::validate_sandbox_entrypoint` refuses the entrypoints of systemd,
   which the sandbox security profile does not run. Every launch applies it,
   whether or not the layer has a manifest, and it reads nothing.
-- `DistroBinding::verify` verifies the layer explicitly. With a manifest,
-  `LAYER.manifest.json`, beside the layer, it reads the manifest, hashes the
-  whole layer, compares the digest with the manifest's `artifact_sha256`, and
-  then refuses a `systemd` package, in the order and with the messages of
-  `nvx.py`. The manifest's `artifact` must name the layer as the host compares
-  file names: on Windows, whose file names ignore case, in any case, of letters
+- `DistroBinding::verify` seals the layer and reads its manifest,
+  `LAYER.manifest.json`, if present. It requires `artifact_sha256` to be 64
+  lowercase hexadecimal digits but does not recompute it. It checks the package
+  list and refuses a `systemd` package. The manifest's `artifact` must name
+  the layer as the host compares file names: on Windows, in any case, of letters
   beyond ASCII too, and exactly elsewhere. A layer without a manifest passes
-  unread. It reads each file through the file that it opened, and fails if the
-  file's metadata changed meanwhile.
+  unread. Verification fails if the manifest's metadata changes while it is read.
 - `DistroBinding::check` compares the layer and its manifest with a binding
   from their metadata alone, and returns the layer, open, as a
   `CheckedDistro`. It never reads, maps, or hashes either file.
@@ -1139,7 +1150,7 @@ Windows an owned handle that denies other opens for writing or deleting the
 layer, so that nothing modifies, renames, or replaces it while it is held.
 Read-only opens, such as OpenVMM's open of a sandbox's layer, share it.
 
-`nvx sandbox run` and `provision` verify the distro layer in their
+`nvx sandbox run` and `provision` check the distro manifest in their
 preflight, at the path given. `provision` records the layer at its resolved
 path, as it records every path, with the binding of the layer there, under
 `distro_binding` in `config.json`. When the path given is a link to a layer of
@@ -1382,9 +1393,9 @@ U+FFFD, as on Python's console streams. An error that `sandbox exec` reports
 after the workload's output still starts a line of its own, even when the
 workload left its standard error without a line end. Each error is one line: a
 line break in a value that its message names, such as a path, prints as `\n` or
-`\r`. A warning names a failure that does not end the command, such as that of
-a guest shutdown that a stop requests, by its message, in which a line break
-prints as `\n` or `\r` too, as in
+`\r`. So is each warning, `warning: MESSAGE`, as when it names a failure that
+does not end the command, such as that of a guest shutdown that a stop
+requests, by its message, as in
 `warning: managed guest shutdown failed: managed control endpoint closed`.
 
 Usage errors and help start with the usage of the parser, on one line, such as
@@ -1394,7 +1405,11 @@ which take many options, name them `[OPTIONS]`, as in
 names the parser after the usage, as in `nvx run: error[CODE]: MESSAGE`.
 
 `snapshot capture NAME --store-dir PATH` captures a blockless VM before any
-layered root or workload exists. It journals the launch before spawning,
+layered root or workload exists. It resolves `PATH` by the rules of the
+[sandbox input contract](#sandbox-input-contract) for host paths, as
+`provision` resolves a new state directory and `snapshot restore` its own
+`--store-dir`, so `missing/../store` names `store` and a link names its
+target. It journals the launch before spawning,
 requests capture through authenticated NVXC, and requires that VM's timely
 exit before finishing and publishing exactly the strict snapshot's three
 entries. With `--net IPV4/PREFIX`, the VM has a NIC at that address under the
@@ -1422,9 +1437,11 @@ them before anything is provisioned. Before it records the sandbox,
 `Snapshot::accepts_configuration` checks it with the processors that each
 start restores, such as memory outside the snapshot's range, an image longer
 than its placeholder, or a scratch image of another geometry than its dormant
-scratch's, which every start would refuse; each start checks again, with the
-runtime and the time, since the store may hold another snapshot of the name by
-then. A restore's guest accepts only a fresh
+scratch's, and a hypervisor other than the snapshot's backend, as
+`Snapshot::accepts_hypervisor` checks the one that each start takes from the
+sandbox's configuration: every start would refuse them; each start checks
+again, with the rest of the runtime and the time, since the store may hold
+another snapshot of the name by then. A restore's guest accepts only a fresh
 upper, so a later start refuses a scratch image once an earlier start has
 created its view, as each start does before its guest can use the image. Each
 start holds the snapshot's exclusive lock from before it links the snapshot's
@@ -1442,7 +1459,11 @@ extracted release, with them in `guest/` and `bin/`.
 
 - `--root PATH` names the root, as `nvx.py`, which knows its repository root,
   passes it. A directory that holds `bin/openvmm[.exe]`, `guest/vmlinux`, or
-  `guest/initramfs.cpio.gz` is a release, and any other is a checkout.
+  `guest/initramfs.cpio.gz` is a release, and any other is a checkout. A root
+  that cannot be made absolute, such as an empty `--root` or, on Linux, a
+  relative one in a working directory that was removed, fails with the code
+  `unavailable`, naming the path as given and why, as in
+  `cannot resolve "": cannot make an empty path absolute`.
 - Without `--root`, the root is the release whose `bin/` holds the executable,
   as for a release's `bin/nvx[.exe]`, or the checkout whose `nvx/target/`
   holds it at any depth, as after `cargo build`. On Windows, whose paths ignore
@@ -1454,8 +1475,9 @@ extracted release, with them in `guest/` and `bin/`.
   the command fails and asks for `--root`.
 - The `NVX_OPENVMM` environment variable names an OpenVMM executable to run
   instead of the root's, such as `nvx-fake-openvmm` in tests. A relative path is
-  relative to the working directory. A managed `start` refuses it, since the
-  root's install metadata identifies the root's own OpenVMM alone; see
+  relative to the working directory, and one that cannot be made absolute fails
+  as such a root does. A managed `start` refuses it, since the root's install
+  metadata identifies the root's own OpenVMM alone; see
   [Runtime identity](#runtime-identity). On Windows, it cannot name a batch
   file, which Windows would run through `cmd.exe`, reading OpenVMM's arguments
   as shell syntax: `run` refuses it.
@@ -1643,6 +1665,12 @@ next cold boot removes the VM directory that one that was terminated left.
   OpenVMM attributes to the share that holds them, and which must be absolute
   with several shares, or a shared file, unlike those of `sandbox`, which apply
   to the `--mount` before them.
+- A cold boot refuses an `nvx_sandbox` token of `--cmdline`, with or without a
+  value and in any dash spelling, before it launches anything and with
+  `--dry-run` too. `nvx_sandbox=1` hands the guest to `nvx-init`, the init of
+  the layered root that only [`sandbox`](#sandbox) boots, which needs the
+  root's boot tokens, and a cold boot renders none, so that every launch with
+  it would fail in the guest.
 - After OpenVMM exits with a status other than 0 from a cold boot, on a host
   whose CPU no built-in CPU profile serves, it prints guidance to standard
   error: what `--cpu-profile auto` does on that CPU, and, on an Intel or AMD
@@ -1687,8 +1715,9 @@ before them.
   runs in a job object that only the run holds, which ends OpenVMM once it
   closes, so that the VM never outlives the run, whatever ends the run, and in
   the jobs of `nvx` that keep their processes' children; the next run removes
-  the VM directory that a run that was terminated left, once no process holds
-  its log, which a run holds until it returns and its OpenVMM until it exits.
+  the VM directory that a terminated run left once no process has its log
+  open for reading or writing. Checking the log does not block a concurrent
+  run from deleting it.
 - `provision` records the sandbox in its state directory. On Linux, it first
   refuses a state directory in which OpenVMM could not take the sockets of the
   sandbox's starts, which each `start` would refuse: one whose resolved path
@@ -1707,7 +1736,9 @@ before them.
   "exec", "status_code": STATUS}, "schema_version": 1}`. `stop` shuts the VM
   down and prints nothing, but for a warning when it terminates a VM of another
   [runtime identity](#runtime-identity). `deprovision` removes the state
-  directory.
+  directory, also one in which it runs: on Windows, which keeps open the
+  current directory of each process, it first moves its own to the state
+  directory's parent.
 
 The state directory is the CLI's own [store](src/host/cli/store/mod.rs) of the
 sandbox, which keeps the runtime records of its VM, and `config.json` is the
@@ -1723,7 +1754,7 @@ provision it again:
 
 | File | Contents |
 | --- | --- |
-| `config.json` | The provisioned sandbox, in format 10 only: `image` holds its format, path and identity; `upper` is tagged as scratch with its path or RAM with `max_memory_percent`. `distro_binding` binds the image, and `scratch_binding` binds scratch or is `null` for RAM. The export is typed, `null` when absent, and holds paths only; `export_pins`, `null` without an export, holds the identities of the export's denied and mapped objects that a workload could move, which each start checks before it launches the export, and a configuration without it is refused with the advice to deprovision the sandbox and provision it again. `network`, `null` without `--net`, holds `--net`, `--network-egress`, `--network-ingress`, `--host-loopback`, `--network-proxy`, each `null` when not given, and the `--host-loopback-forward` options, as given, with the egress rules in OpenVMM's form, from a policy file's compile if one was given. A sandbox provisioned with `--cpu-profile` records that CPU profile under `cpu_profile`, which each start requests of OpenVMM; one provisioned without it records none, and its cold starts take OpenVMM's default, `auto`, while the starts of a restored sandbox take its snapshot's profile. A sandbox that `snapshot restore` provisioned also records its snapshot's name under `source_snapshot`, the absolute path of the snapshot's store under `source_store`, and the program and arguments of the workload that each restore runs under `workload`; one that boots cold records none of them. An atomic pretty-JSON write uses mode 0600, and start reads the same strict typed fields without a legacy reader. |
+| `config.json` | The provisioned sandbox, in format 10 only: `image` holds its format, path and identity; `upper` is tagged as scratch with its path or RAM with `max_memory_percent`. `distro_binding` binds the image, and `scratch_binding` binds scratch or is `null` for RAM. The export is typed, `null` when absent, and holds paths only; `export_pins`, `null` without an export, holds the identities of the export's denied and mapped objects that a workload could move, which each start checks before it launches the export, and a configuration without it is refused with the advice to deprovision the sandbox and provision it again. `network`, `null` without `--net`, holds `--net`, `--network-egress`, `--network-ingress`, `--host-loopback`, `--network-proxy`, each `null` when not given, and the `--host-loopback-forward` options, as given, with the egress rules in OpenVMM's form, from a policy file's compile if one was given. A sandbox provisioned with `--cpu-profile` records that CPU profile under `cpu_profile`, which each start requests of OpenVMM; one provisioned without it records none, and its cold starts take OpenVMM's default, `auto`, while the starts of a restored sandbox take its snapshot's profile. A sandbox provisioned with `--processors` records that processor count under `processors`, with which each start boots it; one provisioned without it records none, and its cold starts boot 1 processor, while the starts of a restored sandbox boot the processors that its snapshot had online. A sandbox that `snapshot restore` provisioned also records its snapshot's name under `source_snapshot`, the absolute path of the snapshot's store under `source_store`, and the program and arguments of the workload that each restore runs under `workload`; one that boots cold records none of them. An atomic pretty-JSON write uses mode 0600, and start reads the same strict typed fields without a legacy reader. |
 | `sandbox.lock` | The store's lock, which serializes the lifecycle transitions |
 | `exec.lock` | The exec lock, which an `exec` holds from before it finds the running VM until its workload ends, so that one `exec` at a time runs in the sandbox; it stays from the first `exec` until `deprovision` |
 | `launch.json` | The store's journal of a start in progress, or of one that was interrupted |
@@ -1969,6 +2000,13 @@ intended changes of behavior.
   profile can run a managed sandbox on a host profile, where `nvx.py` always
   took OpenVMM's default, `auto`. The other operations, and `snapshot restore`,
   whose snapshot fixes the profile, refuse it.
+- `sandbox run` and `provision` take `--processors`, which `nvx.py sandbox`
+  lacked, with the choices of `run --processors`, 1, 2, 4, or 8, as written;
+  any other is a usage error, and a start refuses a record that holds one as
+  malformed. `provision` records it, and each `start` boots the sandbox with
+  it, where every cold boot of a sandbox had 1 processor. The other
+  operations, and `snapshot restore`, whose snapshot fixes the processors that
+  each restore has online, refuse it.
 
 ### Test hooks
 
@@ -2102,7 +2140,7 @@ has.
 | --- | --- | --- |
 | `unavailable` | `Unavailable` | A dependency is missing or unusable, other than as a finer code says: install metadata, the hypervisor, a release, a distro layer or scratch image that the request names, or a host that NVX does not support |
 | `unsupported` | `Unsupported` | NVX refuses the request: options that it cannot combine, a value that it does not accept, or a policy that it cannot represent or enforce. The message names the option or field |
-| `exited` | `Exited` | OpenVMM exited, as when a start fails, whose message names the category and status of OpenVMM's outcome report when it has one, and, for an OpenVMM that failed on its own, ends with the end of OpenVMM's log |
+| `exited` | `Exited` | OpenVMM exited, as when a start or a capture fails, whose message names the category and status of OpenVMM's outcome report when it has one, and, for an OpenVMM that failed on its own, ends with the end of OpenVMM's log |
 | `still-running` | `StillRunning` | The exit of a VM's process could not be confirmed, as by a stop or after a start whose launch failed, so the VM may still run; the message says that a process that the stop's termination reached is stuck exiting |
 | `io` | `Io` | A host I/O operation failed, or state that NVX recorded on the host is unreadable or malformed |
 | `not-found` | `NotFound` | Other state that the operation names does not exist on the host |
@@ -2505,7 +2543,7 @@ forwards absolute policy paths independently of option order, for OpenVMM to
 attribute by containment.
 
 The tests of the kernel command line take their expectations from the C code
-with which Linux 6.18 reads it
+with which Linux 7.3 reads it
 ([microsoft/nvx#723](https://github.com/microsoft/nvx/issues/723)), which
 `protocol::cmdline::model` transcribes for the tests: `isspace`, `next_arg`,
 and the loop of `parse_args`, which split the command line into parameters,

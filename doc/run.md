@@ -1070,7 +1070,7 @@ executions that nvx-init runs. Before any other check, it requires:
 - empty inheritable, permitted, effective, bounding, and ambient capability
   sets and `NoNewPrivs: 1`;
 - mount, PID, and UTS namespaces other than the guest's initial ones, whose
-  inode numbers Linux 6.18 fixes in its UAPI, with the workload as PID 1 of its
+  inode numbers Linux 7.3 fixes in its UAPI, with the workload as PID 1 of its
   PID namespace and the `--hostname` value as its host name;
 - exactly one mount at each of `/`, `/proc`, `/sys`, `/dev`, `/dev/pts`, and
   `/dev/shm`, none of which propagates to another namespace: an overlay root
@@ -1149,7 +1149,11 @@ integer `1` (not `true`, `1.0`, or an object); non-finite numbers, numbers
 beyond the range of a double, and unpaired surrogate escapes are refused even in
 unused fields, no object may repeat a field, and arrays and objects nest at most
 32 deep, whatever features of `serde_json` other crates of a build enable. The
-artifact name, SHA-256 digest, and package metadata still bind it to the layer.
+control plane must verify the layer against the trusted manifest's
+`artifact_sha256` before staging it and keep both files read-only. NVX checks
+that the digest is 64 lowercase hexadecimal digits, the artifact name matches
+the layer, and the package list satisfies the distro policy. It does not read
+the layer to recompute the digest.
 On Windows, whose file names ignore case, the artifact name matches the layer's
 in any case, of letters beyond ASCII too, as Windows compares file names, so a
 `--layer` path may spell the name in another case.
@@ -1756,14 +1760,14 @@ nvx/target/release/nvx sandbox deprovision \
   --state-dir /run/user/1000/nvx-example
 ```
 
-`provision` verifies the distro layer as `run` does, hashing it against its
-manifest when one sits beside it, and records the layer's binding in the
-configuration: its identity and metadata, its manifest's, or the manifest's
-absence, and the distro policy that accepted it. It records the layer at its
-resolved path, so for a layer given through a link to another name, it also
-verifies the manifest beside the link's target. `start` checks the binding
-from metadata alone, without reading the layer again, and refuses a layer or
-manifest that was replaced, modified, added, or removed since `provision`.
+`provision`, including when `snapshot restore` provisions a fresh sandbox,
+checks the manifest as `run` does, without hashing the layer. It records the
+layer's binding in the configuration: its identity and metadata, its manifest's,
+or the manifest's absence, and the distro policy that accepted it. It records
+the layer at its resolved path, so for a layer given through a link to another
+name, it also verifies the manifest beside the link's target. `start` checks
+the binding from metadata alone, without rereading the manifest, and refuses a
+layer or manifest that was replaced, modified, added, or removed since `provision`.
 `provision` and `start` refuse a manifest path
 that they cannot look up, as through a link loop, rather than take it for no
 manifest, unless the manifest's name is longer than the layer's file system
@@ -1810,7 +1814,8 @@ alone exceed the 32,767 characters of a Windows command line, a limit that NVX
 applies on every host. For a sandbox of
 [`snapshot restore`](usage.md#snapshot-restore), it also refuses a
 `--memory-mib`, an image, or a scratch image that the snapshot cannot restore,
-which every `start` would refuse while the store holds that snapshot.
+and a hypervisor other than the backend that captured the snapshot, which
+every `start` would refuse while the store holds that snapshot.
 
 `provision` also binds the scratch image: its identity, kind, and length,
 which the VM's writes leave unchanged. `start` checks the binding from
@@ -1840,6 +1845,14 @@ it boots on OpenVMM's default, `auto`, and one that
 [`snapshot restore`](usage.md#snapshot-restore) provisioned on its snapshot's
 profile; `start` takes no `--cpu-profile` of its own, so changing a sandbox's
 profile means deprovisioning it and provisioning it again.
+
+`provision` also records the processor count of `--processors`, 1, 2, 4, or 8,
+if given, with which each `start` boots the sandbox, as `nvx run --processors`
+boots its guest; a sandbox provisioned without it boots with 1. A sandbox that
+[`snapshot restore`](usage.md#snapshot-restore) provisioned takes no
+`--processors`: each of its starts keeps the processors that the snapshot had
+online. `start` takes no `--processors` of its own, so changing a sandbox's
+processors means deprovisioning it and provisioning it again.
 
 Lifecycle transitions fail closed: `start` rejects a sandbox that is already
 running; `exec` and `stop` require a live OpenVMM process; and `deprovision`
@@ -1890,7 +1903,12 @@ finds it held tries again until `--wait` seconds, 60 by default, have passed,
 and then fails with `sandbox-busy`. `stop` takes no exec
 lock, so it proceeds while a workload runs. A provisioned state directory keeps
 `sandbox.lock`, and `exec.lock` from its first `exec` on, and `deprovision`
-removes them with NVX's other files. A
+removes them with NVX's other files. These include the staging files through
+which NVX replaces its files, which a write that is interrupted leaves, and
+which `start`, `stop`, and `deprovision` remove: `.NAME.N.tmp` for the file
+`NAME`, with `N` a random 64-bit number in decimal without leading zeros, and
+`.config.json.HEX.tmp`, with 32 lowercase hexadecimal digits. A file whose name
+only resembles theirs, such as `.runtime.json.007.tmp`, is not NVX's. A
 transition that leaves a state directory without `config.json`, such as one of
 a sandbox that was never provisioned, removes `sandbox.lock` as it releases the
 lock. These are the rules of the CLI's own store of a sandbox. On NFS, where a
@@ -1902,7 +1920,15 @@ lock file stays under its name, such files keep the emptied directory, so
 `deprovision` then releases the lock before it removes the directory, and waits
 up to `--timeout` seconds for them to go. Any other entry, even one whose name
 starts with `.nfs`, such as `.nfs-data`, is a file that NVX does not own, and
-`deprovision` fails at once with `foreign-files`. A
+`deprovision` fails at once with `foreign-files`. Windows also keeps open the
+current directory of each process, so a `deprovision` whose current directory
+is the state directory, or lies below it, first moves its own to the state
+directory's parent, before it removes anything there, and removes the
+directory, as it does on Linux. Another process whose current directory is the
+state directory, such as a shell, keeps it, and `deprovision` fails with
+`timed-out` once `--timeout` has passed; one whose current directory is a
+restored sandbox's `openvmm/` view of its snapshot keeps the view, and
+`deprovision` fails at once with `io`. A
 transition that waited while `deprovision` removed the sandbox then fails as
 for a sandbox that is not provisioned, except `provision`, which provisions the
 state directory again. A `provision` that takes the lock after `deprovision`

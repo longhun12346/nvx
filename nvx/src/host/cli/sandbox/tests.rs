@@ -21,6 +21,24 @@ fn exec_wait_defaults_to_sixty_seconds_and_uses_timeout_number_rules() {
     }
 }
 
+/// `--mount-owner` takes exactly the name of each owner, and refuses any other value with the
+/// owners as choices.
+#[test]
+fn the_mount_owner_is_exactly_the_name_of_an_owner() {
+    use crate::host::sandbox::mount::MountOwner;
+
+    assert_eq!(mount_owner("vmm"), Ok(MountOwner::Vmm));
+    assert_eq!(mount_owner("caller"), Ok(MountOwner::Caller));
+    for value in ["", "VMM", "Caller", "root", "vmm ", "caller,vmm"] {
+        assert_eq!(
+            mount_owner(value),
+            Err(format!(
+                "invalid choice: {value:?} (choose from \"vmm\", \"caller\")"
+            )),
+        );
+    }
+}
+
 #[test]
 fn the_upper_is_scratch_or_ram() {
     let upper = |value: &str| {
@@ -160,7 +178,7 @@ fn the_cpu_profile_is_one_that_every_cold_boot_takes() {
         for value in [
             "intel.bogus.v1",
             "amd.milan.v9",
-            "intel.alderlake.v2",
+            "intel.alderlake.v3",
             "intel.host.v1",
         ] {
             let error = parse(&[
@@ -178,6 +196,44 @@ fn the_cpu_profile_is_one_that_every_cold_boot_takes() {
                 "{message}"
             );
         }
+    }
+}
+
+/// `--processors` takes the microVM processor counts that `nvx run --processors` takes, 1, 2, 4, or
+/// 8, as written, and only for a run or a provision: a provisioned sandbox starts with the
+/// processors that its provision recorded, and one provisioned without it with 1.
+#[test]
+fn the_processors_are_a_microvm_count_for_run_and_provision() {
+    let processors = |value: &str| {
+        parse(&["--processors".to_owned(), value.to_owned()]).map(|(options, _)| options.processors)
+    };
+    assert_eq!(parse(&[]).unwrap().0.processors, None);
+    for (value, count) in [("1", 1), ("2", 2), ("4", 4), ("8", 8)] {
+        assert_eq!(processors(value).unwrap(), Some(count), "{value:?}");
+    }
+    for value in ["0", "3", "16", "04", "+4", "4.0", "four", "", "\u{664}"] {
+        let error = processors(value).unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::ArgumentInvalid), "{value:?}");
+        let message = error.message().unwrap();
+        assert!(
+            message.contains("--processors") && message.contains(&format!("{value:?}")),
+            "{message}"
+        );
+    }
+    for operation in ["start", "exec", "stop", "deprovision"] {
+        let (options, _) = parse(&[
+            operation.to_owned(),
+            "--processors".to_owned(),
+            "4".to_owned(),
+        ])
+        .unwrap();
+        let error = run(None, options).unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{operation}");
+        assert_eq!(
+            error.message(),
+            Some("--processors is only valid for sandbox run or provision"),
+            "{operation}"
+        );
     }
 }
 

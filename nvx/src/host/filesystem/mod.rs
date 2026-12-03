@@ -63,6 +63,7 @@ mod guest_path;
 mod host_path;
 mod limits;
 mod policy;
+mod target;
 mod verify;
 
 #[cfg(feature = "cli")]
@@ -76,14 +77,13 @@ use crate::error::{Error, Result};
 #[cfg(feature = "cli")]
 use crate::protocol::MAX_HOST_MAPPINGS;
 use crate::protocol::export::EXPORT_DIRECTORY;
-use crate::protocol::share::{RESERVED_EXACT_MOUNT_TARGETS, RESERVED_MOUNT_TARGETS};
 
 #[cfg(feature = "cli")]
 use self::guest_path::depth;
 pub use self::guest_path::guest_path;
 use self::guest_path::guest_source;
-pub(crate) use self::guest_path::within;
-pub(crate) use self::host_path::canonicalize;
+pub(in crate::host) use self::guest_path::within;
+pub(in crate::host) use self::host_path::canonicalize;
 pub(in crate::host) use self::host_path::is_reparse_point;
 #[cfg(feature = "cli")]
 use self::host_path::{identity, relative_text};
@@ -96,6 +96,9 @@ use self::policy::{
     Writable, allowed_paths, canonicals, check_allowed_paths, check_read_only, check_write_paths,
     denied_paths, distinct_roots, nearest_rule, needed_denied_paths, writable_part, write_paths,
 };
+#[cfg(feature = "cli")]
+use self::target::{MAX_GUEST_PATH, target_problem};
+pub use self::target::{RESERVED_TARGETS, ReservedTargets};
 
 /// Guest directory where the guest's init mounts the export, which the export's `virtfs_dir=`
 /// boot token names, and guests check: [`EXPORT_DIRECTORY`]. Only the guest's root can enter its
@@ -116,69 +119,11 @@ const MAX_POLICY_BYTES: usize = 16 * 1024;
 const MAX_POLICY_PATH_BYTES: usize = 4096;
 /// Largest combined UTF-8 byte length of all policies in one aggregate export.
 const MAX_AGGREGATE_POLICY_BYTES: usize = 128 * 1024;
-/// Longest guest path, without the terminating NUL.
-const MAX_GUEST_PATH: usize = 4095;
-
-/// Guest directories that a mapping must not cover in the blockless root, because the guest's own
-/// system lives there.
-pub const RESERVED_TARGETS: [&str; 13] = [
-    "/bin", "/boot", "/dev", "/etc", "/lib", "/proc", "/root", "/run", "/sbin", "/sys", "/usr",
-    "/var", "/init",
-];
 
 /// Why a request for the caller owner fails on a Windows host.
 #[cfg(feature = "cli")]
 const CALLER_OWNER_ON_WINDOWS: &str = "the caller owner requires a Linux host; Windows has no \
                                        per-request POSIX identity for OpenVMM to switch to";
-
-/// The guest targets that a root keeps for its own system or runtime, which no mapping may take.
-///
-/// A mapping may be neither at nor below one of the [`trees`](Self::trees), nor at one of their
-/// ancestors, where its bind would shadow the tree, nor at one of the [`exact`](Self::exact)
-/// paths, though it may be below them. No mapping is ever at the guest's root, `/`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReservedTargets<'a> {
-    /// Guest trees that the root owns.
-    pub trees: &'a [&'a str],
-    /// Guest paths at which the root mounts or creates something, below which mappings may lie.
-    pub exact: &'a [&'a str],
-}
-
-impl ReservedTargets<'static> {
-    /// The blockless root, in which the guest's own system runs: [`RESERVED_TARGETS`].
-    pub const BLOCKLESS_ROOT: Self = Self {
-        trees: &RESERVED_TARGETS,
-        exact: &[],
-    };
-
-    /// The container root of a layered sandbox: the trees in which its runtime mounts, binds, or
-    /// stages something, [`RESERVED_MOUNT_TARGETS`], and exactly the directories on the way to
-    /// them that it creates, [`RESERVED_EXACT_MOUNT_TARGETS`], which the guest checks as well.
-    pub const CONTAINER_ROOT: Self = Self {
-        trees: &RESERVED_MOUNT_TARGETS,
-        exact: &RESERVED_EXACT_MOUNT_TARGETS,
-    };
-}
-
-impl<'a> ReservedTargets<'a> {
-    /// Returns the reserved path that a mapping at `target`, an absolute guest path, would take
-    /// or shadow, or `None` if `target` is free.
-    pub fn reservation(&self, target: &str) -> Option<&'a str> {
-        if target == "/" {
-            return Some("/");
-        }
-        self.exact
-            .iter()
-            .copied()
-            .find(|exact| *exact == target)
-            .or_else(|| {
-                self.trees
-                    .iter()
-                    .copied()
-                    .find(|tree| within(target, tree) || within(tree, target))
-            })
-    }
-}
 
 /// The host identity under which OpenVMM runs the file operations of an export.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -244,7 +189,7 @@ pub struct ExportChild {
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct FileIdentity {
+pub(in crate::host) struct FileIdentity {
     /// Device, or the volume serial number on Windows.
     device: u64,
     /// Inode, or the file index on Windows.
@@ -256,11 +201,11 @@ pub(crate) struct FileIdentity {
 /// records beside the description and checks before each start.
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PlannedExport {
+pub(in crate::host) struct PlannedExport {
     /// The paths of the export.
-    pub(crate) description: ExportPlan,
+    pub(in crate::host) description: ExportPlan,
     /// The identities of the objects in it that a workload could move.
-    pub(crate) pins: Pins,
+    pub(in crate::host) pins: Pins,
 }
 
 /// The identities, when the CLI planned an export, of the denied and mapped objects that a
@@ -268,13 +213,13 @@ pub(crate) struct PlannedExport {
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Pins {
+pub(in crate::host) struct Pins {
     /// For each child of the export, in order, the identity of each of its denied paths, in order,
     /// that a workload could move, and `None` for each other.
-    pub(crate) denied: Vec<Vec<Option<FileIdentity>>>,
+    pub(in crate::host) denied: Vec<Vec<Option<FileIdentity>>>,
     /// For each bind of the export, in order, the identity of the object that it maps, if a
     /// workload could move it.
-    pub(crate) binds: Vec<Option<FileIdentity>>,
+    pub(in crate::host) binds: Vec<Option<FileIdentity>>,
 }
 
 /// One mapped host path.
@@ -301,7 +246,7 @@ impl Bind {
 /// Where the guest sees a mapped host path.
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Target<'a> {
+pub(in crate::host) enum Target<'a> {
     /// At this absolute guest path: a path other than the root, of at most 4,095 bytes, without
     /// NUL characters or empty, `.`, or `..` components.
     Guest(&'a str),
@@ -310,27 +255,27 @@ pub(crate) enum Target<'a> {
 /// A host directory or regular file that the guest reads, or reads and writes, at a target.
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Mapping<'a> {
+pub(in crate::host) struct Mapping<'a> {
     /// How messages name the list or option that requested the mapping, such as
     /// `filesystem.readonlyPaths`.
-    pub(crate) name: &'a str,
+    pub(in crate::host) name: &'a str,
     /// The host path.
-    pub(crate) path: &'a Path,
+    pub(in crate::host) path: &'a Path,
     /// Where the guest sees it.
-    pub(crate) target: Target<'a>,
+    pub(in crate::host) target: Target<'a>,
     /// Whether the guest may only read it.
-    pub(crate) read_only: bool,
+    pub(in crate::host) read_only: bool,
 }
 
 /// A list of host paths, and the name by which messages refer to its entries, such as
 /// `readOnly`.
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct PathList<'a> {
+pub(in crate::host) struct PathList<'a> {
     /// The name of the list in messages.
-    pub(crate) name: &'a str,
+    pub(in crate::host) name: &'a str,
     /// The host paths.
-    pub(crate) paths: &'a [PathBuf],
+    pub(in crate::host) paths: &'a [PathBuf],
 }
 
 /// The host paths that a sandbox maps, those that it hides inside them and shows again inside
@@ -338,23 +283,23 @@ pub(crate) struct PathList<'a> {
 /// guest targets that the guest's root keeps for itself.
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct ExportRequest<'a> {
+pub(in crate::host) struct ExportRequest<'a> {
     /// The mapped host paths, each at its target with its access.
-    pub(crate) mappings: &'a [Mapping<'a>],
+    pub(in crate::host) mappings: &'a [Mapping<'a>],
     /// Host paths hidden inside the mapped paths. A mapped directory may be denied itself when
     /// allowed paths inside it stay visible.
-    pub(crate) denied: PathList<'a>,
+    pub(in crate::host) denied: PathList<'a>,
     /// Host paths inside denied paths that stay visible, with the directories on the way to
     /// them listing only them.
-    pub(crate) allowed: PathList<'a>,
+    pub(in crate::host) allowed: PathList<'a>,
     /// Host paths to which the guest's writes are narrowed inside the read-write directory that
     /// they lie in, which must be mapped whole: the guest may then write only them and the
     /// read-write mappings inside that directory.
-    pub(crate) write: PathList<'a>,
+    pub(in crate::host) write: PathList<'a>,
     /// The host identity of the file operations.
-    pub(crate) owner: Owner,
+    pub(in crate::host) owner: Owner,
     /// The guest targets that the guest's root keeps for itself.
-    pub(crate) reserved: ReservedTargets<'a>,
+    pub(in crate::host) reserved: ReservedTargets<'a>,
 }
 
 /// Plans the export of `request`, with the pins of the objects in it that a workload could move,
@@ -394,7 +339,7 @@ pub(crate) struct ExportRequest<'a> {
 /// Fails with [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) when the request breaks
 /// these rules or exceeds a limit of OpenVMM or the guest agent.
 #[cfg(feature = "cli")]
-pub(crate) fn plan(request: &ExportRequest<'_>) -> Result<Option<PlannedExport>> {
+pub(in crate::host) fn plan(request: &ExportRequest<'_>) -> Result<Option<PlannedExport>> {
     let unsupported = |message: String| Err(Error::unsupported(message));
     if request.owner == Owner::Caller && cfg!(windows) {
         return unsupported(CALLER_OWNER_ON_WINDOWS.to_owned());
@@ -671,31 +616,6 @@ fn resolve_mapping<'a>(mapping: &Mapping<'a>, reserved: ReservedTargets<'_>) -> 
         read_only,
         directory: metadata.is_dir(),
     })
-}
-
-/// Explains why `target` cannot be a guest target, or returns `None` if it can: it must be an
-/// absolute path other than the root, of at most [`MAX_GUEST_PATH`] bytes, without NUL characters
-/// or empty, `.`, or `..` components.
-fn target_problem(target: &str) -> Option<&'static str> {
-    let Some(rest) = target.strip_prefix('/') else {
-        return Some("is not absolute");
-    };
-    if rest.is_empty() {
-        return Some("is the guest's root");
-    }
-    if target.len() > MAX_GUEST_PATH {
-        return Some("is longer than a guest path may be");
-    }
-    if target.contains('\0') {
-        return Some("contains a NUL character");
-    }
-    if rest
-        .split('/')
-        .any(|component| matches!(component, "" | "." | ".."))
-    {
-        return Some("has an empty, `.`, or `..` component");
-    }
-    None
 }
 
 /// Refuses mappings whose targets collide: two objects at one target, or a target inside another

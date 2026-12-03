@@ -38,39 +38,41 @@
 //! what `--cpu-profile auto` does on that CPU and how to request a built-in profile for it. It
 //! never prints it after a dry run, a restore, a refused option, or Ctrl-C.
 
+mod console;
 mod guest_tokens;
 mod terminal;
 
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use self::console::{connect_running, console_input};
 use self::terminal::TerminalGuard;
-use super::args::{Parser, Receiver, Spec, Syntax, choice, integer};
+use super::args::{Parser, Receiver, Spec, Syntax, choice, integer, invalid_choice};
 use super::artifacts::{Located, locate};
 use super::cpu_profile::{self, HostCpu};
 use super::download::{self, Hold};
 use super::network::{NativeRules, NetworkOptions};
 use super::output::ConsoleOutput;
 use super::sandbox::{
-    self, HYPERVISORS, MAX_MEMORY_MIB, MOUNT_OWNERS, check_hypervisor, copy_openvmm_outcome,
-    error_with_cause, export_tokens, hypervisor, path_string, path_text, sandbox_network,
+    self, HYPERVISORS, MAX_MEMORY_MIB, check_hypervisor, copy_openvmm_outcome, error_with_cause,
+    export_tokens, hypervisor, mount_owner, path_string, path_text, sandbox_network,
     validate_outcome_destination,
 };
 use super::session::{AttachmentCancellation, Session};
 use super::shell::format_command;
 use super::snapshots::{self, Name};
 use super::store;
-use super::{Exit, Result, check_interrupt, output};
+use super::{Exit, Result, check_interrupt, io_error, one_line, output};
 use crate::ErrorCode;
 use crate::hex::hex;
 use crate::host::artifacts::compatibility::compatibility;
 use crate::host::artifacts::{ArtifactDir, Guest, require_artifact};
 use crate::host::config::{
-    Boot, COMMAND_LINE_BUDGET, ConsoleAttachment, NicConfig, RootConfig, VmConfig,
+    Boot, COMMAND_LINE_BUDGET, ConsoleAttachment, DEFAULT_PROCESSOR_COUNT, NicConfig,
+    PROCESSOR_COUNTS, RootConfig, VmConfig,
 };
 use crate::host::filesystem::{
     self, ExportPlan, ExportRequest, Mapping, Owner, PathList, ReservedTargets, Target,
@@ -179,8 +181,6 @@ const GUESTS: [&str; 3] = [
 ];
 /// The choices of `--machine`.
 const MACHINES: [&str; 1] = ["microvm"];
-/// The choices of `--processors`, the processor counts that a microVM takes.
-const PROCESSORS: [&str; 4] = ["1", "2", "4", "8"];
 
 /// The name of a cold run's temporary VM directory, before 32 random lowercase hexadecimal digits.
 const RUN_DIRECTORY: &str = "nvx-run-";
@@ -189,15 +189,6 @@ const RUN_DIRECTORY: &str = "nvx-run-";
 /// console endpoint, the attachment, or the VM's output that found no progress: about 100 checks
 /// a second.
 const FOREGROUND_POLL: Duration = Duration::from_millis(10);
-/// The longest that one attempt to connect to the VM console's named pipe blocks before the
-/// foreground checks again whether OpenVMM has exited.
-#[cfg(not(target_os = "linux"))]
-const CONSOLE_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(250);
-/// The longest that a cold run waits for OpenVMM to serve its console endpoint.
-const CONSOLE_TIMEOUT: Duration = Duration::from_secs(60);
-/// The longest wait for OpenVMM's exit status after a console connection fails for good: peer
-/// authentication may observe OpenVMM's exit just before its status becomes available.
-const PEER_EXIT_WAIT: Duration = Duration::from_millis(250);
 /// The longest that a managed cold run waits for each phase of its attachment to the VM's control
 /// session: first for the control endpoint, then for the attachment handshake over it.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -304,7 +295,7 @@ pub(crate) struct Options {
     pub(crate) machine: &'static str,
     /// `--memory-mib`, the guest's default if not given.
     pub(crate) memory_mib: Option<u64>,
-    /// `--processors`, 1 by default.
+    /// `--processors`, [`DEFAULT_PROCESSOR_COUNT`] by default.
     pub(crate) processors: u32,
     /// `--cpu-profile`.
     pub(crate) cpu_profile: Option<String>,
@@ -341,7 +332,7 @@ impl Default for Options {
             hypervisor: "auto",
             machine: "microvm",
             memory_mib: None,
-            processors: 1,
+            processors: DEFAULT_PROCESSOR_COUNT,
             cpu_profile: None,
             mounts: Vec::new(),
             policy_paths: Vec::new(),
@@ -361,10 +352,16 @@ impl Default for Options {
     }
 }
 
-/// Returns the processor count that `value` names, one of the [`PROCESSORS`].
+/// Returns the processor count that `value` names, one of the [`PROCESSOR_COUNTS`], which it
+/// must equal in decimal, as [`choice`] compares the choices that it lists.
 pub(in crate::host::cli) fn processors(value: &str) -> std::result::Result<u32, String> {
-    let count = choice(value, &PROCESSORS)?;
-    Ok(count.parse().expect("the processor counts are integers"))
+    PROCESSOR_COUNTS
+        .into_iter()
+        .find(|count| count.to_string() == value)
+        .ok_or_else(|| {
+            let choices = PROCESSOR_COUNTS.map(|count| count.to_string());
+            invalid_choice(value, &choices.each_ref().map(String::as_str))
+        })
 }
 
 /// Returns the MiB of guest RAM that `value` gives, from 1 to [`MAX_MEMORY_MIB`].
@@ -393,12 +390,7 @@ impl Receiver for Options {
             "--mount-deny" => self.policy_paths.push((PolicyKind::Denied, text())),
             "--mount-allow" => self.policy_paths.push((PolicyKind::Allowed, text())),
             "--mount-write" => self.policy_paths.push((PolicyKind::Writable, text())),
-            "--mount-owner" => {
-                self.mount_owner = Some(match choice(&text(), &MOUNT_OWNERS)? {
-                    "caller" => MountOwner::Caller,
-                    _ => MountOwner::Vmm,
-                });
-            }
+            "--mount-owner" => self.mount_owner = Some(mount_owner(&text())?),
             "--outcome-report" => self.outcome_report = Some(text()),
             "--cmdline" => self.cmdline = text(),
             "--restore-snapshot" => self.restore_snapshot = Some(text()),
@@ -776,134 +768,6 @@ fn remove_vm_directory(dir: &VmDir) -> Result {
     )
 }
 
-fn connect_running(
-    launched: &mut vm::Launched,
-    endpoint: &str,
-) -> Result<Option<Box<dyn Transport>>> {
-    let pid = launched.process.reference().pid;
-    // On Linux, OpenVMM may write its console output and exit before the console's peer check.
-    #[cfg(target_os = "linux")]
-    let connect = || platform::connect_child_endpoint(endpoint, pid);
-    #[cfg(not(target_os = "linux"))]
-    let connect = || platform::connect_endpoint(endpoint, pid, CONSOLE_ATTEMPT_TIMEOUT);
-    connect_before_exit(endpoint, connect, |timeout| launched.wait_status(timeout))
-}
-
-/// Connects to the verified endpoint, or yields to the owned child's confirmed exit.
-fn connect_before_exit<T>(
-    endpoint: &str,
-    mut connect: impl FnMut() -> io::Result<T>,
-    mut wait_status: impl FnMut(Duration) -> io::Result<Option<i32>>,
-) -> Result<Option<T>> {
-    let deadline = Instant::now() + CONSOLE_TIMEOUT;
-    loop {
-        check_interrupt()?;
-        if wait_status(Duration::ZERO)
-            .map_err(Exit::from_os_error)?
-            .is_some()
-        {
-            return Ok(None);
-        }
-        let error = match connect() {
-            Ok(transport) => return Ok(Some(transport)),
-            Err(error) => error,
-        };
-        let retry = matches!(
-            error.kind(),
-            io::ErrorKind::NotFound
-                | io::ErrorKind::ConnectionRefused
-                | io::ErrorKind::TimedOut
-                | io::ErrorKind::WouldBlock
-        );
-        // Peer authentication may observe exit just before the child status becomes available.
-        let exit_wait = if retry {
-            Duration::ZERO
-        } else {
-            PEER_EXIT_WAIT.min(deadline.saturating_duration_since(Instant::now()))
-        };
-        if wait_status(exit_wait)
-            .map_err(Exit::from_os_error)?
-            .is_some()
-        {
-            return Ok(None);
-        }
-        if !retry {
-            return Err(Exit::from_os_error(error));
-        }
-        if Instant::now() >= deadline {
-            return Err(Exit::error(
-                ErrorCode::TimedOut,
-                format!("VM console endpoint did not become available: {endpoint}"),
-            ));
-        }
-        thread::sleep(FOREGROUND_POLL);
-    }
-}
-
-type InputCompletion = mpsc::Receiver<io::Result<()>>;
-
-fn console_input(console: Box<dyn Transport>) -> Result<(Box<dyn Transport>, InputCompletion)> {
-    #[cfg(any(target_os = "linux", windows))]
-    {
-        let duplicate = || {
-            console
-                .try_clone_handle()
-                .map_err(Exit::from_os_error)?
-                .ok_or_else(|| {
-                    Exit::error(
-                        ErrorCode::Unsupported,
-                        "the VM console cannot be duplicated",
-                    )
-                })
-        };
-        let reader = duplicate()?;
-        let writer = duplicate()?;
-        drop(console);
-        let reader = platform::transport_from_handle(reader).map_err(Exit::from_os_error)?;
-        let mut writer = platform::transport_from_handle(writer).map_err(Exit::from_os_error)?;
-        let (sender, receiver) = mpsc::sync_channel(1);
-        thread::Builder::new()
-            .name("nvx-run-input".to_owned())
-            .spawn(move || {
-                let result = (|| {
-                    let mut stdin = io::stdin().lock();
-                    let mut buffer = [0; TRANSFER_BUFFER_LEN];
-                    loop {
-                        let count = stdin.read(&mut buffer)?;
-                        if count == 0 {
-                            return Ok(());
-                        }
-                        match writer.write_all(&buffer[..count], None) {
-                            Ok(()) => {}
-                            Err(error)
-                                if matches!(
-                                    error.kind(),
-                                    io::ErrorKind::BrokenPipe
-                                        | io::ErrorKind::ConnectionReset
-                                        | io::ErrorKind::WriteZero
-                                ) =>
-                            {
-                                return Ok(());
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                })();
-                let _ = sender.send(result);
-            })
-            .map_err(Exit::from_os_error)?;
-        Ok((reader, receiver))
-    }
-    #[cfg(not(any(target_os = "linux", windows)))]
-    {
-        drop(console);
-        Err(Exit::error(
-            ErrorCode::Unsupported,
-            "foreground console I/O requires a supported NVX host",
-        ))
-    }
-}
-
 struct ForegroundOutput<'a> {
     log: &'a mut File,
     console: Option<Box<dyn Transport>>,
@@ -1165,7 +1029,10 @@ fn run_cold(
         windows_breakaway: false,
         options: LaunchOptions::default(),
     };
-    if path.try_exists().map_err(Exit::from_os_error)? {
+    if path
+        .try_exists()
+        .map_err(|error| io_error(ErrorCode::Io, &error, &path))?
+    {
         return Err(Exit::error(
             ErrorCode::Io,
             "the temporary VM directory already exists",
@@ -1256,12 +1123,7 @@ fn run_cold(
         }
         let status = finish_foreground(&mut output, status)?;
         if let Err(error) = stopped.report {
-            output::print_stderr(&format!(
-                "error[io]: {}",
-                error_with_cause(error)
-                    .message()
-                    .unwrap_or("cannot read VM outcome")
-            ));
+            error_with_cause(error).report();
         }
         if status != 0
             && let Some(guidance) = cpu_profile::guidance(
@@ -1277,10 +1139,10 @@ fn run_cold(
         Err(Exit::Status(status))
     })();
     if cleanup && let Err(error) = remove_vm_directory(&vm_dir) {
-        output::print_stderr(&format!(
+        output::print_stderr(&one_line(&format!(
             "cannot remove the temporary VM directory {}: {error}",
             vm_dir.path().display()
-        ));
+        )));
         if result.is_ok() || matches!(result, Err(Exit::Status(0))) {
             return Err(error);
         }

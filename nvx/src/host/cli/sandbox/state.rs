@@ -23,6 +23,11 @@
 //! records none, and each cold start then takes OpenVMM's default, `auto`, and each restore its
 //! snapshot's profile.
 //!
+//! The configuration of a sandbox that `--processors` provisioned records that processor count
+//! under `processors`, with which each cold start boots; that of a sandbox provisioned without it
+//! records none, and each cold start then boots 1 processor. Each restore boots the processors that
+//! its snapshot had online, whatever the configuration records.
+//!
 //! The configuration of a restored sandbox also records its [`Source`]: the name of its snapshot
 //! under `source_snapshot`, the absolute path of the snapshot's store under `source_store`, and
 //! the program and arguments of the workload that each restore runs under `workload`, which
@@ -46,8 +51,8 @@ use crate::host::cli::output;
 use crate::host::cli::snapshots::Name as SnapshotName;
 use crate::host::cli::{Exit, Result, io_error, io_message, temporary_path};
 use crate::host::config::{
-    Boot, ConsoleAttachment, LayeredRoot, NetworkConfig, RootConfig, UpperConfig, VmConfig,
-    reject_container_path, reject_disk_path,
+    Boot, ConsoleAttachment, DEFAULT_PROCESSOR_COUNT, LayeredRoot, NetworkConfig, PROCESSOR_COUNTS,
+    RootConfig, UpperConfig, VmConfig, reject_container_path, reject_disk_path,
 };
 use crate::host::filesystem::{ExportPlan, Pins, PlannedExport, ReservedTargets};
 use crate::host::paths;
@@ -74,7 +79,7 @@ const DESCRIPTION: &str = "sandbox configuration";
 
 /// Atomically replaces `path` with the JSON `text` and a line end, with the line separator of the
 /// host for each `\n`, in a temporary file of mode 0600 that then replaces `path`.
-pub(crate) fn write_json(path: &Path, text: &str) -> Result {
+pub(super) fn write_json(path: &Path, text: &str) -> Result {
     let temporary = temporary_path(path)?;
     let text = output::line(text);
     let written = (|| -> Result {
@@ -123,17 +128,18 @@ fn set_private(path: &Path) -> Result {
     }
 }
 
-/// Returns `path` resolved, as [`paths::resolve`] resolves it, as text.
+/// Returns `path` resolved, as [`paths::resolve`] resolves it, as text. A `path` that cannot be
+/// resolved fails with its I/O error, which names it.
 fn resolved(path: &Path) -> Result<String> {
     path_string(path)?;
-    path_string(&paths::resolve(path).map_err(Exit::from_os_error)?)
+    path_string(&paths::resolve(path).map_err(|error| io_error(ErrorCode::Io, &error, path))?)
 }
 
 /// Refuses the workload of a sandbox: an `entrypoint` that is not an absolute path or that holds
 /// whitespace, a control character, or a quote, an argument of `args` that is empty or holds one,
 /// a `hostname` that is not a lowercase RFC 1123 label of up to 63 characters, and the root's UID
 /// or GID in `identity`.
-pub(crate) fn check_workload(
+pub(super) fn check_workload(
     entrypoint: &str,
     args: &[String],
     hostname: &str,
@@ -177,7 +183,7 @@ pub(crate) fn check_workload(
 /// image that is the distro layer, by path or through a hard or symbolic link, fails with
 /// [`ErrorCode::Unsupported`], as `ext4 scratch image SCRATCH is the same file as the distro
 /// EROFS layer LAYER; a sandbox needs a scratch image of its own`.
-pub(crate) fn check_images(
+pub(super) fn check_images(
     distro: &SandboxLayer,
     scratch: Option<&Path>,
     export: Option<&PlannedExport>,
@@ -231,7 +237,7 @@ pub(crate) fn check_images(
 
 /// The distro layer that `provision` records, at the path that it records for it, with the
 /// binding of the layer at that path, which `start` checks.
-pub(crate) struct RecordedDistro {
+pub(super) struct RecordedDistro {
     /// The image at its resolved path, in its actual format.
     image: Image,
     /// The binding of the layer at that path.
@@ -248,7 +254,7 @@ impl RecordedDistro {
     /// The check of `binding` at the recorded path reads nothing, and passes unless the paths name
     /// different manifests: when the path given is a link to a layer of another name, `start`
     /// checks the manifest beside the link's target, so `provision` verifies the layer there too.
-    pub(crate) fn new(distro: &SandboxLayer, binding: DistroBinding) -> Result<Self> {
+    pub(super) fn new(distro: &SandboxLayer, binding: DistroBinding) -> Result<Self> {
         let path = resolved(distro.path())?;
         let image = Image {
             path,
@@ -272,7 +278,7 @@ impl RecordedDistro {
 
 /// The scratch image that `provision` records, at the path that it records for it, with the
 /// binding of the image at that path, which `start` checks and claims.
-pub(crate) struct RecordedScratch {
+pub(super) struct RecordedScratch {
     /// The image's path, resolved, as `provision` records it.
     path: String,
     /// The binding of the image at that path.
@@ -283,7 +289,7 @@ impl RecordedScratch {
     /// Returns the scratch image `scratch` at the path that `provision` records, the path given,
     /// resolved, with a binding of the image there, which claims nothing, or `None` for an upper
     /// in RAM, which has no scratch image.
-    pub(crate) fn new(scratch: Option<&Path>) -> Result<Option<Self>> {
+    pub(super) fn new(scratch: Option<&Path>) -> Result<Option<Self>> {
         let Some(scratch) = scratch else {
             return Ok(None);
         };
@@ -323,13 +329,13 @@ enum Upper {
 /// that each restore runs: the only association between a snapshot and the sandboxes that it
 /// supplies, which their own configurations record.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Source {
+pub(in crate::host::cli) struct Source {
     /// The snapshot's name.
     pub(in crate::host::cli) snapshot: SnapshotName,
     /// The absolute path of the snapshot's store.
-    pub(crate) store: PathBuf,
+    pub(in crate::host::cli) store: PathBuf,
     /// The program, an absolute guest path, and the arguments of the workload.
-    pub(crate) workload: Vec<String>,
+    pub(in crate::host::cli) workload: Vec<String>,
 }
 
 /// The network options of a sandbox that `provision` records, from which each `start` builds the
@@ -341,7 +347,7 @@ pub(crate) struct Source {
 /// `null`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct NetworkRecord {
+pub(super) struct NetworkRecord {
     /// `--net`: the guest's address and prefix.
     net: String,
     /// `--network-egress`, if given.
@@ -368,7 +374,7 @@ impl NetworkRecord {
     /// Returns the record of the network that `network` describes with `rules`, the egress rules
     /// that [`NetworkOptions::egress_rules`] resolved, or `None` without `--net`. The caller
     /// checks the network with [`sandbox_network`] first.
-    pub(crate) fn new(network: &NetworkOptions, rules: &NativeRules) -> Option<Self> {
+    pub(super) fn new(network: &NetworkOptions, rules: &NativeRules) -> Option<Self> {
         Some(Self {
             net: network.net.clone()?,
             egress: network.network_egress.map(str::to_owned),
@@ -419,7 +425,7 @@ impl NetworkRecord {
 /// binding, or `None` for an upper in RAM, once [`Config::check`] has checked it. The configuration
 /// of a restored sandbox also records its `source`, without any index of the sandboxes that a
 /// snapshot supplies; that of a sandbox that boots cold, whose `source` is `None`, records none.
-pub(crate) fn serialize_launch(
+pub(super) fn serialize_launch(
     distro: &RecordedDistro,
     scratch: Option<&RecordedScratch>,
     config: &ProvisionConfig<'_>,
@@ -444,6 +450,7 @@ pub(crate) fn serialize_launch(
         workload_gid,
         hypervisor: config.hypervisor.to_owned(),
         cpu_profile: config.cpu_profile.map(str::to_owned),
+        processors: config.processors,
         memory_mib: config.memory_mib,
         network: config.network.cloned(),
         cmdline: config.cmdline.to_owned(),
@@ -469,7 +476,7 @@ pub(crate) fn serialize_launch(
 /// [`CONFIG_FORMATS`], as [`read_object`] reads it, and fails as it does; a configuration of
 /// another format, such as an older one, also says to deprovision the sandbox and provision it
 /// again.
-pub(crate) fn read_config(path: &Path) -> Result<Object> {
+pub(super) fn read_config(path: &Path) -> Result<Object> {
     read_object(path, DESCRIPTION, "format", &CONFIG_FORMATS).map_err(|error| {
         match (error.code(), error.message()) {
             (Some(ErrorCode::FormatUnsupported), Some(message)) => Exit::error(
@@ -484,7 +491,7 @@ pub(crate) fn read_config(path: &Path) -> Result<Object> {
 /// The sole configuration form, shared by provision's writer and start's reader.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Config {
+pub(super) struct Config {
     /// The format, which [`read_config`] checked.
     format: u64,
     image: Image,
@@ -501,6 +508,10 @@ pub(crate) struct Config {
     /// OpenVMM's default, `auto`, with which a restore takes its snapshot's profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cpu_profile: Option<String>,
+    /// The processors with which a cold start boots, 1, 2, 4, or 8, as `--processors` gave them,
+    /// absent for 1; a restore boots those that its snapshot had online instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    processors: Option<u32>,
     /// The guest RAM in MiB, from 1 to [`MAX_MEMORY_MIB`].
     memory_mib: u64,
     /// The user's kernel command line.
@@ -532,7 +543,7 @@ impl Config {
     ///
     /// A configuration that records only part of a source, a store that is not absolute, or an
     /// empty workload fails as `sandbox configuration is malformed`.
-    pub(crate) fn source(&self) -> Result<Option<Source>> {
+    pub(super) fn source(&self) -> Result<Option<Source>> {
         match (&self.source_snapshot, &self.source_store, &self.workload) {
             (None, None, None) => Ok(None),
             (Some(snapshot), Some(store), Some(workload))
@@ -562,7 +573,7 @@ impl Config {
     /// releases of `nvx` recorded any integer that `--memory-mib` gave, such as 0, -1, or 2^44,
     /// which OpenVMM refuses at every start. `provision` now refuses it, so such a sandbox is
     /// provisioned again rather than migrated.
-    pub(crate) fn new(object: Object) -> Result<Self> {
+    pub(super) fn new(object: Object) -> Result<Self> {
         for (name, description) in [
             ("distro_binding", "distro binding"),
             ("scratch_binding", "scratch binding"),
@@ -608,18 +619,18 @@ impl Config {
     }
 
     /// Returns the hypervisor that OpenVMM uses.
-    pub(crate) fn hypervisor(&self) -> &str {
+    pub(super) fn hypervisor(&self) -> &str {
         &self.hypervisor
     }
 
     /// Returns the CPU profile that OpenVMM presents to the guest, or `None` for OpenVMM's
     /// default, `auto`, with which a restore takes its snapshot's profile.
-    pub(crate) fn cpu_profile(&self) -> Option<&str> {
+    pub(super) fn cpu_profile(&self) -> Option<&str> {
         self.cpu_profile.as_deref()
     }
 
     /// Returns the user's kernel command line.
-    pub(crate) fn cmdline(&self) -> &str {
+    pub(super) fn cmdline(&self) -> &str {
         &self.cmdline
     }
 
@@ -629,8 +640,9 @@ impl Config {
     /// [`check_workload`] checks it with the default entrypoint; the export plan and its pins, for
     /// the container root; and the images and the export plan with its pins, as [`check_images`]
     /// checks them, before [`vm_config`](Self::vm_config) passes the plan to the VM. A recorded CPU
-    /// profile that `--cpu-profile` refuses makes the configuration malformed too.
-    pub(crate) fn check(&self) -> Result {
+    /// profile that `--cpu-profile` refuses, or a recorded processor count other than 1, 2, 4, or
+    /// 8, which `--processors` refuses, makes the configuration malformed too.
+    pub(super) fn check(&self) -> Result {
         if let Upper::Ram { max_memory_percent } = &self.upper
             && !RAM_UPPER_CAPS.contains(max_memory_percent)
         {
@@ -640,6 +652,12 @@ impl Config {
             .cpu_profile
             .as_deref()
             .is_some_and(|profile| cpu_profile::request_problem(profile).is_some())
+        {
+            return Err(malformed());
+        }
+        if self
+            .processors
+            .is_some_and(|processors| !PROCESSOR_COUNTS.contains(&processors))
         {
             return Err(malformed());
         }
@@ -661,13 +679,13 @@ impl Config {
     }
 
     /// Returns the recorded image, as the distro layer that `start` checks.
-    pub(crate) fn distro(&self) -> SandboxLayer {
+    pub(super) fn distro(&self) -> SandboxLayer {
         self.image.layer()
     }
 
     /// Returns the recorded scratch image, spelled with its components alone, or `None` for an
     /// upper in RAM.
-    pub(crate) fn scratch(&self) -> Option<PathBuf> {
+    pub(super) fn scratch(&self) -> Option<PathBuf> {
         match &self.upper {
             Upper::Scratch { path } => Some(paths::normalized(Path::new(path))),
             Upper::Ram { .. } => None,
@@ -675,12 +693,12 @@ impl Config {
     }
 
     /// Returns the workload's UID and GID.
-    pub(crate) fn workload_identity(&self) -> (u32, u32) {
+    pub(super) fn workload_identity(&self) -> (u32, u32) {
         (self.workload_uid, self.workload_gid)
     }
 
     /// Returns the export plan of the shares, if any.
-    pub(crate) fn export(&self) -> Option<&ExportPlan> {
+    pub(super) fn export(&self) -> Option<&ExportPlan> {
         self.export.as_ref()
     }
 
@@ -693,7 +711,7 @@ impl Config {
     }
 
     /// The binding that start checks against the recorded image.
-    pub(crate) fn distro_binding(&self) -> &DistroBinding {
+    pub(super) fn distro_binding(&self) -> &DistroBinding {
         &self.distro_binding
     }
 
@@ -705,7 +723,7 @@ impl Config {
     /// binding's serde form as `sandbox configuration is malformed`, as
     /// [`distro_binding`](Self::distro_binding) fails, and so does a configuration of an upper in
     /// RAM that records anything but `null`.
-    pub(crate) fn scratch_binding(&self) -> Result<Option<ScratchBinding>> {
+    pub(super) fn scratch_binding(&self) -> Result<Option<ScratchBinding>> {
         match (&self.upper, &self.scratch_binding) {
             (Upper::Scratch { .. }, Some(binding)) => Ok(Some(binding.clone())),
             (Upper::Ram { .. }, None) => Ok(None),
@@ -714,7 +732,7 @@ impl Config {
     }
 
     /// The shared projection checked at provision and consumed unchanged at start.
-    pub(crate) fn vm_config(&self) -> Result<VmConfig> {
+    pub(super) fn vm_config(&self) -> Result<VmConfig> {
         let identity = Some(Uuid::parse(&self.image.identity).ok_or_else(malformed)?);
         let format = match self.image.format {
             DistroFormat::Erofs => RootImage::erofs(identity),
@@ -741,7 +759,7 @@ impl Config {
             .map(NetworkRecord::config)
             .transpose()?;
         Ok(VmConfig {
-            processors: 1,
+            processors: self.processors.unwrap_or(DEFAULT_PROCESSOR_COUNT),
             memory_mib: self.memory_mib,
             root: RootConfig::Layered(LayeredRoot {
                 image: PathBuf::from(&self.image.path),

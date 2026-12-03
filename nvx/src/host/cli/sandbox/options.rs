@@ -4,9 +4,10 @@
 use std::path::Path;
 
 use crate::ErrorCode;
-use crate::host::cli::args::{Parser, Receiver, Spec, Syntax, choice, integer};
+use crate::host::cli::args::{Parser, Receiver, Spec, Syntax, choice, integer, invalid_choice};
 use crate::host::cli::cpu_profile;
 use crate::host::cli::network::{NativeRules, NetworkOptions};
+use crate::host::cli::run::processors;
 use crate::host::cli::{Exit, Result};
 use crate::host::config::NetworkConfig;
 use crate::host::network::{
@@ -58,6 +59,9 @@ options:
                         fixed non-root workload identity (default:
                         65534:65534)
   --memory-mib MEMORY_MIB
+  --processors {1,2,4,8}
+                        the microVM processor count of run and provision
+                        (default: 1)
   --timeout TIMEOUT     control operation timeout, and the longest wait for
                         another lifecycle transition of the sandbox, in
                         seconds (default: 60)
@@ -142,11 +146,18 @@ const UPPERS: [&str; 2] = [RootUpper::Scratch.as_str(), RootUpper::Ram.as_str()]
 const LAYER_FORMATS: [&str; 2] = ["erofs", "gpt"];
 /// The choices of `--hypervisor`.
 pub(in crate::host::cli) const HYPERVISORS: [&str; 4] = ["auto", "whp", "kvm", "mshv"];
-/// The choices of `--mount-owner`.
-pub(in crate::host::cli) const MOUNT_OWNERS: [&str; 2] = ["vmm", "caller"];
+/// The owners that `--mount-owner` chooses from, in the order in which usage messages list them.
+const MOUNT_OWNERS: [MountOwner; 2] = [MountOwner::Vmm, MountOwner::Caller];
 /// The most MiB of guest RAM that `--memory-mib` and the memory options of `run` take: the most
 /// whose count of bytes fits in 64 bits, as OpenVMM reads a size of RAM.
 pub(in crate::host::cli) const MAX_MEMORY_MIB: u64 = u64::MAX / MIB;
+/// The MiB of guest RAM without `--memory-mib`, the default of the former `nvx.py sandbox`, which
+/// a restore by `run --restore-snapshot` or `snapshot restore` takes from [`Options::default`] too.
+const DEFAULT_MEMORY_MIB: u64 = 256;
+/// The seconds of `--timeout` without it, as the help text and `doc/usage.md` state.
+const DEFAULT_TIMEOUT_SECONDS: f64 = 60.0;
+/// The seconds of `--wait` without it, as the help text and `doc/usage.md` state.
+const DEFAULT_WAIT_SECONDS: f64 = 60.0;
 
 /// Returns the seconds that `value` gives, a finite number greater than 0, as Rust's `f64`
 /// parses it: digits with an optional fraction and exponent, after an optional sign.
@@ -158,9 +169,17 @@ fn seconds(value: &str) -> std::result::Result<f64, String> {
         .ok_or_else(|| format!("expected a finite number of seconds greater than 0, not {value:?}"))
 }
 
+/// Returns the owner whose name `value` equals among the choices of `--mount-owner`.
+pub(in crate::host::cli) fn mount_owner(value: &str) -> std::result::Result<MountOwner, String> {
+    MOUNT_OWNERS
+        .into_iter()
+        .find(|owner| owner.as_str() == value)
+        .ok_or_else(|| invalid_choice(value, &MOUNT_OWNERS.map(MountOwner::as_str)))
+}
+
 /// The options of `nvx sandbox`, which parse with the defaults of the former
 /// `nvx.py sandbox`.
-pub(in crate::host::cli) const OPTIONS: [Spec; 38] = [
+pub(in crate::host::cli) const OPTIONS: [Spec; 39] = [
     Spec::one("--layer"),
     Spec::one("--layer-format"),
     Spec::one("--scratch"),
@@ -172,6 +191,7 @@ pub(in crate::host::cli) const OPTIONS: [Spec; 38] = [
     Spec::one("--hostname"),
     Spec::one("--workload-user"),
     Spec::one("--memory-mib"),
+    Spec::one("--processors"),
     Spec::one("--timeout"),
     Spec::one("--wait"),
     Spec::one("--exec-timeout-ms"),
@@ -226,11 +246,14 @@ pub(crate) struct Options {
     pub(crate) hostname: String,
     /// `--workload-user`.
     pub(crate) workload_user: (u32, u32),
-    /// `--memory-mib`, 256 by default.
+    /// `--memory-mib`, [`DEFAULT_MEMORY_MIB`] by default.
     pub(crate) memory_mib: u64,
-    /// `--timeout` in seconds, 60 by default.
+    /// `--processors`, if given, which [`processors`] accepts; a launch boots 1 processor without
+    /// it.
+    pub(crate) processors: Option<u32>,
+    /// `--timeout` in seconds, [`DEFAULT_TIMEOUT_SECONDS`] by default.
     pub(crate) timeout: f64,
-    /// `--wait` in seconds, 60 by default.
+    /// `--wait` in seconds, [`DEFAULT_WAIT_SECONDS`] by default.
     pub(crate) wait: f64,
     /// `--exec-timeout-ms`, 0 by default.
     pub(crate) exec_timeout_ms: u32,
@@ -278,9 +301,10 @@ impl Default for Options {
             args: Vec::new(),
             hostname: DEFAULT_HOSTNAME.to_owned(),
             workload_user: DEFAULT_WORKLOAD_IDENTITY,
-            memory_mib: 256,
-            timeout: 60.0,
-            wait: 60.0,
+            memory_mib: DEFAULT_MEMORY_MIB,
+            processors: None,
+            timeout: DEFAULT_TIMEOUT_SECONDS,
+            wait: DEFAULT_WAIT_SECONDS,
             exec_timeout_ms: 0,
             cwd: None,
             environment: Vec::new(),
@@ -343,6 +367,7 @@ impl Receiver for Options {
                     parse_workload_identity(&text()).map_err(|error| error.message().to_owned())?;
             }
             "--memory-mib" => self.memory_mib = integer(&text(), 1..=MAX_MEMORY_MIB)?,
+            "--processors" => self.processors = Some(processors(&text())?),
             "--timeout" => self.timeout = seconds(&text())?,
             "--wait" => self.wait = seconds(&text())?,
             "--exec-timeout-ms" => self.exec_timeout_ms = integer(&text(), 0..=u32::MAX)?,
@@ -371,12 +396,7 @@ impl Receiver for Options {
                     path: text(),
                 });
             }
-            "--mount-owner" => {
-                self.mount_owner = Some(match choice(&text(), &MOUNT_OWNERS)? {
-                    "caller" => MountOwner::Caller,
-                    _ => MountOwner::Vmm,
-                });
-            }
+            "--mount-owner" => self.mount_owner = Some(mount_owner(&text())?),
             "--outcome-report" => self.outcome_report = Some(text()),
             "--cmdline" => self.cmdline = text(),
             "--dry-run" => self.dry_run = true,

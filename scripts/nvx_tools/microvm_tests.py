@@ -794,7 +794,7 @@ RESTORE_YEAR_REAPED_MAX_TICKS = 60_000
 # The guest's exhaustive CI check reports each check on each online CPU.
 TIME_ABI_EXHAUSTIVE_COMMAND = "/sbin/nvx-time exhaustive"
 TIME_ABI_EXHAUSTIVE_PREFIX = "NVX-TIME-ABI-EXHAUSTIVE: "
-TIME_ABI_EXHAUSTIVE_CHECKS = ("X1", "X2", "X3", "X4", "X5", "X6")
+TIME_ABI_EXHAUSTIVE_CHECKS = ("X1", "X2", "X3", "X4", "X5", "X6", "X7")
 TIME_ABI_EXHAUSTIVE_EXIT_PREFIX = "NVX-EXHAUSTIVE-EXIT status="
 TIME_ABI_EXHAUSTIVE_COMPLETION_MARKER = b"NVX-EXHAUSTIVE-DONE"
 TIME_ABI_EXHAUSTIVE_REPORTED_FAILURES = 8
@@ -3008,8 +3008,8 @@ class SnapshotCoreAcceptance(SnapshotAcceptance):
             text in reported.message
             for text in (
                 "snapshot scratch geometry",
-                f"length: {size // 2},",
-                f"length: {size},",
+                f" {size // 2} bytes in ",
+                f" {size} bytes in ",
             )
         ):
             raise RuntimeError(
@@ -6466,11 +6466,6 @@ def run_private_network_ingress(
     to be reset at once with host loopback denied, and nothing to be published
     with ingress denied. Unit tests classify the peers of other hosts.
     """
-    port = _private_ingress_port()
-    outbound = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    outbound.bind(("127.0.0.1", 0))
-    outbound.listen(1)
-    outbound_port = int(outbound.getsockname()[1])
 
     def exchange() -> None:
         _wait_until(
@@ -6515,7 +6510,11 @@ def run_private_network_ingress(
             f"closed guest TCP port {port} remained published",
         )
 
-    try:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as outbound:
+        # Reserve the outbound listener before probing for a free ingress port.
+        outbound.bind(("127.0.0.1", 0))
+        outbound.listen(1)
+        port = _private_ingress_port()
         _run_private_ingress_guest(
             _private_ingress_command(
                 executable,
@@ -6533,7 +6532,7 @@ def run_private_network_ingress(
             ingress="allow",
             expect="reached",
             port=port,
-            outbound_port=outbound_port,
+            outbound_port=int(outbound.getsockname()[1]),
             completion_marker=PRIVATE_INGRESS_REACHED_MARKER,
             timeout=timeout,
             log_path=output_dir / "private-network-ingress-host-allowed.log",
@@ -6547,8 +6546,6 @@ def run_private_network_ingress(
         else:
             unexpected.close()
             raise RuntimeError("denied egress opened a guest connection to the host")
-    finally:
-        outbound.close()
 
     # The guest's servers are dual-stack, so OpenVMM publishes the port at ::
     # too, where the host's own connections through ::1 are refused as well.

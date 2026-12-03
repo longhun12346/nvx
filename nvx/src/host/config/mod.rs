@@ -8,9 +8,10 @@
 //! [`Runtime`], without opening runtime paths or allocating endpoints.
 
 mod command_line;
+mod disk_path;
 mod identity;
+mod invariants;
 
-use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,7 +33,13 @@ use self::command_line::fit_arguments;
 pub use self::command_line::{
     PROCESS_COMMAND_LINE_LIMIT, fit_process_command_line, process_command_line_units,
 };
+use self::disk_path::reject_container_backend;
+#[cfg(feature = "cli")]
+pub(in crate::host) use self::disk_path::reject_container_path;
+pub(in crate::host) use self::disk_path::reject_disk_path;
 pub use self::identity::CaptureIdentity;
+pub use self::invariants::Invariants;
+pub(in crate::host) use self::invariants::check_setting;
 
 /// Bytes of the x86 kernel command line available to caller tokens, including the NUL.
 pub const COMMAND_LINE_BUDGET: usize = 1024;
@@ -86,8 +93,33 @@ const CONTROL_CONSOLE_PARAMETERS: [&str; 3] = [
 /// Boot Sequence"). The time ABI's other forbidden parameters reach the guest, which refuses them.
 const CLOCK_PARAMETERS: [&str; 2] = ["tsc_early_khz", "lapic_timer_hz"];
 
+/// The names of the tokens of OpenVMM's platform allowlist that a fresh capture supplies itself,
+/// and which its caller's command line therefore may not hold: the consoles, device discovery,
+/// the NIC's bootstrap, the capture tier and the processor capacity, which OpenVMM supplies,
+/// `maxcpus`, which `nvx` adds when fewer processors than the capacity boot online, and the
+/// control console's terminal (`doc/design/5.1-boot-protocol.md`, "Effective Command Line").
+const CAPTURE_SUPPLIED_PARAMETERS: [&str; 13] = [
+    "earlycon",
+    "console",
+    "virtio_mmio.device",
+    "virtnet_ip",
+    "virtnet_mask",
+    "virtnet_gw",
+    "virtnet_dns",
+    "virtnet_ip6",
+    "virtnet_gw6",
+    "nvx_snapshot_tier",
+    "nr_cpus",
+    "maxcpus",
+    "nvx_control_tty",
+];
+
 /// The processor counts of a microVM.
 pub(in crate::host) const PROCESSOR_COUNTS: [u32; 4] = [1, 2, 4, 8];
+
+/// The number of processors for a cold `run` or sandbox boot without `--processors`.
+#[cfg(feature = "cli")]
+pub(in crate::host) const DEFAULT_PROCESSOR_COUNT: u32 = 1;
 
 /// The size of the blocks in which a restore grows a VM's memory, in MiB, of which a capture's
 /// memory capacity is a multiple.
@@ -320,115 +352,21 @@ impl BlockGeometry {
             None
         }
     }
-}
 
-/// The invariant settings of a template that its key holds beyond its machine, such as the
-/// isolation and resource settings of its guest, by name: what its adapter fixes for the
-/// template and every clone of it, and no restore changes.
-///
-/// A name is 1 to [`MAX_NAME_LEN`](Self::MAX_NAME_LEN) bytes of lowercase ASCII letters, digits,
-/// `.`, `-`, and `_`, which starts with a letter, and a value 0 to
-/// [`MAX_VALUE_LEN`](Self::MAX_VALUE_LEN) printable ASCII characters, spaces included. A template
-/// holds at most [`MAX_SETTINGS`](Self::MAX_SETTINGS) of them, in the order of their names.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub struct Invariants(BTreeMap<String, String>);
-
-impl Invariants {
-    /// Most settings of a template.
-    pub const MAX_SETTINGS: usize = 64;
-    /// Longest name of a setting, in bytes.
-    pub const MAX_NAME_LEN: usize = 64;
-    /// Longest value of a setting, in bytes.
-    pub const MAX_VALUE_LEN: usize = 256;
-
-    /// Returns no settings.
-    pub fn new() -> Self {
-        Self::default()
+    /// Describes the geometry in words, as messages name it, such as "2097152 bytes in 512-byte
+    /// logical and 4096-byte physical blocks".
+    pub(in crate::host) fn describe(&self) -> String {
+        format!("{} bytes in {}", self.length, self.describe_blocks())
     }
 
-    /// Returns the settings with `name` set to `value`, which replaces any earlier value of
-    /// `name`.
-    ///
-    /// Fails with [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported) for a name or a value
-    /// of another form than the [type](Self) allows, and for a new setting beyond
-    /// [`MAX_SETTINGS`](Self::MAX_SETTINGS).
-    pub fn with(mut self, name: &str, value: &str) -> crate::Result<Self> {
-        check_setting(name, value).map_err(Error::unsupported)?;
-        if !self.0.contains_key(name) && self.0.len() == Self::MAX_SETTINGS {
-            return Err(Error::unsupported(format!(
-                "a template holds at most {} invariant settings",
-                Self::MAX_SETTINGS
-            )));
-        }
-        self.0.insert(name.to_owned(), value.to_owned());
-        Ok(self)
+    /// Describes the block sizes in words, as messages name them, such as "512-byte logical and
+    /// 4096-byte physical blocks".
+    pub(in crate::host) fn describe_blocks(&self) -> String {
+        format!(
+            "{}-byte logical and {}-byte physical blocks",
+            self.logical_block_size, self.physical_block_size
+        )
     }
-
-    /// Returns the value of the setting `name`, if the settings hold it.
-    pub fn get(&self, name: &str) -> Option<&str> {
-        self.0.get(name).map(String::as_str)
-    }
-
-    /// Returns the settings, in the order of their names.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.0
-            .iter()
-            .map(|(name, value)| (name.as_str(), value.as_str()))
-    }
-
-    /// Returns the number of settings.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Returns whether there are no settings.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-impl serde::Serialize for Invariants {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serde::Serialize::serialize(&self.0, serializer)
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for Invariants {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let settings = <BTreeMap<String, String> as serde::Deserialize>::deserialize(deserializer)?;
-        settings
-            .into_iter()
-            .try_fold(Self::new(), |settings, (name, value)| {
-                settings.with(&name, &value)
-            })
-            .map_err(serde::de::Error::custom)
-    }
-}
-
-/// Explains why `name` and `value` are not an invariant setting, if they are not.
-pub(in crate::host) fn check_setting(name: &str, value: &str) -> Result<(), String> {
-    let name_valid = (1..=Invariants::MAX_NAME_LEN).contains(&name.len())
-        && name.starts_with(|first: char| first.is_ascii_lowercase())
-        && name.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')
-        });
-    if !name_valid {
-        return Err(format!(
-            "invariant setting {name:?} must be named by 1 to {} lowercase ASCII letters, digits, \
-             '.', '-', or '_', starting with a letter",
-            Invariants::MAX_NAME_LEN
-        ));
-    }
-    if value.len() > Invariants::MAX_VALUE_LEN
-        || !value.bytes().all(|byte| (0x20..0x7f).contains(&byte))
-    {
-        return Err(format!(
-            "the value of invariant setting {name:?} must hold at most {} printable ASCII \
-             characters",
-            Invariants::MAX_VALUE_LEN
-        ));
-    }
-    Ok(())
 }
 
 impl VmConfig {
@@ -514,22 +452,7 @@ impl VmConfig {
         for token in boot.command_line.split_ascii_whitespace() {
             let name = token.split_once('=').map_or(token, |(name, _)| name);
             if !platform_command_line_token_is_invariant(token)
-                || [
-                    "earlycon",
-                    "console",
-                    "virtio_mmio.device",
-                    "virtnet_ip",
-                    "virtnet_mask",
-                    "virtnet_gw",
-                    "virtnet_dns",
-                    "virtnet_ip6",
-                    "virtnet_gw6",
-                    "nvx_snapshot_tier",
-                    "nr_cpus",
-                    "maxcpus",
-                    "nvx_control_tty",
-                ]
-                .contains(&name)
+                || CAPTURE_SUPPLIED_PARAMETERS.contains(&name)
             {
                 return Err(Error::unsupported(format!(
                     "Boot.command_line uses the forbidden platform capture token {name:?}"
@@ -598,18 +521,12 @@ impl VmConfig {
     ) -> Result<Vec<OsString>> {
         let command_line = self.control_kernel_command_line()?;
         check_endpoint(endpoint, "endpoint")?;
-        for (name, path) in [
+        check_required_paths([
             ("Runtime.openvmm", runtime.openvmm.as_path()),
             ("Runtime.kernel", runtime.kernel.as_path()),
             ("Runtime.initramfs", runtime.initramfs.as_path()),
             ("report", report),
-        ] {
-            if path.as_os_str().is_empty() || path.as_os_str().to_string_lossy().contains('\0') {
-                return Err(Error::unsupported(format!(
-                    "{name} must name a path without a NUL"
-                )));
-            }
-        }
+        ])?;
         let console = self.console_backend(runtime, endpoint, console_endpoint)?;
         let mut arguments = self.device_arguments(false)?;
         let capture = self.boot.as_ref().and_then(|boot| boot.capture.as_ref());
@@ -1166,65 +1083,6 @@ impl CaptureConfig {
     }
 }
 
-/// Refuses a disk path that OpenVMM's `--microvm-sandbox-block` value could not hold: one with
-/// a comma, semicolon, or improperly nested brackets. The message shows `path` as `shown`.
-pub(in crate::host) fn reject_disk_path(path: &Path, shown: &str) -> Result<()> {
-    let depth = path
-        .to_string_lossy()
-        .bytes()
-        .try_fold(0_usize, |depth, byte| match byte {
-            b'[' => Some(depth + 1),
-            b']' => depth.checked_sub(1),
-            b',' | b';' => None,
-            _ => Some(depth),
-        });
-    if depth != Some(0) {
-        return Err(Error::unsupported(format!(
-            "disk paths containing commas, semicolons, or unbalanced brackets are unsupported: \
-             {shown}"
-        )));
-    }
-    Ok(())
-}
-
-/// Extensions for which every affected OpenVMM flow selects a container backend.
-const CONTAINER_EXTENSIONS: [&str; 3] = ["vhd", "vhdx", "vmgs"];
-
-/// Refuses a block path when OpenVMM would not attach it as the requested raw image: one whose
-/// extension selects a container backend, `.iso` with `reject_iso`, which OpenVMM attaches raw
-/// only to a read-only block that is not snapshot-capable, and `.vmdk` with `reject_vmdk`.
-fn reject_container_backend(
-    path: &Path,
-    shown: &str,
-    reject_iso: bool,
-    reject_vmdk: bool,
-) -> Result<()> {
-    let name = path.file_name().map(|name| name.to_string_lossy());
-    let extension = match name.as_deref().unwrap_or_default().rsplit_once('.') {
-        Some((stem, extension)) if !stem.is_empty() => extension,
-        _ => "",
-    };
-    if CONTAINER_EXTENSIONS.contains(&extension)
-        || (reject_vmdk && extension == "vmdk")
-        || (reject_iso && extension == "iso")
-    {
-        return Err(Error::unsupported(format!(
-            "disk paths ending in .{extension} are unsupported, since OpenVMM would not attach \
-             them as raw images: {shown}"
-        )));
-    }
-    Ok(())
-}
-
-/// Preserves the legacy sandbox refusal set used by snapshot and clone flows.
-#[cfg_attr(
-    not(feature = "cli"),
-    allow(dead_code, reason = "only the CLI's sandboxes refuse container images")
-)]
-pub(in crate::host) fn reject_container_path(path: &Path, shown: &str) -> Result<()> {
-    reject_container_backend(path, shown, true, false)
-}
-
 /// The OpenVMM arguments of the inputs that every cold boot names.
 fn boot_arguments(
     hypervisor: Hypervisor,
@@ -1314,6 +1172,28 @@ pub(in crate::host) fn check_endpoint(endpoint: &str, name: &str) -> Result<()> 
         )));
     }
     Ok(())
+}
+
+/// Whether `path` cannot be a path that OpenVMM's arguments require: it is empty, or holds a NUL,
+/// which no process argument can carry.
+pub(in crate::host) fn is_invalid_required_path(path: &Path) -> bool {
+    path.as_os_str().is_empty() || path.as_os_str().to_string_lossy().contains('\0')
+}
+
+/// Fails with [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported), naming it, for the first
+/// of the named required `paths` that [`is_invalid_required_path`] refuses.
+pub(in crate::host) fn check_required_paths<'a>(
+    paths: impl IntoIterator<Item = (&'a str, &'a Path)>,
+) -> Result<()> {
+    match paths
+        .into_iter()
+        .find(|&(_, path)| is_invalid_required_path(path))
+    {
+        Some((name, _)) => Err(Error::unsupported(format!(
+            "{name} must name a path without a NUL"
+        ))),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]

@@ -39,7 +39,7 @@ use crate::host::cli::session::{ExecRequest, ExecResult, Session, closes};
 use crate::host::cli::shell::format_command;
 use crate::host::cli::snapshots::Store;
 use crate::host::cli::store::{self, StateFile};
-use crate::host::cli::{Exit, Result, io_error, output, random_bytes};
+use crate::host::cli::{Exit, Result, io_error, output, random_bytes, warn};
 use crate::host::config::{COMMAND_LINE_BUDGET, RootConfig, UpperConfig, VmConfig};
 use crate::host::platform;
 use crate::host::process::{KILL_TIMEOUT, Process};
@@ -60,9 +60,10 @@ use crate::protocol::{self, HostMap, WorkloadEnvironment};
 use crate::{ErrorCode, ErrorKind};
 
 /// Starts a provisioned sandbox, as `start` does. A workload of a restored sandbox that does not
-/// exit with status 0 fails the start with an error that names how it ended, or, if
-/// `forward_status`, as `run --restore-snapshot` asks, ends it with [`Exit::Status`] of its
-/// status, as `sandbox run` ends: 128 plus the signal's number for a workload that a signal ends.
+/// exit with status 0 fails the start with an error that names how it ended, as its guest's `EXIT`
+/// names it, such as `signal`, and its status, or, if `forward_status`, as `run --restore-snapshot`
+/// asks, ends it with [`Exit::Status`] of its status, as `sandbox run` ends: 128 plus the signal's
+/// number for a workload that a signal ends.
 pub(crate) fn start(
     state_path: &str,
     artifacts: &Artifacts<'_>,
@@ -324,9 +325,7 @@ fn launch_locked(
                     if !matches!(error, Exit::Interrupted) {
                         match session.stop(timeout) {
                             Ok(()) => stopping = true,
-                            Err(error) => output::print_stderr(&format!(
-                                "warning: startup guest shutdown failed: {error}"
-                            )),
+                            Err(error) => warn(&format!("startup guest shutdown failed: {error}")),
                         }
                     }
                 })
@@ -390,8 +389,8 @@ const FATAL_ERROR: &str = "fatal error: ";
 /// adds it. Unless the report names an end of the guest's own, `success` or `guest-exit`, the
 /// error ends with the end of OpenVMM's log at `log`, as [`log_tail`] reads it: an OpenVMM that
 /// fails on its own, as one that cannot set up a disk does, says why only in its log, which a run
-/// removes with its VM directory.
-fn exited_during_startup(
+/// removes with its VM directory. A capture's launch reports its OpenVMM's exit so too.
+pub(crate) fn exited_during_startup(
     report: Option<Report>,
     restore: Option<&RestoreError>,
     log: &Path,
@@ -595,9 +594,7 @@ fn restore_guest(
                     Ok(ExecEvent::Exit { category, status }) => {
                         break Ok(Err(Exit::error(
                             ErrorCode::Other,
-                            format!(
-                                "the restored workload ended with {category:?} status {status}"
-                            ),
+                            format!("the restored workload ended with {category} status {status}"),
                         )));
                     }
                     Ok(ExecEvent::Rejected { status, category }) => {
@@ -787,7 +784,10 @@ pub(crate) fn run(
         };
         Some((distro, scratch))
     };
-    if path.try_exists().map_err(Exit::from_os_error)? {
+    if path
+        .try_exists()
+        .map_err(|error| io_error(ErrorCode::Io, &error, &path))?
+    {
         return Err(Exit::error(
             ErrorCode::Io,
             "the temporary VM directory already exists",
@@ -937,7 +937,7 @@ pub(crate) fn run(
             && !matches!(error, Exit::Interrupted)
         {
             end_line();
-            output::print_stderr(&format!("warning: managed guest shutdown failed: {error}"));
+            warn(&format!("managed guest shutdown failed: {error}"));
         }
         if !started {
             let report = stopped.report.map_err(error_with_cause)?;
@@ -946,14 +946,14 @@ pub(crate) fn run(
             }
         } else if executed.is_ok() && !self_exited {
             end_line();
-            output::print_stderr("warning: OpenVMM was forcibly terminated after the run");
+            warn("OpenVMM was forcibly terminated after the run");
         }
         executed.map(Some)
     })();
     if cleanup && let Err(error) = remove_vm_directory(&dir) {
         end_line();
-        output::print_stderr(&format!(
-            "warning: cannot remove the temporary VM directory {}: {error}",
+        warn(&format!(
+            "cannot remove the temporary VM directory {}: {error}",
             dir.path().display()
         ));
     }
@@ -1035,9 +1035,10 @@ pub(super) fn check_record(record: &str) -> Result {
 /// [`restored_config`] gives it, whatever the runtime and the time of the restore, as
 /// [`Snapshot::accepts_configuration`] checks it, such as memory outside the snapshot's range, an
 /// image longer than its placeholder, or a scratch image of another geometry than its dormant
-/// scratch's. It reads the snapshot under its lock, which it waits for until `timeout`, as each
-/// start does, and each start checks again, since the store may hold another snapshot of the name
-/// by then.
+/// scratch's, and if the hypervisor that each start takes from `record` is not the snapshot's
+/// backend, as [`Snapshot::accepts_hypervisor`] checks it. It reads the snapshot under its lock,
+/// which it waits for until `timeout`, as each start does, and each start checks again, since the
+/// store may hold another snapshot of the name by then.
 pub(super) fn check_restore(record: &str, source: &Source, timeout: f64) -> Result {
     let config = read_record(record)?;
     let store = Store::open(&source.store)?;
@@ -1045,6 +1046,9 @@ pub(super) fn check_restore(record: &str, source: &Source, timeout: f64) -> Resu
     let snapshot = held.open()?;
     snapshot
         .accepts_configuration(&restored_config(config.vm_config()?, &snapshot))
+        .map_err(error_with_cause)?;
+    snapshot
+        .accepts_hypervisor(config.hypervisor().parse().map_err(error_with_cause)?)
         .map_err(error_with_cause)
 }
 
@@ -1151,7 +1155,7 @@ const RUN_NAME_RANDOM_BYTES: usize = 16;
 /// each directory whose name is `prefix` and the 32 lowercase hexadecimal digits of
 /// [`RUN_NAME_RANDOM_BYTES`] random bytes, which is private to the user, as [`VmDir::open`]
 /// requires, which holds nothing but what [`remove_vm_directory`] removes, and whose log no
-/// process holds open any longer, as [`platform::log_released`] tells, neither the run, which
+/// process still reads or writes, as [`platform::log_released`] tells, neither the run, which
 /// holds its log until it returns, nor its OpenVMM, which holds it until it exits. It leaves any
 /// other directory as it is, such as one without a log, which a run creates before its log, or
 /// one that holds a file of another name.

@@ -25,6 +25,7 @@ use crate::host::filesystem::{Bind, ExportChild, ExportPlan, Owner};
 use crate::host::network::{Access, NetworkPolicy};
 use crate::host::paths::resolve;
 use crate::host::process::{Opened, Process, ProcessRef};
+use crate::host::runtime::Hypervisor;
 use crate::host::sandbox::distro::DistroBinding;
 use crate::host::sandbox::layer::{LayerRole, SandboxLayer};
 use crate::host::sandbox::mount::{plan_mounts, validate_mounts};
@@ -52,6 +53,9 @@ const STDIN_END: u8 = 0x0a;
 
 /// The fake VMM and guest that the fixture's restores spawn in place of OpenVMM.
 const HELPER: &str = "host::cli::sandbox::lifecycle::start::tests::restore::restore_helper";
+/// The deprovision that [`deprovision_removes_a_restored_sandbox_from_inside_its_view`] runs.
+const DEPROVISION_HELPER: &str =
+    "host::cli::sandbox::lifecycle::start::tests::restore::deprovision_helper";
 /// OpenVMM's restore-ready event.
 const READY_EVENT: &[u8] = b"OPENVMM_RESTORE_READY_V1\n";
 /// The workload of the fixture's restored sandboxes.
@@ -86,7 +90,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(nic: bool) -> Self {
-        let restore = RestoreFixture::current(nic);
+        Self::captured_by(nic, Hypervisor::Kvm)
+    }
+
+    /// Returns the fixture of [`new`](Self::new), whose snapshot `backend` captured.
+    fn captured_by(nic: bool, backend: Hypervisor) -> Self {
+        let mut restore = RestoreFixture::current(nic);
+        restore.captured_by(backend);
         let root = tempfile::tempdir().unwrap();
         let store = Store::create(&root.path().join("store")).unwrap();
         let snapshot = restore.opened();
@@ -542,7 +552,7 @@ fn a_failed_restore_ends_its_vm_and_its_launch_before_its_snapshot_goes_free() {
         (
             "failing",
             ErrorCode::Other,
-            "the restored workload ended with Exit status 3",
+            "the restored workload ended with exit status 3",
         ),
         // A guest that hangs up proves no exit: as for a cold start, its VM has the grace to exit
         // by itself before the start ends it.
@@ -565,6 +575,32 @@ fn a_failed_restore_ends_its_vm_and_its_launch_before_its_snapshot_goes_free() {
         assert!(locked.journal().unwrap().is_none(), "{behavior}");
         assert!(locked.runtime().unwrap().is_none(), "{behavior}");
         assert!(fixture.snapshot_free(), "{behavior}");
+    }
+}
+
+/// A restored workload that does not exit with status 0 fails the start with an error that names
+/// its end as the guest reports it, and its status, as `doc/usage.md` says: `exit` and its exit
+/// status for a workload that exits, and `signal` and 128 plus the signal's number for one that a
+/// signal ends, as an `EXIT` frame names them.
+#[test]
+fn a_failed_restored_workload_is_named_as_its_guest_reports_its_end() {
+    for (behavior, end) in [
+        ("failing", "exit status 3"),
+        ("signaled", "signal status 143"),
+    ] {
+        let fixture = Fixture::new(false);
+        let error = fixture
+            .start("state", fixture.restore.config.clone(), behavior, 30.0)
+            .unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(ErrorCode::Other),
+            "{behavior}: {error:?}"
+        );
+        assert!(
+            error.message().is_some_and(|text| text.contains(end)),
+            "{behavior}: {error:?}"
+        );
     }
 }
 
@@ -693,6 +729,21 @@ fn a_later_start_restores_again_with_an_upper_in_ram_but_never_with_a_scratch_im
     }
 }
 
+/// A restore boots the processors that its snapshot had online, whatever the processors with
+/// which the sandbox's configuration boots it cold, such as those that `--processors` records.
+#[test]
+fn a_restore_boots_the_processors_that_its_snapshot_had_online_whatever_its_record_holds() {
+    for processors in [1, 4, 8] {
+        let fixture = Fixture::new(false);
+        let mut config = fixture.restore.config.clone();
+        config.processors = processors;
+        fixture.start("state", config, "ready", 30.0).unwrap();
+        let (record, _) = fixture.activation("state");
+        // The snapshot's two online processors, of four.
+        assert_eq!(record.configuration().resources.cpus, 2, "{processors}");
+    }
+}
+
 #[test]
 fn a_restore_whose_command_dies_before_ready_never_activates_and_recovery_ends_its_vm() {
     let fixture = Fixture::new(false);
@@ -752,6 +803,7 @@ fn deprovision_removes_a_restored_sandboxs_view_only_under_its_snapshots_lock() 
     let options = ProvisionConfig {
         hypervisor: "kvm",
         cpu_profile: None,
+        processors: None,
         memory_mib: 512,
         cmdline: "",
         ram_upper_percent: None,
@@ -782,6 +834,89 @@ fn deprovision_removes_a_restored_sandboxs_view_only_under_its_snapshots_lock() 
         .unwrap();
 }
 
+/// A deprovision whose current directory is a restored sandbox's view of its snapshot removes the
+/// view and the state directory, which Windows keeps while they hold the current directory of a
+/// process: as `deprovision ..` run from the view does, and one run from a link to the view, a
+/// junction on Windows, whose path names no ancestor of the view. Each runs in a process of its
+/// own, the helper, whose current directory the test sets.
+#[test]
+fn deprovision_removes_a_restored_sandbox_from_inside_its_view() {
+    let fixture = Fixture::new(false);
+    let image = fixture.root.path().join("distro.erofs");
+    fs::write(&image, b"distro layer\n").unwrap();
+    let layer = SandboxLayer::new(
+        LayerRole::Distro,
+        image.to_str().unwrap(),
+        "11111111-1111-1111-1111-111111111111",
+    );
+    let options = ProvisionConfig {
+        hypervisor: "kvm",
+        cpu_profile: None,
+        processors: None,
+        memory_mib: 512,
+        cmdline: "",
+        ram_upper_percent: None,
+        hostname: DEFAULT_HOSTNAME,
+        workload_identity: DEFAULT_WORKLOAD_IDENTITY,
+        export: None,
+        network: None,
+    };
+    let link = fixture.state("link");
+    for (state, linked) in [("state", false), ("linked", true)] {
+        let state_dir = fixture.state(state);
+        vm::create_private_dir(&state_dir).unwrap();
+        {
+            let held = fixture.store.lock(&name(), Deadline::after(5.0)).unwrap();
+            let snapshot = held.open().unwrap();
+            let vm = VmDir::open(&state_dir).unwrap();
+            vm::create(
+                &fixture.restore.runtime,
+                &fixture.restore.config,
+                Some(&snapshot),
+                &vm,
+            )
+            .unwrap();
+        }
+        let distro = RecordedDistro::new(&layer, DistroBinding::verify(&layer).unwrap()).unwrap();
+        let text = serialize_launch(&distro, None, &options, Some(&fixture.source())).unwrap();
+        write_json(&state_dir.join(CONFIG_NAME), &text).unwrap();
+        let view = state_dir.join(OPENVMM_DIR);
+        let (current_dir, state_path) = if linked {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(&view, &link).unwrap();
+            #[cfg(windows)]
+            crate::host::tests::junction(&link, &view);
+            (link.clone(), state_dir.to_str().unwrap())
+        } else {
+            (view, "..")
+        };
+        let mut helper = std::process::Command::new(std::env::current_exe().unwrap());
+        helper
+            .args(["--exact", DEPROVISION_HELPER, "--ignored", "--nocapture"])
+            .arg(state_path)
+            .current_dir(current_dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let output = crate::host::tests::spawn_locked(&mut helper)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        assert!(output.status.success(), "{state}: {output:?}");
+        assert!(!state_dir.exists(), "{state}");
+    }
+}
+
+/// Deprovisions the state directory that the last argument names, from the current directory
+/// that the test that runs it sets; its path follows libtest's own arguments, as a filter that
+/// names no test.
+#[test]
+#[ignore = "the deprovision of a test of deprovision's current directory, which that test runs"]
+fn deprovision_helper() {
+    let state_path = std::env::args().next_back().unwrap();
+    deprovision(&state_path, &Artifacts { root: None }, 5.0).unwrap();
+}
+
 /// A start of a restored sandbox refuses a share of its snapshot store, through which the guest
 /// could change the snapshot's files that the view of each restore links, before it takes the
 /// snapshot's lock or launches anything.
@@ -805,6 +940,7 @@ fn a_restored_start_refuses_a_share_of_its_snapshot_store() {
     let options = ProvisionConfig {
         hypervisor: if cfg!(windows) { "whp" } else { "kvm" },
         cpu_profile: None,
+        processors: None,
         memory_mib: 512,
         cmdline: "",
         ram_upper_percent: None,
@@ -836,9 +972,22 @@ fn a_restored_start_refuses_a_share_of_its_snapshot_store() {
 /// placeholder, with its block sizes.
 const RESTORED_LAYER: [u8; 4096] = [0; 4096];
 
-/// A backend that this host's operating system runs, other than the KVM of the fixture's snapshot:
-/// only a start checks the snapshot's backend, against its runtime's.
+/// A backend that this host's operating system runs, other than the KVM that captured the snapshot
+/// of [`Fixture::new`], which `snapshot restore` refuses before it provisions anything.
 const OTHER_BACKEND: &str = if cfg!(windows) { "whp" } else { "mshv" };
+
+/// This host's own backend, which captures the snapshot of the restores that pass the checks of
+/// their provision: each start of their sandboxes then ends before it launches or links anything,
+/// since the fakes of [`artifact_root`] have another runtime identity than the snapshot's, which
+/// only a start checks.
+const HOST_BACKEND: Hypervisor = if cfg!(windows) {
+    Hypervisor::Whp
+} else {
+    Hypervisor::Kvm
+};
+
+/// The start of the refusal of a start whose runtime identity is not its snapshot's.
+const RUNTIME_IDENTITY_REFUSAL: &str = "snapshot runtime identity differs";
 
 /// Returns an artifact root with the fakes and provenance whose presence a start checks before
 /// it launches anything, which no start of these tests runs.
@@ -870,11 +1019,11 @@ fn artifact_root(root: &Path) -> String {
 /// `snapshot restore` provisions a sandbox whose configuration records the snapshot, the store as
 /// the command resolved it, and the workload, an exec request that may hold whitespace and
 /// quotes, which no boot token can, and starts it as a restore of that snapshot: a start under
-/// another backend than the snapshot's, which only a start checks, fails before it launches or
-/// links anything, and leaves the sandbox provisioned.
+/// another runtime identity than the snapshot's, which only a start checks, fails before it
+/// launches or links anything, and leaves the sandbox provisioned.
 #[test]
 fn snapshot_restore_records_its_source_and_starts_a_restore_of_it() {
-    let fixture = Fixture::new(false);
+    let fixture = Fixture::captured_by(false, HOST_BACKEND);
     let root = artifact_root(&fixture.state("checkout"));
     let layer = fixture.state("distro.erofs");
     fs::write(&layer, RESTORED_LAYER).unwrap();
@@ -896,7 +1045,7 @@ fn snapshot_restore_records_its_source_and_starts_a_restore_of_it() {
         "--upper",
         "ram",
         "--hypervisor",
-        OTHER_BACKEND,
+        HOST_BACKEND.as_str(),
         "--memory-mib",
         "512",
         "--entrypoint",
@@ -911,9 +1060,11 @@ fn snapshot_restore_records_its_source_and_starts_a_restore_of_it() {
     assert!(unrecognized.is_empty(), "{unrecognized:?}");
     let error = snapshots::run(Some(&root), command).unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error:?}");
-    assert_eq!(
-        error.message(),
-        Some("snapshot backend differs from the runtime's hypervisor")
+    assert!(
+        error
+            .message()
+            .is_some_and(|message| message.starts_with(RUNTIME_IDENTITY_REFUSAL)),
+        "{error:?}"
     );
     let record = read_config(&state.join(CONFIG_NAME)).unwrap();
     assert_eq!(record["source_snapshot"], "source");
@@ -993,7 +1144,7 @@ fn snapshot_restore_refuses_a_share_of_its_snapshot_store_before_it_provisions()
 fn snapshot_restore_refuses_a_configuration_that_its_snapshot_cannot_restore_before_it_provisions()
 {
     const MIB: u64 = 1024 * 1024;
-    let fixture = Fixture::new(false);
+    let fixture = Fixture::captured_by(false, HOST_BACKEND);
     let root = artifact_root(&fixture.state("checkout"));
     let store = fixture.root.path().join("store");
     let state = fixture.state("command");
@@ -1017,7 +1168,7 @@ fn snapshot_restore_refuses_a_configuration_that_its_snapshot_cannot_restore_bef
                 layer.display()
             ),
             "--hypervisor".to_owned(),
-            OTHER_BACKEND.to_owned(),
+            HOST_BACKEND.as_str().to_owned(),
             "--timeout".to_owned(),
             "10".to_owned(),
         ];
@@ -1079,11 +1230,13 @@ fn snapshot_restore_refuses_a_configuration_that_its_snapshot_cannot_restore_bef
     assert!(fixture.snapshot_free());
     assert!(fixture.spawned().is_empty());
     // Nothing stays behind, so a corrected restore into the same state directory provisions its
-    // sandbox, whose start another backend than the snapshot's then ends.
+    // sandbox, whose start another runtime identity than the snapshot's then ends.
     let error = restore(Some("512"), 4096, None);
-    assert_eq!(
-        error.message(),
-        Some("snapshot backend differs from the runtime's hypervisor")
+    assert!(
+        error
+            .message()
+            .is_some_and(|message| message.starts_with(RUNTIME_IDENTITY_REFUSAL)),
+        "{error:?}"
     );
     assert!(state.join(CONFIG_NAME).exists());
     let artifacts = Artifacts {
@@ -1092,6 +1245,65 @@ fn snapshot_restore_refuses_a_configuration_that_its_snapshot_cannot_restore_bef
     deprovision(state.to_str().unwrap(), &artifacts, 5.0).unwrap();
     assert!(!state.exists());
     assert!(fixture.snapshot_free());
+}
+
+/// `snapshot restore` refuses another backend than the one that captured its snapshot, which each
+/// start of its sandbox takes from the sandbox's configuration, and every start would refuse:
+/// before it records the sandbox, so that no provisioned sandbox stays behind, which a restore
+/// under the snapshot's backend into the same state directory would find provisioned. The refusal
+/// names both backends, and `run --restore-snapshot` refuses another backend alike.
+#[test]
+fn snapshot_restore_refuses_another_backend_than_its_snapshots_before_it_provisions() {
+    let fixture = Fixture::new(false);
+    let root = artifact_root(&fixture.state("checkout"));
+    let layer = fixture.state("distro.erofs");
+    fs::write(&layer, RESTORED_LAYER).unwrap();
+    let layer = format!(
+        "distro,{},11111111-1111-1111-1111-111111111111",
+        layer.display()
+    );
+    let store = fixture.root.path().join("store");
+    let state = fixture.state("command");
+    // A configuration that the snapshot restores, but under another backend than its own, KVM.
+    let options = [
+        "--store-dir",
+        store.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--layer",
+        layer.as_str(),
+        "--upper",
+        "ram",
+        "--hypervisor",
+        OTHER_BACKEND,
+        "--memory-mib",
+        "512",
+        "--timeout",
+        "10",
+    ];
+    let refusal =
+        format!("snapshot backend kvm differs from the runtime's hypervisor {OTHER_BACKEND}");
+    let arguments: Vec<String> = ["restore", "source"]
+        .into_iter()
+        .chain(options)
+        .map(str::to_owned)
+        .collect();
+    let (command, unrecognized) = snapshots::parse(&arguments).unwrap();
+    assert!(unrecognized.is_empty(), "{unrecognized:?}");
+    let error = snapshots::run(Some(&root), command).unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error:?}");
+    assert_eq!(error.message(), Some(refusal.as_str()));
+    assert!(!state.exists());
+    let one_off: Vec<&str> = ["--restore-snapshot", "source"]
+        .into_iter()
+        .chain(options)
+        .collect();
+    let error = run::run(Some(&root), run_options(&one_off)).unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error:?}");
+    assert_eq!(error.message(), Some(refusal.as_str()));
+    assert!(!state.exists());
+    assert!(fixture.snapshot_free());
+    assert!(fixture.spawned().is_empty());
 }
 
 /// `snapshot restore` refuses a hypervisor that this host's operating system cannot run, which
@@ -1198,11 +1410,11 @@ fn snapshot_restore_refuses_a_state_directory_whose_restore_ready_socket_openvmm
 
 /// `run --restore-snapshot` takes the workloads that `snapshot restore` takes, exec requests that
 /// may hold whitespace and quotes, which no boot token can: its one-off provisions the sandbox and
-/// starts a restore of the snapshot, which another backend than the snapshot's ends before it
-/// launches or links anything, and then removes the sandbox.
+/// starts a restore of the snapshot, which another runtime identity than the snapshot's ends
+/// before it launches or links anything, and then removes the sandbox.
 #[test]
 fn a_one_off_restore_takes_the_workloads_of_snapshot_restore() {
-    let fixture = Fixture::new(false);
+    let fixture = Fixture::captured_by(false, HOST_BACKEND);
     let root = artifact_root(&fixture.state("checkout"));
     let layer = fixture.state("distro.erofs");
     fs::write(&layer, RESTORED_LAYER).unwrap();
@@ -1224,7 +1436,7 @@ fn a_one_off_restore_takes_the_workloads_of_snapshot_restore() {
         "--upper",
         "ram",
         "--hypervisor",
-        OTHER_BACKEND,
+        HOST_BACKEND.as_str(),
         "--memory-mib",
         "512",
         "--entrypoint",
@@ -1236,9 +1448,11 @@ fn a_one_off_restore_takes_the_workloads_of_snapshot_restore() {
     ]);
     let error = run::run(Some(&root), options).unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Unsupported), "{error:?}");
-    assert_eq!(
-        error.message(),
-        Some("snapshot backend differs from the runtime's hypervisor")
+    assert!(
+        error
+            .message()
+            .is_some_and(|message| message.starts_with(RUNTIME_IDENTITY_REFUSAL)),
+        "{error:?}"
     );
     assert!(!state.exists());
     assert!(fixture.snapshot_free());

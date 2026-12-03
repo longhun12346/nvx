@@ -28,6 +28,10 @@ const COMMAND_HELPER: &str = "host::cli::snapshots::capture::tests::command_help
 /// Names the VM directory that a fake VMM started before its capture enters once its capability
 /// arrives.
 const STARTED_VM_DIR: &str = "NVX_CAPTURE_STARTED_VM_DIR";
+/// The fatal error with which the fake VMM of the `startup` behavior ends its log, as OpenVMM ends
+/// it once it refuses its configuration.
+const STARTUP_FAILURE: &str = "fatal error: failed to launch vm worker\n\nCaused by:\n    0: the \
+                               fake VMM refused its configuration";
 
 type Inventory = Vec<(PathBuf, (u64, u128), u64, std::time::SystemTime)>;
 
@@ -387,6 +391,49 @@ fn a_capture_refuses_a_hypervisor_that_this_host_cannot_run_before_it_creates_it
     assert!(!fixture.root.path().join("store").exists());
 }
 
+/// Captures `snapshot` with the fixture's fake VMM into the store that `store_dir` names.
+fn capture_into(fixture: &Fixture, snapshot: &str, store_dir: &Path) {
+    let mut options = fixture.options(snapshot);
+    options.store_dir = store_dir.to_str().unwrap().to_owned();
+    options.timeout = 20;
+    capture(&options, &runtime(fixture.root.path()), |prepared| {
+        Ok(fake_spawn(fixture.root.path(), prepared, "publish"))
+    })
+    .unwrap();
+}
+
+/// A capture resolves its `--store-dir` as the CLI resolves the other host paths that it creates:
+/// a `..` after a missing directory cancels that directory, on Linux as on Windows, so
+/// `missing/../store` names `store`, where the capture publishes without creating `missing`.
+#[test]
+fn a_capture_cancels_a_missing_directory_before_a_dotdot_of_its_store_dir() {
+    let fixture = Fixture::new();
+    let missing = fixture.root.path().join("missing");
+    capture_into(&fixture, "cancelled", &missing.join("..").join("store"));
+    assert!(!missing.exists());
+    let store = fixture.store();
+    let held = store
+        .lock(&name("cancelled"), Deadline::after(10.0))
+        .unwrap();
+    assert!(held.open().is_ok());
+}
+
+/// A capture resolves a link of its `--store-dir` to the store that the link names, as
+/// `snapshot restore` resolves its own `--store-dir`, and publishes there.
+#[test]
+fn a_capture_publishes_into_the_store_that_a_link_of_its_store_dir_names() {
+    let fixture = Fixture::new();
+    let store = fixture.store();
+    let alias = fixture.root.path().join("alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(store.root.dir(), &alias).unwrap();
+    #[cfg(windows)]
+    crate::host::tests::junction(&alias, store.root.dir());
+    capture_into(&fixture, "linked", &alias);
+    let held = store.lock(&name("linked"), Deadline::after(10.0)).unwrap();
+    assert!(held.open().is_ok());
+}
+
 #[test]
 fn a_capture_with_net_gives_its_vm_a_deny_all_nic_which_its_snapshot_keeps() {
     let fixture = Fixture::new();
@@ -651,6 +698,50 @@ fn a_capture_that_the_guest_reports_took_no_snapshot_fails_at_once_without_finis
         fs::read_dir(fixture.store().entries.dir()).unwrap().count(),
         0
     );
+}
+
+#[test]
+fn a_capture_whose_openvmm_fails_during_startup_fails_with_its_report_and_log() {
+    // OpenVMM says why it refused its configuration, as for a CPU profile that the host's CPU is
+    // not in, only in its log. It ends before it serves its control endpoint, or, once it served
+    // it, closes the session that the capture opened and ends a while later.
+    for behavior in ["startup", "closing"] {
+        let fixture = Fixture::new();
+        let error = fixture.capture(behavior, behavior, 20).unwrap_err();
+        assert_eq!(
+            error.code(),
+            Some(ErrorCode::Exited),
+            "{behavior}: {error:?}"
+        );
+        let expected = format!(
+            "OpenVMM exited during startup: vmm-failure status 1; OpenVMM's log ends with: \
+             {STARTUP_FAILURE}"
+        );
+        assert_eq!(error.message(), Some(expected.as_str()), "{behavior}");
+        assert!(fixture.vm_dir().join("launch.json").exists(), "{behavior}");
+        assert!(!fixture.vm_dir().join(KEY_FILE).exists(), "{behavior}");
+        assert_eq!(
+            fs::read_dir(fixture.store().entries.dir()).unwrap().count(),
+            0,
+            "{behavior}"
+        );
+    }
+}
+
+#[test]
+fn a_control_session_that_openvmm_broke_fails_as_its_exit() {
+    // A session whose stream breaks, as OpenVMM's end breaks it, fails as one that it closed.
+    for kind in [
+        std::io::ErrorKind::BrokenPipe,
+        std::io::ErrorKind::ConnectionReset,
+    ] {
+        let error = control_error(SessionError::Io(kind.into()));
+        assert_eq!(error.code(), Some(ErrorCode::Exited), "{kind:?}");
+    }
+    let error = control_error(SessionError::Io(
+        std::io::ErrorKind::PermissionDenied.into(),
+    ));
+    assert_eq!(error.code(), Some(ErrorCode::Io));
 }
 
 #[test]
@@ -1025,6 +1116,22 @@ fn respond(stream: &mut (impl Read + Write), capability: &[u8], behavior: &Value
     }
 }
 
+/// Fails as OpenVMM does once it refuses its configuration: publishes its outcome report, and logs
+/// its fatal error.
+fn refuse_configuration() {
+    crate::host::platform::write_private(
+        Path::new("outcome.json"),
+        &serde_json::to_vec(&json!({
+            "outcome": { "operation": "capture", "category": "vmm-failure", "status_code": 1 },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    // The fatal error starts a line of its own, after what the test harness printed.
+    std::io::stdout().flush().unwrap();
+    eprintln!("\n{STARTUP_FAILURE}");
+}
+
 #[test]
 #[ignore = "authenticated fake VMM subprocess; not real-VM capture proof"]
 fn capture_helper() {
@@ -1051,6 +1158,31 @@ fn capture_helper() {
     let recipe: Value = serde_json::from_slice(&fs::read(recipe_path).unwrap()).unwrap();
     let endpoint = recipe["endpoint"].as_str().unwrap();
     let behavior = &recipe["behavior"];
+    if behavior == "startup" {
+        // As OpenVMM does once it refuses its configuration, the fake ends before it serves its
+        // control endpoint.
+        refuse_configuration();
+        std::process::exit(1);
+    }
+    if behavior == "closing" {
+        // OpenVMM may serve its control endpoint before it refuses its configuration: it then
+        // closes the session that the capture opened, and ends a while later.
+        #[cfg(target_os = "linux")]
+        let mut session = std::os::unix::net::UnixListener::bind(endpoint)
+            .unwrap()
+            .accept()
+            .unwrap()
+            .0;
+        #[cfg(windows)]
+        let mut session = platform::tests::control_server(endpoint);
+        #[cfg(windows)]
+        platform::tests::accept_control(&session);
+        assert_eq!(read_record(&mut session).0, OUTER_HOST_ATTACH);
+        refuse_configuration();
+        drop(session);
+        thread::sleep(Duration::from_millis(500));
+        std::process::exit(1);
+    }
     // A guest that captured no snapshot runs on, and so does its session.
     let runs_on = behavior == "refuse" || behavior == "continue";
     #[cfg(target_os = "linux")]

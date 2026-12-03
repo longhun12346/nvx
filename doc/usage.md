@@ -114,7 +114,7 @@ each code, which callers of the `nvx` library see in its place.
 | `foreign-files` | 1 | `deprovision` found files that NVX does not own in the state directory, which the message names, and kept them with the directory. |
 | `outcome-report-exists` | 1 | A file exists at the `--outcome-report` path. |
 | `scratch-claimed` | 1 | Another sandbox claims the scratch image. |
-| `exited` | 1 | OpenVMM exited, as when a start fails, whose message names the category and status of OpenVMM's outcome report when it has one, and, for an OpenVMM that failed on its own, ends with the end of OpenVMM's log. |
+| `exited` | 1 | OpenVMM exited, as when a start or a capture fails, whose message names the category and status of OpenVMM's outcome report when it has one, and, for an OpenVMM that failed on its own, ends with the end of OpenVMM's log. |
 | `still-running` | 1 | A stop could not confirm the VM process's exit, so the caller keeps its verified process. The message says that a process that its forced termination reached is stuck exiting. |
 | `exec-refused` | 1 | The guest agent refused the workload, as for a working directory that it cannot use. |
 | `endpoint-closed` | 1 | OpenVMM closed the control endpoint, as it does when the VM shuts down. |
@@ -188,8 +188,8 @@ nvx/target/release/nvx run
 | `--host-loopback {allow,deny}` | existing mapping | Control access between the guest and host loopback services. Explicit `allow` is bidirectional: the guest reaches host loopback through its gateway, and every TCP and UDP port on which the guest listens is published on host loopback for the host alone, or with `--network-ingress allow` admits the host as well; it needs a `--net` prefix of `/29` or shorter, which OpenVMM checks; see [Host-loopback access](run.md#host-loopback-access). |
 | `--network-proxy IPV4:TCP-PORT` | none | Allow one explicit host TCP proxy endpoint. |
 | `--host-loopback-forward PROTOCOL:HOST_PORT:GUEST_PORT` | none | Publish one TCP or UDP localhost port to the guest; repeat to add forwards. |
-| `--outcome-report PATH` | none | Write a bounded local JSON outcome report to a new file in an existing plain directory. A cold boot rejects an existing destination before launch and never replaces a file or follows a destination symlink. On Windows, it also rejects before launch a file name with a colon, which names a stream of another file there rather than a new file. A missing report or publication failure is diagnosed without replacing OpenVMM's exit status. A restore refuses it. |
-| `--cmdline TEXT` | empty | Append kernel parameters. The tokens that NVX renders for the guest's root, view, and shares, such as `nvx_hostname`, `nvx_machine_id`, `nvx_maps`, and `nvx_share`, `virtfs_*` tokens, those that OpenVMM's machine profile owns, such as `console=`, `earlycon=`, `nr_cpus=`, and the `virtnet_*` bootstrap tokens, and the clock parameters that OpenVMM's time ABI refuses at every cold boot, `tsc_early_khz` and `lapic_timer_hz`, with or without a value and in any dash spelling, are refused before the launch, with `--dry-run` too; see [Effective Command Line](design/5.1-boot-protocol.md#512-effective-command-line). A cold boot takes the blockless mode from `nvx_mode=` or `nvx_lifecycle=`, `one-shot` by default, and the workload identity from `nvx_identity=UID:GID` or from both `nvx_workload_uid=` and `nvx_workload_gid=`, and refuses a mode or an identity given more than once. Cold boots reject double quotes and a standalone `--` token, which the VM control console cannot represent, wherever Linux reads whitespace around the `--`, as at a vertical tab or the `0xa0` in `à`. With or without `--mount` shares, cold boots refuse, before the launch and with `--dry-run` too, a kernel command line beyond its 1024-byte budget: the text and the tokens that NVX renders, the bootstrap tokens that OpenVMM appends for the shares, if any, and a NUL. A restore refuses it. |
+| `--outcome-report PATH` | none | Write a bounded local JSON outcome report to a new file in an existing plain directory. A `..` after a missing directory cancels that directory, so `missing/../report.json` names `report.json`. A cold boot rejects an existing destination before launch and never replaces a file or follows a destination symlink. On Windows, it also rejects before launch a file name with a colon, which names a stream of another file there rather than a new file. A missing report or publication failure is diagnosed without replacing OpenVMM's exit status. A restore refuses it. |
+| `--cmdline TEXT` | empty | Append kernel parameters. The tokens that NVX renders for the guest's root, view, and shares, such as `nvx_hostname`, `nvx_machine_id`, `nvx_maps`, and `nvx_share`, `nvx_sandbox`, with which `sandbox` hands the guest to the init of its layered root, `virtfs_*` tokens, those that OpenVMM's machine profile owns, such as `console=`, `earlycon=`, `nr_cpus=`, and the `virtnet_*` bootstrap tokens, and the clock parameters that OpenVMM's time ABI refuses at every cold boot, `tsc_early_khz` and `lapic_timer_hz`, with or without a value and in any dash spelling, are refused before the launch, with `--dry-run` too; see [Effective Command Line](design/5.1-boot-protocol.md#512-effective-command-line). A cold boot takes the blockless mode from `nvx_mode=` or `nvx_lifecycle=`, `one-shot` by default, and the workload identity from `nvx_identity=UID:GID` or from both `nvx_workload_uid=` and `nvx_workload_gid=`, and refuses a mode or an identity given more than once. Cold boots reject double quotes and a standalone `--` token, which the VM control console cannot represent, wherever Linux reads whitespace around the `--`, as at a vertical tab or the `0xa0` in `à`. With or without `--mount` shares, cold boots refuse, before the launch and with `--dry-run` too, a kernel command line beyond its 1024-byte budget: the text and the tokens that NVX renders, the bootstrap tokens that OpenVMM appends for the shares, if any, and a NUL. A restore refuses it. |
 | `--restore-snapshot NAME` | none | Restore the snapshot `NAME` of `--store-dir`, which [`snapshot capture`](#snapshot-capture) published, in place of a cold boot, as described below. A raw OpenVMM snapshot directory is refused. |
 | `--store-dir PATH` | none | The named snapshot store of `--restore-snapshot`, which a restore requires. |
 | `--state-dir PATH` | none | The directory of a restore's sandbox, which a restore requires: one that does not exist, outside the store, on the store's filesystem. The run creates it, and removes it once it ends. A cold boot refuses it. |
@@ -304,6 +304,7 @@ nvx/target/release/nvx sandbox
     [--hostname NAME]
     [--workload-user UID:GID]
     [--memory-mib MIB]
+    [--processors {1,2,4,8}]
     [--timeout SECONDS]
     [--wait SECONDS]
     [--exec-timeout-ms MILLISECONDS]
@@ -369,6 +370,7 @@ their names cannot be abbreviated either.
 | `--hostname NAME` | `nvx-sandbox` | Set the workload UTS hostname. |
 | `--workload-user UID:GID` | `65534:65534` | Select the fixed non-root workload identity for `run` or `provision`. Both IDs must be ASCII decimal integers from 1 to 4294967294, without signs, whitespace, or underscores. |
 | `--memory-mib MIB` | `256` | Set guest memory in MiB, an ASCII decimal integer from 1 to 17592186044415, without signs, whitespace, or underscores. |
+| `--processors {1,2,4,8}` | `1` | Select the microVM processor count of `run` or `provision`, written as one of the choices, as for [`run`](#run). `provision` records the count, and each `start` boots the sandbox with it; other sandbox operations reject this option. A sandbox that [`snapshot restore`](#snapshot-restore) provisioned keeps the processors that its snapshot had online. |
 | `--timeout SECONDS` | `60` | Set the timeout for each managed control request and its response in `run`, `start`, `exec`, and `stop`, within which the workload of `run` and `exec`, whose output streams until it ends, must end; the longest time that `run` and `stop` wait for the VM to exit once the guest shuts it down; and the longest time that `provision`, `start`, `exec`, `stop`, and `deprovision` wait for another lifecycle transition of the sandbox. It is a decimal number, with an optional fraction and exponent, that must be finite and greater than 0. |
 | `--wait SECONDS` | `60` | Set the longest time that a managed `exec` waits for the `exec` that another `nvx` process runs in the sandbox to end and release the sandbox's exec lock, since a sandbox runs one `exec` at a time; it then fails with `sandbox-busy`. `stop` never waits for an `exec`. Like `--timeout`, which still bounds each wait for another lifecycle transition, it is a decimal number that must be finite and greater than 0. |
 | `--exec-timeout-ms MILLISECONDS` | `0` | Set the guest's timeout of the workload of `run` or `exec` to an ASCII decimal integer from 0 to 4294967295, without signs, whitespace, or underscores; zero disables the workload deadline. This is separate from the finite host `--timeout` control deadline. |
@@ -393,7 +395,7 @@ their names cannot be abbreviated either.
 | `--host-loopback {allow,deny}` | guest to host | Control access between the workload and host loopback services for `run` or `provision`. Without the option, the workload reaches host loopback through its gateway, subject to the egress policy, and no port is published; `deny` closes both directions. Explicit `allow` is bidirectional: the workload reaches host loopback through its gateway, and every TCP and UDP port on which the workload listens is published on host loopback for the host alone, or with `--network-ingress allow` admits the host as well; see [Host-loopback access](run.md#host-loopback-access). |
 | `--network-proxy IPV4:TCP-PORT` | none | Make the network proxy-only: the workload reaches the HTTP or HTTPS proxy that listens on host `127.0.0.1:TCP-PORT` at `IPV4:TCP-PORT`, where `IPV4` must be the guest gateway, and nothing else. `TCP-PORT` can't be 53, where OpenVMM answers DNS at the gateway. Requires `--network-egress deny` and `--host-loopback deny`, and refuses egress rules, `--network-ingress allow`, and forwards. NVX gives the workloads of a cold boot no proxy settings; see [Proxy-only networking](run.md#proxy-only-networking). |
 | `--host-loopback-forward PROTOCOL:HOST_PORT:GUEST_PORT` | none | Publish one TCP or UDP localhost port to the guest; repeat to add forwards. Requires `--host-loopback allow`. A UDP forward also requires egress allowed by default and no deny rule that covers the guest network, which carries its replies; OpenVMM lets the replies on a forwarded TCP connection through whatever the egress policy. |
-| `--outcome-report PATH` | none | Write a bounded local JSON outcome report: for `run`, OpenVMM's report of its VM, which the guest stopped after the workload; for `exec`, the workload's outcome. On Windows, `run` and `exec` refuse a file name with a colon, which names a stream of another file there rather than a new file, before anything runs. |
+| `--outcome-report PATH` | none | Write a bounded local JSON outcome report: for `run`, OpenVMM's report of its VM, which the guest stopped after the workload; for `exec`, the workload's outcome. A `..` after a missing directory cancels that directory, as for [`run`](#run). On Windows, `run` and `exec` refuse a file name with a colon, which names a stream of another file there rather than a new file, before anything runs. |
 | `--cmdline TEXT` | empty | Append non-sandbox kernel parameters, which `nvx` reads as Linux does: split at whitespace, which includes the `0xa0` in `à`, outside double quotes, with names that match whether they spell a dash or an underscore. Parameters whose names start with `nvx_` or `virtfs_` are reserved and refused, even inside a quoted value, and so are a `--` or unclosed quote that hides the tokens that OpenVMM appends, double quotes, which the VM control console cannot represent, the tokens that OpenVMM's machine profile owns, such as `console=`, `earlycon=`, `nr_cpus=`, and the `virtnet_*` bootstrap tokens, and the clock parameters that OpenVMM's time ABI refuses at every cold boot, `tsc_early_khz` and `lapic_timer_hz`; see [Experimental single-workload sandbox](run.md#experimental-single-workload-sandbox) and [Effective Command Line](design/5.1-boot-protocol.md#512-effective-command-line). The guest powers off if its kernel applies another clock parameter that the time ABI forbids, such as `tsc=unstable`. |
 | `--dry-run` | off | For `run` only, print the generated OpenVMM microVM command without launching it. Other operations reject this option. |
 
@@ -421,10 +423,12 @@ nvx/target/release/nvx snapshot capture baseline \
 
 Use `mshv` on Linux/MSHV or `whp` on Windows; a hypervisor that this host's
 operating system cannot run fails with `unsupported` before the store is
-created. The store's parent must exist; the store and its capture VM are
-private to the current user. Capture uses the identified OpenVMM, kernel and
-Alpine initramfs already installed in the artifact root, without downloading
-substitutes or accepting `NVX_OPENVMM` overrides.
+created. `--store-dir` resolves as it does for `snapshot restore`: a `..` after
+a missing directory cancels that directory, so `missing/../store` names
+`store`, and a link names its target. The store's parent must exist; the store
+and its capture VM are private to the current user. Capture uses the identified
+OpenVMM, kernel and Alpine initramfs already installed in the artifact root,
+without downloading substitutes or accepting `NVX_OPENVMM` overrides.
 
 The VM boots with `nvx_sandbox=1` and no workload or layered root. Its sparse
 placeholder image is at most `--image-capacity-mib` (1024 by default), and its
@@ -447,16 +451,26 @@ Only a successful capture whose own VMM exits within `--timeout` (60 whole
 seconds by default) can publish, and prints `Snapshot captured`. The immutable
 named directory contains exactly `key.bin`, `snapshot.json` and `openvmm/`; an
 existing name is never replaced. Capture's own VM directory is then removed. A
-timed-out VM is stopped but its capture is never finished. When the guest agent
-reports that the capture took no snapshot, because OpenVMM refused or rolled it
-back and the guest runs on, the command fails at once with `protocol` and the
-reported category, such as `capture-continued`, rather than wait out
-`--timeout`. That and other control or launch-record failures also stop the
-command's verified VM without finishing it. The next capture command using this
-store ends and removes an interrupted attempt through ordinary launch recovery,
-without resuming or publishing it. Indeterminate recovery retains its evidence
-and reports an error. Unknown files, and nonempty capture-slot contents that
-neither a valid launch journal nor a removal marker covers, are kept for
+timed-out VM is stopped but its capture is never finished. An OpenVMM that ends
+on its own before the capture, as one that refuses its configuration does, such
+as for a `--cpu-profile` that the host's CPU is not in, fails the command with
+`exited`, as it fails a `start` (see
+[Managed lifecycle](run.md#managed-lifecycle)). An OpenVMM that closed the
+control session, as it does as it ends, has until `--timeout` to exit, and the
+command terminates it only if it outlives that wait. The error names the
+category and status of OpenVMM's outcome report, and, unless the report says
+that the guest ended the VM, ends with the end of OpenVMM's log, as in
+`OpenVMM exited during startup: vmm-failure status 1; OpenVMM's log ends with:
+fatal error: [E_CPU_GENERATION] failed to launch vm worker\n\nCaused by:\n ...`.
+When the guest agent reports that the capture took no snapshot, because OpenVMM
+refused or rolled it back and the guest runs on, the command fails at once with
+`protocol` and the reported category, such as `capture-continued`, rather than
+wait out `--timeout`. That and other control or launch-record failures also stop
+the command's verified VM without finishing it. The next capture command using
+this store ends and removes an interrupted attempt through ordinary launch
+recovery, without resuming or publishing it. Indeterminate recovery retains its
+evidence and reports an error. Unknown files, and nonempty capture-slot contents
+that neither a valid launch journal nor a removal marker covers, are kept for
 inspection, not deleted; an empty launch lock alone is harmless. Known host and
 OpenVMM atomic staging files are recovered only under either. Before recovery
 deletes a valid journal, the command marks the slot with an empty `removing`
@@ -479,20 +493,22 @@ nvx/target/release/nvx snapshot restore baseline \
 options of [`sandbox provision`](#sandbox), but for those that only an
 execution or a cold boot takes, `--cwd`, `--environment`, `--environment-file`,
 `--inherit-default-environment`, `--exec-timeout-ms`, `--wait`,
-`--outcome-report`, `--cmdline`, `--dry-run`, `--net`, and `--cpu-profile`, then
-starts it from the named snapshot of `--store-dir`. The sandbox's configuration
-records the snapshot, its store, and the sandbox's workload, `--entrypoint` with
-its `--arg` values, and each later `sandbox start` of the sandbox restores the
-snapshot again. Each restore runs the workload over the control protocol, as
-`run` and `exec` do, not from the kernel command line, so its entrypoint and
-arguments may contain whitespace and double quotes, which `sandbox provision`
-refuses; the command checks them as `exec` checks its workload before it
-provisions anything. The state directory must be outside the store. The guest of
-a restore accepts only a fresh scratch image, whose upper no earlier root wrote,
+`--outcome-report`, `--cmdline`, `--dry-run`, `--net`, `--processors`, and
+`--cpu-profile`, then starts it from the named snapshot of `--store-dir`. The
+sandbox's configuration records the snapshot, its store, and the sandbox's
+workload, `--entrypoint` with its `--arg` values, and each later
+`sandbox start` of the sandbox restores the snapshot again. Each restore runs
+the workload over the control protocol, as `run` and `exec` do, not from the
+kernel command line, so its entrypoint and arguments may contain whitespace
+and double quotes, which `sandbox provision` refuses; the command checks them
+as `exec` checks its workload before it provisions anything. The state
+directory must be outside the store. The guest of a restore accepts only a
+fresh scratch image, whose upper no earlier root wrote,
 such as a new empty ext4 image, so a later start of a restored sandbox with a
 scratch image refuses once an earlier start has created the sandbox's view of
 the snapshot, as each start does before its guest can use the image: deprovision
-the sandbox and restore the snapshot again with a fresh one. A missing snapshot
+the sandbox and restore the snapshot again with a fresh one. A snapshot that the
+store does not hold fails with `not-found`, which names it and the store, and
 provisions nothing, and a `--hypervisor` that this host's operating system
 cannot run fails with `unsupported` before the command opens the store; a
 sandbox whose start fails stays provisioned, as after `sandbox provision`.
@@ -505,12 +521,17 @@ scratch. The VM keeps the processors that the snapshot had online, and
 its capacity. The command refuses an image, a scratch image, or a
 `--memory-mib` that the snapshot cannot restore with `unsupported` before it
 provisions anything, since every start of the sandbox would refuse it, and
-each start checks them again. The snapshot's key records the runtime identity
-that captured it: the OpenVMM, kernel, and Alpine initramfs of the artifacts,
-and the versions of the CLI's contracts with its guests. A restore under
-another one, as after an upgrade that installs new artifacts, is refused, and
-the snapshot must be captured again; see [Upgrades](run.md#upgrades). A
-restore must also come within 365 days of the capture, the time ABI's
+each start checks them again. A snapshot restores only under the backend that
+captured it, so the command refuses alike a `--hypervisor` that names another,
+or that `auto` resolves to another, such as KVM for a snapshot that MSHV
+captured: its error names both backends. The snapshot's key records the
+runtime identity that captured it: the OpenVMM, kernel, and Alpine initramfs of
+the artifacts, and the versions of the CLI's contracts with its guests. A
+restore under another one, as after an upgrade that installs new artifacts, is
+refused with `unsupported` and an error that names the parts that differ, such
+as `OpenVMM, initramfs`, and the snapshot must be captured again; see
+[Upgrades](run.md#upgrades). A restore must also come within 365 days of the
+capture, the time ABI's
 [downtime bound](design/3.2-clock-and-time.md#328-downtime-and-continuity): a
 later one fails with `unavailable` before its VM starts, and the snapshot must
 be captured again.
@@ -543,12 +564,14 @@ concurrent restores of one snapshot start one at a time. Once the guest is
 ready, it maps the sandbox's shares and runs the workload, whose standard input
 ends at once and whose output the command forwards as it comes, and waits for
 it to exit with status 0 within `--timeout`, as the default workload, `/bin/sh`,
-does at once; any other end fails the start, which ends the VM. The sandbox
-then runs as a started one does, for `sandbox exec` and `sandbox stop`. A start
-journals its launch as a cold start does, so a restore whose command dies
-before the guest is ready never completes, and the next command of the sandbox
-ends its VM. [`run --restore-snapshot`](#run) restores a snapshot once, in a
-sandbox that it removes.
+does at once; any other end fails the start, which ends the VM, with an error
+that names the end as the guest reports it, and its status, such as
+`the restored workload ended with signal status 143` for a workload that
+`SIGTERM` ends. The sandbox then runs as a started one does, for `sandbox exec`
+and `sandbox stop`. A start journals its launch as a cold start does, so a
+restore whose command dies before the guest is ready never completes, and the
+next command of the sandbox ends its VM. [`run --restore-snapshot`](#run)
+restores a snapshot once, in a sandbox that it removes.
 
 A restore that fails before its guest is ready, in `snapshot restore`, a later
 `sandbox start`, or `run --restore-snapshot`, fails with the restore's evidence
@@ -1624,14 +1647,14 @@ latest revision of the built-in profile of the host's CPU generation:
 | `intel.icelake-sp.v1` | `icelake-sp` | Intel Xeon Scalable, third generation (6/106) |
 | `intel.emeraldrapids.v1` | `emeraldrapids` | Intel Xeon Scalable, fifth generation (6/207) |
 | `intel.graniterapids.v1` | `graniterapids` | Intel Xeon 6 with P-cores (6/173) |
-| `intel.alderlake.v1` | `alderlake` | Intel Core, twelfth generation (6/151 and 6/154) |
+| `intel.alderlake.v2` | `alderlake` | Intel Core, twelfth generation (6/151 and 6/154) |
 | `amd.milan.v1` | `milan` | AMD EPYC, third generation (25/1, Milan-X included) |
 | `amd.genoa.v2` | `genoa` | AMD EPYC, fourth generation (25/17, Genoa-X included) |
 | `amd.turin.v2` | `turin` | AMD EPYC, fifth generation (26/2) |
 
 OpenVMM keeps every earlier revision pinned, so that its snapshots still
-restore, and `--cpu-profile` still selects it by its ID: `amd.genoa.v1` on
-Genoa and `amd.turin.v1` on Turin.
+restore, and `--cpu-profile` still selects it by its ID: `intel.alderlake.v1`
+on Alder Lake, `amd.genoa.v1` on Genoa, and `amd.turin.v1` on Turin.
 
 Any other CPU, including Cascade Lake, Sapphire Rapids, Tiger Lake, Raptor
 Lake, and AMD's Ryzen CPUs, has no built-in profile: on an Intel or AMD CPU,
@@ -1640,24 +1663,36 @@ another vendor's CPU, it fails with `E_PROFILE_HOST_UNKNOWN`. A host of a
 listed generation can still fail with `E_PROFILE_UNSUPPORTED` if its SKU or
 hypervisor lacks a feature of the profile, and on an Intel or AMD CPU
 OpenVMM's error then names `--cpu-profile host`. `intel.alderlake.v1` derives
-from one Core i9-12900H on WHP, `intel.graniterapids.v1` from one Xeon 6973P-C
+from one Core i9-12900H on WHP, `intel.alderlake.v2` from the WHP of that
+Core i9-12900H and of a Core i9-12900KF and from that 12900H's KVM under
+WSL 2, `intel.graniterapids.v1` from one Xeon 6973P-C
 Azure VM on WHP and the KVM of two GitHub-hosted Actions runners with that
 CPU, `amd.milan.v1` from one EPYC 7763 Azure VM on WHP, `amd.genoa.v1` and
 `amd.turin.v1` from KVM on one GitHub-hosted Actions runner each, an Azure VM
 with an EPYC 9V74 or 9V45, `amd.genoa.v2` from that EPYC 9V74 runner's KVM and
 the nested MSHV of an Azure VM with the same CPU, and `amd.turin.v2` from the
 KVM, under Linux 6.8 and 7.0, and the WHP, under Windows Server 2022 and 2025,
-of GitHub's runners with an EPYC 9V45. GitHub's runners with an EPYC 7763,
+of GitHub's runners with an EPYC 9V45. `intel.alderlake.v2` is
+`intel.alderlake.v1` with a 39-bit guest physical address width, the most
+that the 12900KF's WHP offers, instead of 46 bits, and without the `TAA_NO`
+and `FB_CLEAR` bits of `IA32_ARCH_CAPABILITIES`: Linux's KVM clears `TAA_NO`
+on every CPU without TSX, Alder Lake's included, and the KVM under WSL 2
+presents no `FB_CLEAR`. Its WHP hosts differ in the CPU's signature and L3
+cache, and v2 keeps v1's, the 12900H's. GitHub's runners with an EPYC 7763,
 9V74, or 9V45, or a Xeon 6973P-C, pass their profiles' full `test-microvm`
 suite on KVM, and those with an EPYC 7763, 9V74, or 9V45 pass it on the WHP of
 Windows Server 2025 too. On MSHV, the AMD runners of NVX's
 [CI pools](ci.md#job-graph-and-runner-capacity), Azure VMs with an EPYC 7763
 or 9V74 whose Azure Linux 3 root partition runs on the nested Microsoft
 hypervisor, pass `doctor`'s checks H1 to H4 and all of CI's microVM tests on
-`amd.milan.v1` and `amd.genoa.v2`. Alder Lake hosts on KVM and MSHV, Granite
-Rapids hosts on MSHV and WHP, Turin hosts on MSHV, bare-metal AMD
-hosts, and SKUs without the profiles'
-features are unverified. No profile presents AMX, whose tile states OpenVMM
+`amd.milan.v1` and `amd.genoa.v2`. On `intel.alderlake.v2`, the Core
+i9-12900H that it derives from passes the `guest-boot`, `smp`,
+`snapshot-core`, `time-abi-conformance`, `cpu-profile-fallback`,
+`managed-lifecycle`, and `sandbox-lifecycle` scenarios of `test-microvm` on
+WHP and on the KVM of WSL 2, and OpenVMM's profile check accepts the
+fingerprint of the 12900KF's WHP. Alder Lake hosts on MSHV and on KVM outside
+WSL 2, Granite Rapids hosts on MSHV and WHP, Turin hosts on MSHV, bare-metal
+AMD hosts, and SKUs without the profiles' features are unverified. No profile presents AMX, whose tile states OpenVMM
 does not enable, or AVX10, whose leaf `0x24` no profile keeps; on Granite
 Rapids, the AVX-512 features enumerate every instruction of AVX10.1. The
 maximum basic leaf of `intel.graniterapids.v1` is `0x24`, which KVM enumerates
@@ -1732,13 +1767,9 @@ backends' fingerprints and released profiles are immutable. An explicit
 `--cpu-profile host` warns too, with the same request where no built-in
 profile serves the CPU.
 
-[#408](https://github.com/microsoft/nvx/issues/408) tracks built-in profiles
-for more Intel CPUs, such as Tiger Lake and Meteor Lake, and
-[#409](https://github.com/microsoft/nvx/issues/409) for more AMD CPUs, and
-maintainers link each CPU profile request to one of them; host profiles serve
-no CPU of another vendor than Intel and AMD. A profile derives from
-fingerprints of its generation's hosts on every backend that it serves; see
-`vmm_core/cpu_profile` in the OpenVMM submodule.
+Host profiles serve no CPU of another vendor than Intel and AMD. A profile
+derives from fingerprints of its generation's hosts on every backend that it
+serves; see `vmm_core/cpu_profile` in the OpenVMM submodule.
 
 ## Benchmarking
 

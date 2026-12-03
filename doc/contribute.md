@@ -273,6 +273,60 @@ Each module retains the `BenchmarkTests` class name so that references inside
 the relocated tests stay unchanged. [Cleanup-after-kill tests](../scripts/test_nvx_cleanup.py)
 cover process teardown and preservation of errors when cleanup fails.
 
+The remaining tooling tests are grouped by responsibility:
+
+- [Running OpenVMM tests](../scripts/test_nvx_ci.py).
+- [Guest artifact reuse](../scripts/test_nvx_guest_artifact_reuse.py).
+- [Merge queue cancellation](../scripts/test_nvx_merge_queue.py).
+- [Checking OpenVMM's upstream CI](../scripts/test_nvx_openvmm_ci.py).
+- [Performance result persistence](../scripts/test_nvx_performance_persistence.py).
+- [Build constants, source inputs, and licensing](../scripts/test_nvx_build_constants.py).
+
+Workflow and action configuration tests are grouped by responsibility:
+
+- [Workflow policy and required results](../scripts/test_nvx_ci_policy.py).
+- [Change detection and suite selection](../scripts/test_nvx_ci_changes.py).
+- [Artifact caches, reuse, and handoffs](../scripts/test_nvx_ci_artifacts.py).
+- [Runner setup, tool pins, and CLI validation](../scripts/test_nvx_ci_setup.py).
+- [Release packaging and publishing](../scripts/test_nvx_ci_release.py).
+- [VM acceptance, benchmarks, and diagnostics](../scripts/test_nvx_ci_acceptance.py).
+
+Each module retains the `CiConfigurationTests` class name. Dedicated helpers
+stay with their tests; shared workflow and action helpers live in
+[nvx_tools_testing.py](../scripts/nvx_tools_testing.py).
+
+The microVM harness tests are grouped by responsibility:
+
+- [Snapshot preparation, cancellation, and rollback](../scripts/test_microvm_snapshot.py).
+- [Snapshot storage and shared folders](../scripts/test_microvm_snapshot_storage.py).
+- [Processor and memory restoration](../scripts/test_microvm_restore_resources.py).
+- [Network settings during restoration](../scripts/test_microvm_restore_network.py).
+- [Host connections and incoming traffic](../scripts/test_microvm_network_host.py).
+- [Outgoing network rules and port ranges](../scripts/test_microvm_network_egress.py).
+- [IPv6 network rules](../scripts/test_microvm_network_ipv6.py).
+- [Processors, timers, and processor-profile fallback](../scripts/test_microvm_processors.py).
+- [Virtual devices and device notifications](../scripts/test_microvm_devices.py).
+- [Clock conformance checks and evidence](../scripts/test_microvm_time_conformance.py).
+- [Clocks after long pauses and simulated years](../scripts/test_microvm_time_restore.py).
+- [Host clock-rate corrections](../scripts/test_microvm_time_host_correction.py).
+- [Managed workloads, lifecycle scripts, and outcomes](../scripts/test_microvm_lifecycle.py).
+- [Console input/output and process cleanup](../scripts/test_microvm_console.py).
+- [Guest command-line limits](../scripts/test_microvm_command_line.py).
+- [Scenario selection, orchestration, and progress](../scripts/test_microvm_runner.py).
+- [Public managed execution and workload configuration](../scripts/test_microvm_public_managed_exec.py).
+- [Public sandbox lifecycle, networking, and storage](../scripts/test_microvm_public_sandbox.py).
+- [Public VM lifecycle and failure cleanup](../scripts/test_microvm_public_vm_lifecycle.py).
+- [Public snapshot capture and restoration](../scripts/test_microvm_public_snapshot.py).
+- [Guest identity, file ownership, and symbolic links](../scripts/test_microvm_filesystem_identity.py).
+- [Shared folders, write policies, and unusual paths](../scripts/test_microvm_filesystem_shares.py).
+
+Run each module independently with, for example,
+`python -m unittest scripts.test_microvm_snapshot`. Dedicated helpers stay
+with their tests; shared helpers live in
+[microvm_testing.py](../scripts/microvm_testing.py). The remaining
+duration and shard tests stay in
+[test_microvm_tests.py](../scripts/test_microvm_tests.py).
+
 ## Test layout
 
 Tests live apart from the code that they test, so that a change to one never
@@ -322,7 +376,8 @@ Python unit tests are the `test_*.py` modules of `scripts/`,
 scenario drivers are the `*_tests.py` modules of `scripts/nvx_tools/`, whose
 guest workloads live in `scripts/nvx_tools/microvm_test_scripts/`. No other
 module imports `unittest`, `pytest`, `doctest`, a `test_*` module, or the
-test support of `scripts/powershell_testing.py` and `scripts/nvx_tools_testing.py`.
+test support of `scripts/powershell_testing.py`, `scripts/nvx_tools_testing.py`,
+and `scripts/microvm_testing.py`.
 
 `check_test_layout.py` checks these rules, which check-quality runs. It reads
 the package and target tables of each `Cargo.toml`, whose keys it reads when

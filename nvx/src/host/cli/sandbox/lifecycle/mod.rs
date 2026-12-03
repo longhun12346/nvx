@@ -42,7 +42,9 @@ use crate::host::cli::store::StateFile;
 use crate::host::cli::{Exit, Result};
 use crate::host::filesystem::PlannedExport;
 use crate::host::process::{Opened, Process};
-use crate::host::runtime::{IdentityPart, LaunchOptions, Runtime, RuntimeIdentity};
+use crate::host::runtime::{
+    IdentityPart, LaunchOptions, Runtime, RuntimeIdentity, differing_parts,
+};
 use crate::host::sandbox::layer::SandboxLayer;
 use crate::host::sandbox::require_file;
 use crate::host::vm::SavedVm;
@@ -55,8 +57,8 @@ pub(crate) use self::outcome::{
 #[cfg(windows)]
 pub(crate) use self::start::remove_abandoned_vm_directories;
 use self::start::{check_record, check_restore};
-pub(crate) use self::start::{exec_workload, run, start};
-pub(crate) use self::stop::{deprovision, stop};
+pub(crate) use self::start::{exec_workload, exited_during_startup, run, start};
+pub(crate) use self::stop::{deprovision, stop, wait_for_exit};
 
 /// The launch configuration, the CLI's own record beside those of the store.
 pub(crate) const CONFIG_NAME: &str = "config.json";
@@ -67,25 +69,27 @@ pub(crate) const LOCK_RETRY_INTERVAL: Duration = RETRY_INTERVAL;
 const OUTCOME_SCHEMA_VERSION: u64 = 1;
 
 /// The options of a launch, besides its images, that `provision` records.
-pub(crate) struct ProvisionConfig<'a> {
+pub(super) struct ProvisionConfig<'a> {
     /// `--hypervisor`, resolved.
-    pub(crate) hypervisor: &'a str,
+    pub(super) hypervisor: &'a str,
     /// `--cpu-profile`, or `None` for OpenVMM's default, `auto`.
-    pub(crate) cpu_profile: Option<&'a str>,
+    pub(super) cpu_profile: Option<&'a str>,
+    /// `--processors`, or `None` for 1.
+    pub(super) processors: Option<u32>,
     /// `--memory-mib`.
-    pub(crate) memory_mib: u64,
+    pub(super) memory_mib: u64,
     /// `--cmdline`.
-    pub(crate) cmdline: &'a str,
+    pub(super) cmdline: &'a str,
     /// The RAM upper's cap, or the default when omitted.
-    pub(crate) ram_upper_percent: Option<u8>,
+    pub(super) ram_upper_percent: Option<u8>,
     /// `--hostname`.
-    pub(crate) hostname: &'a str,
+    pub(super) hostname: &'a str,
     /// `--workload-user`.
-    pub(crate) workload_identity: (u32, u32),
+    pub(super) workload_identity: (u32, u32),
     /// The export plan of the shares, with its pins, if any.
-    pub(crate) export: Option<&'a PlannedExport>,
+    pub(super) export: Option<&'a PlannedExport>,
     /// The network options, or `None` without `--net`.
-    pub(crate) network: Option<&'a NetworkRecord>,
+    pub(super) network: Option<&'a NetworkRecord>,
 }
 
 /// Records the launch of the distro layer `distro`, at the path at which it was verified, with
@@ -170,12 +174,6 @@ fn find_vm(lock: &mut LifecycleLock, artifacts: &Artifacts<'_>) -> Result<Found>
     } else {
         Found::Mismatched(saved, process, differences)
     })
-}
-
-/// Returns the parts of a runtime identity that `differences` names, as messages list them.
-fn differing_parts(differences: &[IdentityPart]) -> String {
-    let parts: Vec<&str> = differences.iter().map(|part| part.name()).collect();
-    parts.join(", ")
 }
 
 /// Returns the error of a transition other than stop on a VM that another runtime identity than

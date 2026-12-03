@@ -36,8 +36,8 @@
 //! name, such as `nvx run`, with one of the `argument-*` codes, and exit with status 2, as
 //! `argparse` does. Help prints the usage and every option of the parser, and exits with status 0.
 //! Each error is one line: a line break in a value that its message names, such as a path, prints
-//! as `\n` or `\r`. A warning names a failure that does not end the command by its message, in
-//! which a line break prints so too, as in
+//! as `\n` or `\r`. So is each warning, `warning: MESSAGE`, as when it names a failure that does
+//! not end the command by its message, as in
 //! `warning: managed guest shutdown failed: managed control endpoint closed`. Ctrl-C prints
 //! `Interrupted` and exits with status 130. Text ends its lines as Python's `print` ends them:
 //! `\r\n` on Windows, and `\n` elsewhere.
@@ -87,8 +87,12 @@ fn temporary_path(path: &Path) -> Result<PathBuf> {
     Ok(path.with_file_name(temporary))
 }
 
-/// Returns 32 lowercase hexadecimal digits of 122 random bits, with the version and variant bits
-/// of a version-4 UUID.
+/// The length of the text that [`uuid4_hex`] writes: two hexadecimal digits for each byte of a
+/// UUID.
+const UUID4_HEX_LEN: usize = 2 * Uuid::NIL.as_bytes().len();
+
+/// Returns [`UUID4_HEX_LEN`] lowercase hexadecimal digits of 122 random bits, with the version and
+/// variant bits of a version-4 UUID.
 fn uuid4_hex() -> Result<String> {
     Ok(hex(Uuid::v4(random_bytes()?).as_bytes()))
 }
@@ -202,6 +206,17 @@ impl Exit {
         }
     }
 
+    /// Returns the usage error of the parser of `syntax` for `value` of its positional `name`,
+    /// which is not one of `choices`: `argument NAME: invalid choice: ...`, as
+    /// [`args::invalid_choice`] words the choice, with the code [`ErrorCode::ArgumentInvalid`].
+    fn invalid_choice(syntax: &Syntax, name: &str, value: &str, choices: &[&str]) -> Self {
+        Self::usage(
+            syntax,
+            ErrorCode::ArgumentInvalid,
+            format!("argument {name}: {}", args::invalid_choice(value, choices)),
+        )
+    }
+
     /// Returns the end of a parse that `stop` ended, for the parser of `syntax`.
     fn from_stop(stop: Stop, syntax: &Syntax) -> Self {
         match stop {
@@ -306,6 +321,13 @@ fn one_line(message: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(message)
     }
+}
+
+/// Prints the warning `message` on standard error as `warning: MESSAGE`, on one line, as
+/// [`one_line`] writes it, so that a path that the warning names cannot split it into lines that
+/// read as errors.
+fn warn(message: &str) {
+    output::print_stderr(&format!("warning: {}", one_line(message)));
 }
 
 /// The result of a command.
@@ -437,15 +459,7 @@ fn run(arguments: &[OsString]) -> Result {
             let (command, unrecognized) = snapshots::parse(rest)?;
             (Command::Snapshot(command), unrecognized)
         }
-        other => {
-            return Err(usage(
-                ErrorCode::ArgumentInvalid,
-                format!(
-                    "argument command: {}",
-                    args::invalid_choice(other, &COMMANDS)
-                ),
-            ));
-        }
+        other => return Err(Exit::invalid_choice(&SYNTAX, "command", other, &COMMANDS)),
     };
     extras.extend(unrecognized);
     if !extras.is_empty() {

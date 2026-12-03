@@ -52,7 +52,7 @@ use crate::host::config::{
     UpperConfig, VmConfig,
 };
 use crate::host::paths::{absolute, normalized};
-use crate::host::runtime::{Hypervisor, Runtime, RuntimeIdentity};
+use crate::host::runtime::{Hypervisor, Runtime, RuntimeIdentity, differing_parts};
 use crate::host::{filesystem, platform, sandbox, seal};
 use crate::net::Ipv4Cidr;
 use crate::{Error, Result};
@@ -72,8 +72,13 @@ pub const DESCRIPTION_FILE: &str = "snapshot.json";
 /// The directory of OpenVMM's manifest, RAM and saved state.
 pub const OPENVMM_DIR: &str = "openvmm";
 
+/// The RAM filename required by OpenVMM's platform-snapshot format.
+const MEMORY_FILE_NAME: &str = "memory.bin";
+/// The saved-state filename required by OpenVMM's platform-snapshot format.
+const STATE_FILE_NAME: &str = "state.bin";
+
 /// OpenVMM's exact platform-snapshot inventory, in name order.
-pub(super) const SNAPSHOT_ARTIFACTS: [&str; 3] = [MANIFEST_NAME, "memory.bin", "state.bin"];
+pub(super) const SNAPSHOT_ARTIFACTS: [&str; 3] = [MANIFEST_NAME, MEMORY_FILE_NAME, STATE_FILE_NAME];
 
 /// The checked configuration and effective devices of a blockless platform capture.
 ///
@@ -236,11 +241,7 @@ impl Snapshot {
     /// time contract, and with [`ErrorKind::Io`](crate::ErrorKind::Io) for disk I/O failures.
     pub fn accepts(&self, config: &VmConfig, runtime: &Runtime, now: &HostTime) -> Result<()> {
         self.accepts_configuration(config)?;
-        if runtime.hypervisor != self.key.hypervisor() {
-            return Err(Error::unsupported(
-                "snapshot backend differs from the runtime's hypervisor",
-            ));
-        }
+        self.accepts_hypervisor(runtime.hypervisor)?;
         let profile = self.key.cpu_profile();
         if !key::cpu_profile_matches(
             &self.manifest.machine.cpu,
@@ -252,8 +253,8 @@ impl Snapshot {
         }
         if &runtime.identity != self.key.runtime() {
             return Err(Error::unsupported(format!(
-                "snapshot runtime identity differs in {:?}",
-                self.key.runtime().differences(&runtime.identity)
+                "snapshot runtime identity differs in {}",
+                differing_parts(&self.key.runtime().differences(&runtime.identity))
             )));
         }
         let eligibility = self.manifest.time().eligibility(now);
@@ -321,16 +322,18 @@ impl Snapshot {
             || image.physical_block_size != placeholder.physical_block_size
         {
             return Err(Error::unsupported(format!(
-                "snapshot image block sizes {image:?} differ from the placeholder's \
-                 {placeholder:?}"
+                "snapshot image block sizes differ from the placeholder's: {}, not {}",
+                image.describe_blocks(),
+                placeholder.describe_blocks()
             )));
         }
         if let UpperConfig::Scratch { path, .. } = &root.upper {
             let scratch = restore_geometry(path, "scratch")?;
             if scratch != self.key.scratch() {
                 return Err(Error::unsupported(format!(
-                    "snapshot scratch geometry {scratch:?} differs from the dormant scratch's {:?}",
-                    self.key.scratch()
+                    "snapshot scratch geometry differs from the dormant scratch's: {}, not {}",
+                    scratch.describe(),
+                    self.key.scratch().describe()
                 )));
             }
         }
@@ -369,6 +372,22 @@ impl Snapshot {
             return Err(Error::unsupported(
                 "snapshot boot console attachment policy does not match the requested console",
             ));
+        }
+        Ok(())
+    }
+
+    /// Checks whether this snapshot restores under `hypervisor`, as [`accepts`](Self::accepts)
+    /// checks the runtime's: only under the backend that captured it, which its key records,
+    /// whatever the configuration and the time of the restore.
+    ///
+    /// Fails with [`ErrorKind::Unsupported`](crate::ErrorKind::Unsupported), naming both
+    /// backends, for another one.
+    pub(in crate::host) fn accepts_hypervisor(&self, hypervisor: Hypervisor) -> Result<()> {
+        let captured = self.key.hypervisor();
+        if hypervisor != captured {
+            return Err(Error::unsupported(format!(
+                "snapshot backend {captured} differs from the runtime's hypervisor {hypervisor}"
+            )));
         }
         Ok(())
     }
@@ -480,7 +499,11 @@ fn check_file(path: &Path) -> Result<fs::Metadata> {
     {
         use std::os::unix::fs::MetadataExt;
 
-        if metadata.uid() != nix::unistd::Uid::effective().as_raw() || metadata.mode() & 0o077 != 0
+        use super::sys::GROUP_AND_OTHER_BITS;
+
+        if metadata.uid() != nix::unistd::Uid::effective().as_raw()
+            || nix::sys::stat::Mode::from_bits_truncate(metadata.mode() as nix::libc::mode_t)
+                .intersects(GROUP_AND_OTHER_BITS)
         {
             return Err(Error::io(format!(
                 "the snapshot file {} is not private to the current user",

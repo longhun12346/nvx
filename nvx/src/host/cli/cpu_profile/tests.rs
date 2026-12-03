@@ -39,6 +39,7 @@ fn the_catalog_lists_the_built_in_profiles() {
             "intel.emeraldrapids.v1",
             "intel.graniterapids.v1",
             "intel.alderlake.v1",
+            "intel.alderlake.v2",
             "amd.milan.v1",
             "amd.genoa.v1",
             "amd.genoa.v2",
@@ -46,8 +47,8 @@ fn the_catalog_lists_the_built_in_profiles() {
             "amd.turin.v2",
         ]
     );
-    // The two revisions of Genoa's profile, and of Turin's, share their generation, which the
-    // guidance lists once.
+    // The two revisions of Alder Lake's profile, of Genoa's, and of Turin's share their
+    // generation, which the guidance lists once.
     assert_eq!(
         describe_generations(&catalog),
         "skylake-sp 6/85 steppings 0-4, icelake-sp 6/106, emeraldrapids 6/207, graniterapids \
@@ -72,7 +73,7 @@ fn requests_are_auto_host_or_the_id_of_a_built_in_profile() {
     for profile in [
         "intel.bogus.v1",
         "amd.milan.v9",
-        "intel.alderlake.v2",
+        "intel.alderlake.v3",
         "amd.turin.v3",
         "intel.host.v1",
         "amd.host.v1",
@@ -361,8 +362,6 @@ fn unserved_intel_and_amd_cpus_get_the_fallback_and_a_profile_request() {
             "nvx:   /nvx/openvmm --hypervisor kvm --cpu-fingerprint fingerprint.json",
             "nvx: and attach fingerprint.json to a CPU profile request:",
             request.as_str(),
-            "nvx: https://github.com/microsoft/nvx/issues/408 tracks CPU profiles for more \
-                 Intel CPUs.",
         ]
     );
     assert_eq!(guide(Some("auto"), &tiger_lake).as_ref(), Some(&guidance));
@@ -371,27 +370,24 @@ fn unserved_intel_and_amd_cpus_get_the_fallback_and_a_profile_request() {
     assert_eq!(guide(Some(HOST_PROFILE), &tiger_lake), None);
 
     // Host profiles serve AMD CPUs too: an AMD CPU without a built-in profile, such as
-    // Raphael (Ryzen 7000), falls back as an Intel one does, with the issue that tracks
-    // profiles for more AMD CPUs.
+    // Raphael (Ryzen 7000), falls back as an Intel one does, and gets the same request.
     let raphael = cpu("AuthenticAMD", 25, 97, 2, "");
     let guidance = guide(None, &raphael).unwrap();
     assert!(guidance.contains(
         "this host's CPU, AuthenticAMD 25/97/2, so --cpu-profile auto, the default, falls \
              back on it"
     ));
-    assert!(guidance.contains(&raphael.request_url()));
-    assert!(guidance.ends_with(
-        "\nnvx: https://github.com/microsoft/nvx/issues/409 tracks CPU profiles for more AMD \
-             CPUs."
-    ));
-    assert!(!guidance.contains("issues/408"));
+    assert!(guidance.ends_with(&format!(
+        "\nnvx: and attach fingerprint.json to a CPU profile request:\nnvx:   {}",
+        raphael.request_url()
+    )));
     assert_eq!(guide(Some(HOST_PROFILE), &raphael), None);
 }
 
 #[test]
 fn unserved_cpus_of_other_vendors_get_no_profile_request() {
-    // Another vendor's CPU fails with either profile, and gets no request form and no issue:
-    // the time ABI does not serve its CPUs.
+    // Another vendor's CPU fails with either profile, and gets no request form: the time ABI
+    // does not serve its CPUs.
     let hygon = cpu("HygonGenuine", 24, 0, 1, "");
     let guidance = guide(Some("auto"), &hygon).unwrap();
     assert_eq!(

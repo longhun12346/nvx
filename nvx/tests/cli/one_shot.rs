@@ -3,7 +3,11 @@
 //! output, or OpenVMM's, byte for byte, and exits with OpenVMM's status. The runs of
 //! `nvx sandbox run`, which execute their workload over NVXC, are [`crate::sandbox_run`]'s.
 
-use crate::harness::{Content, EXPLICIT_HYPERVISOR, OPENVMM, Root, in_parallel, native};
+use std::path::Path;
+
+use crate::harness::{
+    Content, EXPLICIT_HYPERVISOR, OPENVMM, Root, UNRESOLVABLE, in_parallel, native,
+};
 use crate::openvmm::{
     NO_NETWORK, NetworkPolicy, Options, assert_outcome_report, child, cold_boot, share_token,
 };
@@ -1303,6 +1307,69 @@ fn cold_runs_publish_an_outcome_report_of_the_longest_file_name() {
     );
 }
 
+/// A cold run publishes its outcome report in the directory that its path names once a `..`
+/// cancels the missing directory before it, as the CLI resolves every host path, on Linux as on
+/// Windows, and creates no directory.
+#[test]
+fn cold_runs_publish_an_outcome_report_whose_path_cancels_a_missing_directory() {
+    use crate::harness::{HYPERVISOR, entries};
+
+    let root = Root::new();
+    let outcome = root.nvx(&run(&[
+        "--outcome-report",
+        "{root/missing/../reports/outcome.json}",
+    ]));
+    assert_eq!(outcome.status, Some(0), "{}", outcome.describe());
+    assert_eq!(outcome.stderr(), "", "{}", outcome.describe());
+    assert!(!root.below("missing").exists(), "{}", outcome.describe());
+    assert_eq!(entries(&root.below("reports")), ["outcome.json"]);
+    assert_outcome_report(
+        &root.json("reports/outcome.json"),
+        HYPERVISOR,
+        ("run", "success", 0),
+        NO_NETWORK,
+    );
+}
+
+/// A cold run refuses, before it launches, an outcome report whose directory is a link, whether
+/// the path names the link last or a `..` cancels a missing directory before or after it.
+#[test]
+fn cold_runs_refuse_a_report_directory_that_is_a_link_around_a_cancelled_directory() {
+    let root = Root::new();
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(root.below("reports"), root.below("reports-link"));
+    #[cfg(windows)]
+    let linked =
+        std::os::windows::fs::symlink_dir(root.below("reports"), root.below("reports-link"));
+    if let Err(error) = linked {
+        // Windows creates one only with a privilege, or in Developer Mode.
+        assert!(
+            cfg!(windows) && error.raw_os_error() == Some(1314),
+            "cannot create the link: {error}"
+        );
+        eprintln!("skipped: this host does not let the test create a symbolic link");
+        return;
+    }
+    for path in [
+        "{root/reports-link/outcome.json}",
+        "{root/missing/../reports-link/outcome.json}",
+        "{root/reports-link/missing/../outcome.json}",
+    ] {
+        let before = root.snapshot();
+        let outcome = root.nvx(&["run", "--outcome-report", path]);
+        assert_eq!(outcome.status, Some(1), "{}", outcome.describe());
+        assert!(outcome.stdout.is_empty(), "{}", outcome.describe());
+        assert!(
+            outcome
+                .stderr()
+                .contains("outcome report parent is not a plain directory"),
+            "{}",
+            outcome.describe()
+        );
+        assert_eq!(root.snapshot(), before);
+    }
+}
+
 #[test]
 fn cold_runs_refuse_a_colon_in_a_report_name_before_launch_only_on_windows() {
     // On Windows, `NAME:STREAM` names a stream of the file `NAME`, to which no report can be
@@ -1519,6 +1586,31 @@ fn a_cold_run_refuses_a_share_of_its_vm_directory() {
         &temporary,
     );
     assert_eq!(outcome.status, Some(0), "{}", outcome.describe());
+}
+
+/// A cold run whose temporary directory cannot be resolved fails before it creates anything, with
+/// an I/O error that names the VM directory that it would create there, as the CLI's I/O errors
+/// name the path that they concern, and as the run names it when a share needs it resolved.
+#[test]
+fn a_cold_run_names_the_vm_directory_that_it_cannot_resolve() {
+    let root = Root::new();
+    let temporary = [
+        ("TMPDIR", UNRESOLVABLE),
+        ("TMP", UNRESOLVABLE),
+        ("TEMP", UNRESOLVABLE),
+    ];
+    let before = root.snapshot();
+    let message = root.nvx_with(&["run"], &temporary).assert_error("io", &[]);
+    // The directory's name ends in random digits, which the expected quoted path leaves open.
+    let directory = format!(
+        "{:?}",
+        Path::new(&root.expand(UNRESOLVABLE)).join("nvx-run-")
+    );
+    assert!(
+        message.starts_with(directory.trim_end_matches('"')),
+        "{message}"
+    );
+    assert_eq!(root.snapshot(), before);
 }
 
 #[test]

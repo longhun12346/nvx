@@ -30,8 +30,8 @@ use windows_sys::Win32::System::Threading::{
 
 use super::private::{CurrentUser, with_owner_only_attributes};
 use super::process::wait_step;
-use super::{last_error, owned, raw, wide};
-use crate::host::platform::{Transport, TransportHandle, time_left};
+use super::{last_error, os_error, owned, raw, wide};
+use crate::host::platform::{READY_READ_CHUNK_BYTES, Transport, TransportHandle, time_left};
 
 /// The bytes that the inbound buffer of a restore-ready pipe holds, more than OpenVMM's event.
 const READY_BUFFER_LEN: u32 = 4096;
@@ -146,9 +146,7 @@ impl ReadyListener {
             }
             self.connected = true;
         }
-        /// Bounds the stack buffer and each pipe read, with room for the restore-ready event.
-        const READ_CHUNK_BYTES: usize = 64;
-        let mut buffer = [0u8; READ_CHUNK_BYTES];
+        let mut buffer = [0u8; READY_READ_CHUNK_BYTES];
         let room = limit.saturating_sub(received.len()).min(buffer.len());
         if room == 0 {
             return Ok(true);
@@ -226,7 +224,7 @@ pub(crate) fn connect_endpoint(
                 "control endpoint is busy",
             ));
         }
-        Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
+        Err(error) => return Err(os_error(error)),
     };
     let server = pipe_server_pid(&pipe)?;
     if server != expected_pid {
@@ -257,7 +255,7 @@ pub(crate) fn interrupt_transfers(handle: &TransportHandle) -> io::Result<()> {
     if unsafe { CancelIoEx(raw(handle), ptr::null()) } == 0 {
         let error = last_error();
         if error != windows_sys::Win32::Foundation::ERROR_NOT_FOUND {
-            return Err(io::Error::from_raw_os_error(error as i32));
+            return Err(os_error(error));
         }
     }
     Ok(())
@@ -295,11 +293,11 @@ pub(crate) fn endpoint_server_pid_until(
                 if unsafe { WaitNamedPipeW(name.as_ptr(), wait) } == 0 {
                     let error = last_error();
                     if error != ERROR_SEM_TIMEOUT {
-                        return Err(io::Error::from_raw_os_error(error as i32));
+                        return Err(os_error(error));
                     }
                 }
             }
-            Err(error) => return Err(io::Error::from_raw_os_error(error as i32)),
+            Err(error) => return Err(os_error(error)),
         }
     }
 }
@@ -395,7 +393,7 @@ fn completion_error(error: u32, transferred: usize, timed_out: bool) -> io::Resu
         ERROR_OPERATION_ABORTED if timed_out => Err(io::ErrorKind::TimedOut.into()),
         ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA => Ok(0),
         ERROR_MORE_DATA => Ok(transferred),
-        _ => Err(io::Error::from_raw_os_error(error as i32)),
+        _ => Err(os_error(error)),
     }
 }
 

@@ -151,6 +151,7 @@ cargo test --locked --manifest-path tools/nvxd-guest/Cargo.toml --features host
 cargo test --locked --manifest-path tools/nvxd-guest/Cargo.toml --features guest
 # On a WHP host with the freshly built production sidecar and agent:
 py -3 tools/nvxd/tests/isolated_close_timeout.py --nvxd <nvxd.exe> --repo <checkout> --initrd <base-initramfs>
+python3 tools/nvxd/tests/share_creation_owner.py --nvxd <nvxd.exe> --repo <checkout> --initrd <base-initramfs>
 ```
 
 The close-timeout regression pins and suspends only its own VMM. It covers a
@@ -158,6 +159,19 @@ same-name reopen before deferred cleanup, dynamic export cleanup with a survivin
 peer, the last-session timeout and disconnect while cleanup is pending. It is an
 additional standalone regression, not a claim that the full engine P8 or Win10
 acceptance was rerun.
+
+The share-owner regression uses the matching OpenVMM build and product guest
+assets. It covers shared and isolated sessions, creator UID/GID on dynamically
+exported Windows directories, chmod, unchanged ownership on reopen,
+read-only mutation refusal, peer survival after revoke, and clean teardown.
+It does not replace the full P8 or Win10 acceptance matrix.
+Git is not part of the product workload baseline and is not required by this
+regression.
+These Python commands are acceptance drivers, not Windows runtime dependencies.
+The native engine `nvx_sidecar_smoke --share-owner` also checks share creation
+ownership, optionally with `--session-isolation`, without requiring Python on the
+Windows host. The check is opt-in so the original smoke matrix remains usable
+with an older installed asset lock.
 
 ## Diagnostics
 
